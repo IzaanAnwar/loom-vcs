@@ -1,0 +1,5 @@
+# jj-lib 0.48's minimum supported Rust. Raise it only together with a jj-lib upgrade.
+[toolchain]
+channel = "1.97.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

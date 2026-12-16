@@ -1,0 +1,18 @@
+# loom-vcs command contract
+
+Every command prints human text by default and one JSON object with `--json`. JSON field names are stable within a
+major version; new fields may be added.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Done |
+| 2 | Usage error |
+| 3 | Conflict: the conflicted paths are printed |
+| 4 | Refused by policy: the rule and the supported path are printed |
+| 5 | Stale: the store moved underneath the command; run it again |
+| 6 | Remote refused: lease failed, protected branch or network |
+| 7 | Disk: free space is below the floor; the message names what can be closed |
+
+Commands are added to this file as they ship.

@@ -1,0 +1,13 @@
+[package]
+name = "loom-vcs-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Kill points and fault injection for crash tests only; never in a released build.
+test-fault = []
