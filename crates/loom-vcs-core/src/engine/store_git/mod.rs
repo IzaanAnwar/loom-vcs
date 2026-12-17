@@ -1,6 +1,7 @@
 //! The store on jj's git backend: commits, trees and blobs are git objects in a bare repository that is never
 //! colocated with a clone and never has a working tree; jj's operation log, views and index sit beside it.
 
+pub(crate) mod object_copy;
 pub(crate) mod op_heads;
 
 use std::collections::BTreeMap;
@@ -122,9 +123,12 @@ impl GitStore {
         let git_dir = root.join(GIT_DIR);
         std::fs::create_dir_all(root).map_err(Error::io(root.display()))?;
         gix::init_bare(&git_dir).ctx("creating the store's git repository")?;
+        // Recorded relative to jj's store directory (`<root>/repo/store`), so the store opens from any working
+        // directory and a copied store uses its own git repository.
+        let target = Path::new("..").join("..").join(GIT_DIR);
         init_jj_stores(root, settings, &|s, store_path| {
             Ok(Box::new(
-                GitBackend::init_external(&git_backend_settings(s), store_path, &git_dir)
+                GitBackend::init_external(&git_backend_settings(s), store_path, &target)
                     .map_err(|e| BackendInitError(e))?,
             ))
         })
@@ -191,15 +195,10 @@ impl Store for GitStore {
                 .peel_to_commit()
                 .ctx("peeling the git ref to a commit")?
                 .id;
-            // jj's git backend reads commits from the store's own repository, so the objects are copied there.
-            let fetch_ref = format!("+{tip}:{}", import.store_ref);
-            git_cmd::run(
-                &self.git_dir,
-                ["-c", "protocol.file.allow=always", "fetch", "--no-tags", "--quiet"]
-                    .iter()
-                    .map(std::ffi::OsStr::new)
-                    .chain([path.as_os_str(), std::ffi::OsStr::new(&fetch_ref)]),
-            )?;
+            // jj's git backend reads commits from the store's own repository, so the objects are copied there, read
+            // through gix: git itself never runs on the clone.
+            object_copy::copy_reachable(&repo, &self.git_dir, tip, &[])?;
+            git_cmd::run(&self.git_dir, ["update-ref", import.store_ref.as_str(), &tip.to_string()])?;
             report.refs.push((import.clone(), CommitId::from_bytes(tip.as_bytes())));
         }
         let ids: Vec<&CommitId> = report.refs.iter().map(|(_, id)| id).collect();

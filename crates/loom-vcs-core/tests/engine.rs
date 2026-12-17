@@ -321,3 +321,89 @@ fn a_store_whose_commit_store_this_build_lacks_is_refused_on_open() {
     assert!(matches!(err, loom_vcs_core::Error::Refused(_)), "{err}");
     assert!(err.to_string().contains("some-other-store"), "{err}");
 }
+
+#[test]
+fn working_copy_names_stay_inside_the_store_and_state_stays_with_its_directory() {
+    let env = Env::new(loom_vcs_core::engine::BackendKind::Git);
+    let wc = env.wc_path("w");
+    for bad in ["", ".", "..", "../escape", "a/b", "a\\b", "x\0y"] {
+        let err = env.store.add_working_copy(bad, &wc, None, &prov("a")).unwrap_err();
+        assert!(matches!(err, loom_vcs_core::Error::Refused(_)), "{bad:?}: {err}");
+    }
+    assert!(!env.store.root().join("escape").exists() && !env.dir.path().join("escape").exists());
+    env.store.add_working_copy("w", &wc, None, &prov("a")).unwrap();
+    write(&wc, "a.txt", "mine\n");
+    env.store.snapshot("w", &wc, &prov("a")).unwrap();
+    // Another directory's files are never recorded against this working copy, and nothing in it is deleted.
+    let other = env.wc_path("other");
+    write(&other, "b.txt", "theirs\n");
+    let err = env.store.snapshot("w", &other, &prov("a")).unwrap_err();
+    assert!(matches!(err, loom_vcs_core::Error::Refused(_)), "{err}");
+    assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), "a.txt").unwrap().unwrap(), b"mine\n");
+    assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), "b.txt").unwrap(), None);
+}
+
+#[test]
+fn a_change_cannot_be_rebased_onto_itself_or_its_descendant() {
+    let env = Env::new(loom_vcs_core::engine::BackendKind::Git);
+    let p = prov("a");
+    let root = env.store.root_commit_id();
+    let base = env.store.write_change(&Rev::Commit(&root), &[("f", Some(b"0\n"))], "base", &p).unwrap();
+    let child = env.store.write_change(&Rev::Commit(&base.commit_id), &[("g", Some(b"1\n"))], "child", &p).unwrap();
+    for onto in [&base.commit_id, &child.commit_id] {
+        let err = env.store.rebase(&Rev::Change(&base.change_id), &Rev::Commit(onto), &p).unwrap_err();
+        assert!(matches!(err, loom_vcs_core::Error::Refused(_)), "{err}");
+    }
+    assert_eq!(env.store.show(&Rev::Change(&base.change_id)).unwrap(), base, "nothing moved");
+}
+
+#[test]
+fn rebasing_one_version_of_a_divergent_change_returns_the_commit_it_wrote() {
+    let a = Env::with_seed(loom_vcs_core::engine::BackendKind::Git, 1);
+    let b = Env::with_seed(loom_vcs_core::engine::BackendKind::Git, 2);
+    let p = prov("a");
+    let wa = a.wc_path("w");
+    a.store.add_working_copy("w", &wa, None, &p).unwrap();
+    write(&wa, "x.txt", "x\n");
+    a.store.snapshot("w", &wa, &p).unwrap();
+    let change = a.store.describe("w", "shared", &p).unwrap();
+    let bundle = a.dir.path().join("one.bundle");
+    a.store.bundle_export(&Rev::Change(&change.change_id), &[], &bundle).unwrap();
+    b.store.bundle_import(&bundle, &p).unwrap();
+    let wb = b.wc_path("w");
+    b.store.edit_working_copy("w", &wb, &Rev::Change(&change.change_id), &p).unwrap();
+    let on_b = b.store.describe("w", "edited on b", &p).unwrap();
+    let on_a = a.store.describe("w", "edited on a", &p).unwrap();
+    let bundle2 = a.dir.path().join("two.bundle");
+    a.store.bundle_export(&Rev::Commit(&on_a.commit_id), &[], &bundle2).unwrap();
+    b.store.bundle_import(&bundle2, &p).unwrap();
+    assert_eq!(b.store.change_commits(&change.change_id).unwrap().len(), 2, "divergent");
+
+    let root = b.store.root_commit_id();
+    let onto = b.store.write_change(&Rev::Commit(&root), &[("t.txt", Some(b"t\n"))], "trunk", &p).unwrap();
+    let moved = b.store.rebase(&Rev::Commit(&on_b.commit_id), &Rev::Commit(&onto.commit_id), &p).unwrap();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(moved[0].parent_commit_ids, vec![onto.commit_id.clone()]);
+    assert_eq!(moved[0].description, "edited on b");
+    assert!(b.store.change_commits(&change.change_id).unwrap().contains(&moved[0].commit_id));
+}
+
+#[test]
+fn a_clean_commit_on_a_conflicted_parent_is_never_exported() {
+    let env = Env::new(loom_vcs_core::engine::BackendKind::Git);
+    let p = prov("a");
+    let root = env.store.root_commit_id();
+    let base = env.store.write_change(&Rev::Commit(&root), &[("f", Some(b"0\n"))], "base", &p).unwrap();
+    let left = env.store.write_change(&Rev::Commit(&base.commit_id), &[("f", Some(b"left\n"))], "left", &p).unwrap();
+    let right = env.store.write_change(&Rev::Commit(&base.commit_id), &[("f", Some(b"right\n"))], "right", &p).unwrap();
+    env.store.rebase(&Rev::Commit(&right.commit_id), &Rev::Commit(&left.commit_id), &p).unwrap();
+    let conflicted = env.store.show(&Rev::Change(&right.change_id)).unwrap();
+    assert_eq!(conflicted.conflicted_paths, vec!["f"]);
+    let clean =
+        env.store.write_change(&Rev::Commit(&conflicted.commit_id), &[("f", Some(b"resolved\n"))], "fix", &p).unwrap();
+    assert!(clean.conflicted_paths.is_empty());
+    let err = env.store.export_git(&Rev::Commit(&clean.commit_id)).unwrap_err().to_string();
+    assert!(err.contains(&conflicted.commit_id), "names the conflicted commit: {err}");
+    // Its clean ancestors still export.
+    assert_eq!(env.store.export_git(&Rev::Commit(&left.commit_id)).unwrap(), left.commit_id);
+}

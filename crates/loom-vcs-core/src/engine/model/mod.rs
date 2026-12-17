@@ -40,6 +40,11 @@ use super::store_native::{NativeBackend, NativeStore};
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
 
+/// In a working copy's state directory: the canonical path of the directory the state belongs to.
+const WC_PATH_FILE: &str = "loom-wc-path";
+/// In a working copy's state directory: present once the state and the files were written in full.
+const WC_READY_FILE: &str = "loom-wc-ready";
+
 /// Who and what caused an operation. Recorded on the operation, never in a commit.
 pub type Provenance = BTreeMap<String, String>;
 /// One change as the engine sees it.
@@ -435,8 +440,54 @@ impl Repo {
 
     // ---- working copies ----
 
-    fn wc_state_path(&self, name: &str) -> PathBuf {
-        self.root.join("wc").join(name)
+    /// The state directory of working copy `name`, `<store>/wc/<name>`. The name must be one plain path component,
+    /// so it can never name a directory outside `wc/`.
+    fn wc_state_path(&self, name: &str) -> Result<PathBuf> {
+        let plain = !name.is_empty()
+            && name.len() <= 128
+            && name != "."
+            && name != ".."
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+        if !plain {
+            return Err(Error::Refused(format!(
+                "{name:?} is not a working-copy name: use letters, digits, '-', '_' and '.' only"
+            )));
+        }
+        Ok(self.root.join("wc").join(name))
+    }
+
+    /// Binds a working copy's state to the directory it was made in, so its state is never applied to another
+    /// directory's files. Binding again to the same directory is a no-op.
+    fn bind_wc_path(state: &Path, path: &Path) -> Result<()> {
+        let canonical = path.canonicalize().map_err(Error::io(path.display()))?;
+        let file = state.join(WC_PATH_FILE);
+        match std::fs::read(&file) {
+            Ok(bound) if bound == canonical.as_os_str().as_encoded_bytes() => Ok(()),
+            Ok(_) => Err(Error::Refused(format!(
+                "working copy state {} belongs to another directory than {}",
+                state.display(),
+                path.display()
+            ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::write(&file, canonical.as_os_str().as_encoded_bytes()).map_err(Error::io(file.display()))
+            }
+            Err(e) => Err(Error::io(file.display())(e)),
+        }
+    }
+
+    /// Refuses a working-copy directory other than the one the state was made for.
+    fn check_wc_path(state: &Path, path: &Path) -> Result<()> {
+        let canonical = path.canonicalize().map_err(Error::io(path.display()))?;
+        let file = state.join(WC_PATH_FILE);
+        let bound = std::fs::read(&file).map_err(Error::io(file.display()))?;
+        if bound != canonical.as_os_str().as_encoded_bytes() {
+            return Err(Error::Refused(format!(
+                "{} is not the directory of this working copy ({})",
+                path.display(),
+                String::from_utf8_lossy(&bound)
+            )));
+        }
+        Ok(())
     }
 
     /// Makes a new working copy `name` at `path` (an existing empty directory or a seed clone), editing a new change
@@ -448,32 +499,14 @@ impl Repo {
         parent: Option<&Rev<'_>>,
         provenance: &Provenance,
     ) -> Result<ChangeInfo> {
-        let state = self.wc_state_path(name);
-        std::fs::create_dir(&state).map_err(Error::io(state.display()))?;
         let repo = self.head()?;
         let parent = match parent {
             Some(rev) => self.resolve(&repo, rev)?,
             None => block_on(repo.store().root_commit()),
         };
-        let ws = WorkspaceNameBuf::from(name);
-        let mut tx = repo.start_transaction();
-        let wc_commit =
-            block_on(tx.repo_mut().check_out(ws.clone(), &parent)).ctx("starting the working copy's change")?;
-        let repo = self.commit(tx, &format!("add working copy {name}"), provenance)?;
-        let wc = LoomWorkingCopyFactory
-            .init_working_copy(
-                repo.store().clone(),
-                path.to_path_buf(),
-                state,
-                repo.op_id().clone(),
-                ws,
-                &self.settings,
-            )
-            .ctx("creating the working copy")?;
-        let mut locked = block_on(wc.start_mutation()).ctx("locking the working copy")?;
-        block_on(locked.check_out(&wc_commit)).ctx("writing the working copy's files")?;
-        block_on(locked.finish(repo.op_id().clone())).ctx("saving the working copy state")?;
-        self.info(&wc_commit)
+        self.create_working_copy(name, path, provenance, &format!("add working copy {name}"), |mut_repo, ws| {
+            block_on(mut_repo.check_out(ws, &parent)).ctx("starting the working copy's change")
+        })
     }
 
     /// Makes a working copy `name` at `path` that edits the existing change `rev` (to rebuild a deleted working copy
@@ -485,38 +518,69 @@ impl Repo {
         rev: &Rev<'_>,
         provenance: &Provenance,
     ) -> Result<ChangeInfo> {
-        let state = self.wc_state_path(name);
-        std::fs::create_dir(&state).map_err(Error::io(state.display()))?;
         let repo = self.head()?;
         let commit = self.resolve(&repo, rev)?;
+        self.create_working_copy(name, path, provenance, &format!("open working copy {name}"), |mut_repo, ws| {
+            block_on(mut_repo.edit(ws, &commit)).ctx("opening the change for editing")?;
+            Ok(commit.clone())
+        })
+    }
+
+    /// Registers working copy `name` with the change `register` gives it, then writes its state and its files.
+    /// A crash at any step can be resumed by calling again with the same name and directory: the state directory and
+    /// its binding to `path` come first, and a name registered by an earlier attempt whose state was never finished
+    /// is finished here with the change it was registered with, not registered twice.
+    fn create_working_copy(
+        &self,
+        name: &str,
+        path: &Path,
+        provenance: &Provenance,
+        description: &str,
+        register: impl FnOnce(&mut MutableRepo, WorkspaceNameBuf) -> Result<Commit>,
+    ) -> Result<ChangeInfo> {
+        let state = self.wc_state_path(name)?;
+        if state.join(WC_READY_FILE).exists() {
+            return Err(Error::Refused(format!("working copy {name} already exists")));
+        }
+        std::fs::create_dir_all(&state).map_err(Error::io(state.display()))?;
+        Self::bind_wc_path(&state, path)?;
         let ws = WorkspaceNameBuf::from(name);
-        let mut tx = repo.start_transaction();
-        block_on(tx.repo_mut().edit(ws.clone(), &commit)).ctx("opening the change for editing")?;
-        let repo = self.commit(tx, &format!("open working copy {name}"), provenance)?;
+        let repo = self.head()?;
+        let (repo, wc_commit) = match repo.view().get_wc_commit_id(&ws) {
+            Some(id) => {
+                let commit = repo.store().get_commit(id).ctx("reading the working copy's change")?;
+                (repo, commit)
+            }
+            None => {
+                let mut tx = repo.start_transaction();
+                let commit = register(tx.repo_mut(), ws.clone())?;
+                (self.commit(tx, description, provenance)?, commit)
+            }
+        };
+        kill_point("wc.add.published");
         let wc = LoomWorkingCopyFactory
             .init_working_copy(
                 repo.store().clone(),
                 path.to_path_buf(),
-                state,
+                state.clone(),
                 repo.op_id().clone(),
                 ws,
                 &self.settings,
             )
             .ctx("creating the working copy")?;
         let mut locked = block_on(wc.start_mutation()).ctx("locking the working copy")?;
-        block_on(locked.check_out(&commit)).ctx("writing the working copy's files")?;
+        block_on(locked.check_out(&wc_commit)).ctx("writing the working copy's files")?;
         block_on(locked.finish(repo.op_id().clone())).ctx("saving the working copy state")?;
-        self.info(&commit)
+        let ready = state.join(WC_READY_FILE);
+        std::fs::write(&ready, b"").map_err(Error::io(ready.display()))?;
+        self.info(&wc_commit)
     }
 
     fn load_wc(&self, name: &str, path: &Path) -> Result<Box<dyn jj_lib::working_copy::WorkingCopy>> {
+        let state = self.wc_state_path(name)?;
+        Self::check_wc_path(&state, path)?;
         LoomWorkingCopyFactory
-            .load_working_copy(
-                self.loader.store().clone(),
-                path.to_path_buf(),
-                self.wc_state_path(name),
-                &self.settings,
-            )
+            .load_working_copy(self.loader.store().clone(), path.to_path_buf(), state, &self.settings)
             .ctx("loading the working copy")
     }
 
@@ -725,12 +789,20 @@ impl Repo {
         let repo = self.head()?;
         let source = self.resolve(&repo, source)?;
         let dest = self.resolve(&repo, dest)?;
+        // A change cannot move onto itself or onto its own descendant: the history would loop.
+        if block_on(repo.index().is_ancestor(source.id(), dest.id())).ctx("checking ancestry")? {
+            return Err(Error::Refused(format!(
+                "change {} cannot be moved onto {}: that is the change itself or one of its descendants",
+                source.change_id().reverse_hex(),
+                to_hex(dest.id())
+            )));
+        }
         let mut tx = repo.start_transaction();
         // jj's `move_commits` writes each rebased commit itself, and refuses one whose id already exists, which is
         // what moving a stack back onto a parent it had within the same second produces. The same walk is done here
         // so every rewritten commit goes through `write_unique`.
         let new_parents = std::collections::HashMap::from([(source.id().clone(), vec![dest.id().clone()])]);
-        let mut rebased: Vec<CommitId> = vec![];
+        let mut rebased: Vec<Commit> = vec![];
         block_on(tx.repo_mut().transform_descendants_with_options(
             vec![source.id().clone()],
             &RevsetExpression::none(),
@@ -743,23 +815,18 @@ impl Repo {
                 let old = rewriter.old_commit().clone();
                 let parents = rewriter.new_parents().to_vec();
                 let builder = CommitRewriter::new(rewriter.repo_mut(), old.clone(), parents).rebase().await?.detach();
-                write_unique(rewriter.repo_mut(), builder).await?;
-                rebased.push(old.id().clone());
+                rebased.push(write_unique(rewriter.repo_mut(), builder).await?);
                 Ok(())
             },
         ))
         .ctx("rebasing")?;
-        let repo = self.commit(
+        self.commit(
             tx,
             &format!("rebase change {} onto {}", source.change_id().reverse_hex(), to_hex(dest.id())),
             provenance,
         )?;
-        let mut out = vec![];
-        for old in &rebased {
-            let old_commit = repo.store().get_commit(old).ctx("reading a rebased commit")?;
-            let now = self.resolve(&repo, &Rev::Change(&old_commit.change_id().reverse_hex()))?;
-            out.push(self.info(&now)?);
-        }
+        // The commits this rebase wrote, not a lookup by change id: a divergent change has more than one.
+        let mut out = rebased.iter().map(|c| self.info(c)).collect::<Result<Vec<_>>>()?;
         out.sort_by(|a, b| a.change_id.cmp(&b.change_id));
         Ok(out)
     }
@@ -782,8 +849,7 @@ impl Repo {
         let builder = block_on(tx.repo_mut().rewrite_commit(&commit)).set_tree(new_tree).detach();
         let new = block_on(write_unique(tx.repo_mut(), builder)).ctx("resolving")?;
         self.commit(tx, "resolve conflict", provenance)?;
-        let repo = self.head()?;
-        self.info(&self.resolve(&repo, &Rev::Change(&new.change_id().reverse_hex()))?)
+        self.info(&new)
     }
 
     /// The sides of a conflicted path, as file contents (`None` where a side deleted the file), in the order
