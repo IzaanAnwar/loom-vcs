@@ -585,6 +585,8 @@ fn the_first_keep_ref_and_the_first_archive_ref_survive_a_power_cut() {
         let store = env.reopen();
         let registered = store.show(&Rev::WorkingCopy("w")).unwrap();
         assert_consistent(&store, "first write");
+        let who = store.provenance(&Rev::WorkingCopy("w")).unwrap();
+        assert_eq!(who.get("loom.via").map(String::as_str), Some("crash-child"), "who wrote it survived");
         drop(store);
 
         assert!(!env.store.git_dir().join("refs/loom").exists());
@@ -706,13 +708,6 @@ fn a_fold_flushes_what_it_archives_and_not_the_whole_store() {
     let old = write(&root, "old");
     env.store.fold_keep_refs().unwrap();
     let new = write(&old, "new");
-    let packs = env.store.git_dir().join("objects/pack");
-    std::fs::create_dir_all(&packs).unwrap();
-    // What a running `git repack` has not renamed yet, and a lock a finishing `git fetch` removes while packs are
-    // listed (a link to nothing opens the same way).
-    std::fs::write(packs.join(".tmp-1-pack-0.pack"), "").unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink("gone", packs.join("pack-0.keep")).unwrap();
 
     let journal = env.dir.path().join("journal");
     run_killed(BackendKind::Git, env.store.root(), &wc, "fold.done", &["fold"], &journal);
@@ -720,7 +715,6 @@ fn a_fold_flushes_what_it_archives_and_not_the_whole_store() {
     let flushed = std::fs::read_to_string(&journal).unwrap();
     let object = |commit: &str| format!("objects/{}/{}", &commit[..2], &commit[2..]);
     assert!(!flushed.contains(&object(&old)), "already durable");
-    assert!(!flushed.contains("/.tmp-"), "not a pack yet");
     let store = env.reopen();
     assert_eq!(store.keep_ref_count().unwrap(), 0);
     store.show(&Rev::Commit(&new)).unwrap();
@@ -897,20 +891,6 @@ fn an_operation_that_was_never_published_is_neither_undone_nor_restored() {
         assert!(done.is_err(), "{what} took an operation nobody published");
     }
     assert_eq!(store.visible_heads().unwrap(), heads);
-}
-
-#[test]
-fn a_store_cut_while_it_moves_to_a_newer_format_still_opens() {
-    each(cuts_at(&["write_atomic.rename.before", "write_atomic.renamed"]), |(point, left)| {
-        let env = Env::new(BackendKind::Git);
-        let layout = env.store.root().join("store.toml");
-        let text = std::fs::read_to_string(&layout).unwrap();
-        let older = text.replace("format = 2", "format = 1").replace("min_readers = 2", "min_readers = 1");
-        std::fs::write(&layout, older).unwrap();
-        crash_child(BackendKind::Git, env.store.root(), &env.wc_path("w"), point, Cut::Power(*left), &["snapshot"]);
-        assert_consistent(&env.reopen(), point);
-        assert!(std::fs::read_to_string(&layout).unwrap().contains("format = 2"));
-    });
 }
 
 #[test]

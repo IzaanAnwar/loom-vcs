@@ -5,7 +5,6 @@
 //!   snapshot                  snapshot the working copy
 //!   write-snapshot <f> <text> write a file into the working copy, then snapshot
 //!   update                    bring the working copy's files up to date with its change
-//!   rebase <change> <commit>  rebase a change (and its descendants) onto a commit
 //!   describe <text>           describe the working copy's change
 //!   add [parent]              make the working copy, on a commit (the root commit when none is given)
 //!   edit <commit>             make the working copy, editing an existing change
@@ -46,7 +45,6 @@ fn main() {
     let result = match (action.as_str(), rest) {
         ("snapshot", []) => store.snapshot(wc, wc_path, &prov).map(|_| ()),
         ("update", []) => store.update(wc, wc_path, &prov).map(|_| ()),
-        ("rebase", [change, onto]) => store.rebase(&Rev::Change(change), &Rev::Commit(onto), &prov).map(|_| ()),
         ("write-snapshot", [file, text]) => {
             std::fs::write(wc_path.join(file), text).expect("writing the file");
             store.snapshot(wc, wc_path, &prov).map(|_| ())

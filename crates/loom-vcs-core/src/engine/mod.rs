@@ -9,7 +9,7 @@
 //! A store lives in one directory that no agent can write:
 //!
 //! ```text
-//! <store>/store.toml  format version and the oldest format a reader must understand
+//! <store>/store.toml  the store's format
 //! <store>/repo/       jj's stores: backend metadata (store/), operations, operation heads, index
 //! <store>/bridge/     a bare git repository: the commit store itself (git backend) or the export target (native)
 //! <store>/wc/<wc>/    each working copy's state; the working copy's own tree holds nothing but files
