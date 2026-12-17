@@ -17,6 +17,7 @@
 pub(crate) mod backend;
 pub(crate) mod durable;
 mod fsck;
+mod import_check;
 pub(crate) mod keep;
 pub(crate) mod object_copy;
 pub(crate) mod op_heads;
@@ -571,11 +572,22 @@ impl Store for GitStore {
                 .ctx("peeling the git ref to a commit")?
                 .id;
             // jj's git backend reads commits from the store's own repository, so the objects are copied there, read
-            // through gix: git itself never runs on the clone.
+            // through gix: git itself never runs on the clone. Nothing reaches the engine before its trees are
+            // checked; until then no ref names the copied objects.
             let before = self.packs_before();
             object_copy::copy_reachable(&repo, &self.git_dir, tip, &[])?;
             self.wrote_packs(&before);
-            git_cmd::run(&self.git_dir, ["update-ref", import.store_ref.as_str(), &tip.to_string()])?;
+            let tip_hex = tip.to_string();
+            let incoming = format!("refs/loom/incoming/{}", import.store_ref.trim_start_matches("refs/"));
+            if let Some(problem) = import_check::check_new_trees(&self.git_dir, &tip_hex, &incoming)? {
+                let refused = format!("refs/loom/refused/{}", import.store_ref.trim_start_matches("refs/"));
+                git_cmd::run(&self.git_dir, ["update-ref", refused.as_str(), &tip_hex])?;
+                return Err(Error::Refused(format!(
+                    "{} (commit {tip_hex}) cannot be imported: {problem}. Its objects are kept in the store under {refused}",
+                    import.source_ref
+                )));
+            }
+            git_cmd::run(&self.git_dir, ["update-ref", import.store_ref.as_str(), &tip_hex])?;
             self.wrote_ref(&import.store_ref);
             report.refs.push((import.clone(), CommitId::from_bytes(tip.as_bytes())));
         }
