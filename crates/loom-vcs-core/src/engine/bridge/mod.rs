@@ -1,5 +1,9 @@
 //! Moving commits in and out of a store: from and to git repositories, and between stores as bundles.
 
+mod remote;
+
+pub use self::remote::{ALWAYS_PROTECTED, FetchReport, PushReport};
+
 use std::path::Path;
 
 use futures::StreamExt as _;

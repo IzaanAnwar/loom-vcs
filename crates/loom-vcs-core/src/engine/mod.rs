@@ -20,6 +20,7 @@ pub mod op_context;
 pub mod store;
 mod store_git;
 
+pub use self::bridge::{ALWAYS_PROTECTED, FetchReport, PushReport};
 pub use self::model::{
     ArchiveFile, ChangeInfo, Identity, OpInfo, Provenance, Repo, Rev, SnapshotOutcome, StoreOptions, StoreStats,
 };
