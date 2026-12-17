@@ -1,15 +1,18 @@
 //! Spike S2/S3/S4 measurements: how fast each clone method makes a working copy from a seed, and what it costs.
 //!
-//!   clone_bench <seed-dir> <out-dir> [runs]
-//!   clone_bench limit <out-dir> <max>    clone one 64 KiB file until the file system refuses (per-block limits)
+//!   clone_bench <seed-dir> <out-dir> [runs]          every method of this platform, per thread count
+//!   clone_bench wct1 <seed-dir> <out-dir> [runs]     WC-T1: clone plus manifest verification, per-file fallback
+//!   clone_bench seed <new-dir> <entries>             write a synthetic seed of tiny files with <entries> entries
+//!   clone_bench limit <out-dir> <max>                clone one 64 KiB file until the file system refuses
 //!
 //! The seed is only read. Every clone goes into <out-dir> (which must not exist) and is removed at the end; nothing
-//! else is touched. Prints one table row per method and thread count.
+//! else is touched.
 
-use std::path::Path;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use loom_vcs_core::wc::clone::{self, Method};
+use loom_vcs_core::wc::manifest::{Lister, Manifest};
 
 fn count(dir: &Path) -> (u64, u64) {
     let (mut files, mut bytes) = (0, 0);
@@ -42,6 +45,10 @@ fn free_bytes(_: &Path) -> u64 {
     0
 }
 
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get())
+}
+
 fn limit(out: &Path, max: usize) {
     std::fs::create_dir(out).expect("the output directory must not exist");
     let src = out.join("block.bin");
@@ -62,27 +69,205 @@ fn limit(out: &Path, max: usize) {
     std::fs::remove_dir_all(out).expect("removing this run's clones");
 }
 
+/// A deterministic tree shaped like a dependency-heavy repo: about 8.5% directories (70% of them under one `deps`
+/// subtree, four children per directory), 3% symlinks, the rest files of 0 to 3,500 bytes, 5% executable.
+fn make_seed(root: &Path, entries: usize) {
+    std::fs::create_dir(root).expect("the seed directory must not exist");
+    let ndirs = (entries * 85 / 1000).max(13);
+    let nlinks = entries * 3 / 100;
+    let nfiles = entries - ndirs - nlinks;
+    let mut dirs: Vec<PathBuf> = vec![root.to_path_buf()];
+    for k in 1..=12 {
+        dirs.push(root.join(if k == 1 { "deps".to_string() } else { format!("src{k}") }));
+    }
+    let (mut deps, mut rest): (Vec<usize>, Vec<usize>) = (vec![1], (2..=12).collect());
+    for k in 13..ndirs {
+        let list = if k % 10 < 7 { &mut deps } else { &mut rest };
+        let parent = list[(list.len() - 1) / 4];
+        dirs.push(dirs[parent].join(format!("d{k}")));
+        list.push(k);
+    }
+    for d in &dirs[1..] {
+        std::fs::create_dir(d).unwrap();
+    }
+    let dirs = &dirs;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..cores() {
+            s.spawn(|| {
+                loop {
+                    let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if j >= nfiles + nlinks {
+                        break;
+                    }
+                    let mut x = (j as u64).wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    x ^= x >> 29;
+                    let dir = &dirs[(j * 7919) % dirs.len()];
+                    if j < nfiles {
+                        let size = (x % 3500) as usize;
+                        let body: Vec<u8> = (0..size).map(|i| b"loom vcs seed \n"[(i + j) % 15]).collect();
+                        let path = dir.join(format!("f{j}.txt"));
+                        std::fs::write(&path, body).unwrap();
+                        #[cfg(unix)]
+                        if j % 20 == 0 {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                        }
+                    } else {
+                        #[cfg(unix)]
+                        std::os::unix::fs::symlink(format!("../f{}.txt", x % nfiles as u64), dir.join(format!("l{j}")))
+                            .unwrap();
+                    }
+                }
+            });
+        }
+    });
+    println!("seed {}: {} directories, {nfiles} files, {nlinks} symlinks", root.display(), ndirs);
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e3
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    if v.is_empty() { 0.0 } else { v[v.len() / 2] }
+}
+
+fn remove(dst: &Path) {
+    // Only this run's own clone is removed; the seed is never written.
+    if dst.symlink_metadata().is_ok() {
+        std::fs::remove_dir_all(dst).expect("removing this run's clone");
+    }
+}
+
+/// WC-T1: clone plus verification at the seed's size, per-file fallback, and the parts each is made of.
+fn wct1(seed: &Path, out: &Path, runs: usize) {
+    std::fs::create_dir(out).expect("the output directory must not exist");
+    let n = cores();
+    let free_at_start = free_bytes(out);
+    let started = Instant::now();
+    let manifest = Manifest::scan(seed, n, Lister::Bulk).unwrap();
+    let scan_bulk = started.elapsed();
+    let started = Instant::now();
+    let portable = Manifest::scan(seed, n, Lister::Portable).unwrap();
+    let scan_portable = started.elapsed();
+    assert_eq!(portable, manifest, "the two listers disagree on the seed");
+    let bytes = manifest.encode();
+    let started = Instant::now();
+    let decoded = Manifest::decode(&bytes).unwrap();
+    let decode = started.elapsed();
+    assert_eq!(decoded, manifest);
+    let sampled = manifest.dirs.values().flatten().filter(|e| e.sample.is_some()).count();
+    println!(
+        "seed: {} entries in {} directories; {sampled} files sampled; {n} cores; free disk {:.2} GB",
+        manifest.entry_count(),
+        manifest.dirs.len(),
+        free_at_start as f64 / 1e9
+    );
+    println!(
+        "manifest (once per seed): scan bulk {:.0} ms, scan portable {:.0} ms, encoded {:.2} MB, decode {:.0} ms",
+        ms(scan_bulk),
+        ms(scan_portable),
+        bytes.len() as f64 / 1e6,
+        ms(decode)
+    );
+    println!("| step | method | threads | run | ms |");
+    let mut totals: std::collections::BTreeMap<String, Vec<f64>> = Default::default();
+    let mut record = |key: String, run: usize, t: f64| {
+        println!("| {key} | {run} | {t:.0} |");
+        totals.entry(key).or_default().push(t);
+    };
+    for run in 0..runs {
+        for method in [Method::DirClonefile, Method::TreeClonefile] {
+            let dst = out.join(format!("{}-{run}", method.name()));
+            let stats = clone::clone_tree(seed, &dst, method, n).unwrap();
+            let started = Instant::now();
+            let v = manifest.verify(&dst, n, Lister::Bulk).unwrap();
+            let verify = started.elapsed();
+            assert!(v.is_ok(), "{} differs from the seed: {:?}", method.name(), v.mismatches);
+            record(format!("clone | {} | {n}", method.name()), run, ms(stats.elapsed));
+            record(format!("verify bulk | {} | {n}", method.name()), run, ms(verify));
+            record(format!("clone+verify | {} | {n}", method.name()), run, ms(stats.elapsed + verify));
+            if method == Method::DirClonefile {
+                for (lister, threads) in [(Lister::Bulk, 1), (Lister::Bulk, 4), (Lister::Portable, 1), (Lister::Portable, n)] {
+                    let started = Instant::now();
+                    let v = manifest.verify(&dst, threads, lister).unwrap();
+                    assert!(v.is_ok());
+                    record(format!("verify {lister:?} | (on the dir clone) | {threads}"), run, ms(started.elapsed()));
+                }
+            }
+            remove(&dst);
+        }
+        // The production path: decode the stored manifest, clone with the ladder, verify.
+        let dst = out.join(format!("ladder-{run}"));
+        let started = Instant::now();
+        let m = Manifest::decode(&bytes).unwrap();
+        let got = clone::clone_verified(seed, &m, &dst, n).unwrap();
+        let total = started.elapsed();
+        assert!(got.set_aside.is_empty(), "{:?}", got.set_aside);
+        record(format!("decode+clone+verify (clone_verified) | {} | {n}", got.method.name()), run, ms(total));
+        remove(&dst);
+        // The per-file fallback.
+        let dst = out.join(format!("file-{run}"));
+        let stats = clone::clone_tree(seed, &dst, Method::FileClonefile, n).unwrap();
+        let started = Instant::now();
+        let v = manifest.verify(&dst, n, Lister::Bulk).unwrap();
+        let verify = started.elapsed();
+        assert!(v.is_ok(), "{:?}", v.mismatches);
+        record(format!("clone | file_clonefile | {n}"), run, ms(stats.elapsed));
+        record(format!("clone+verify | file_clonefile | {n}"), run, ms(stats.elapsed + verify));
+        if run == 0 {
+            let private = clone::private_bytes(&dst).ok().flatten().map_or(-1.0, |b| b as f64 / 1e6);
+            println!("private bytes of a per-file clone: {private:.1} MB");
+        }
+        remove(&dst);
+    }
+    for method in [Method::CopyfileClone, Method::Copy] {
+        let dst = out.join(method.name());
+        let free_before = free_bytes(out);
+        let stats = clone::clone_tree(seed, &dst, method, n).unwrap();
+        let drop = free_before.saturating_sub(free_bytes(out)) as f64 / 1e6;
+        let v = manifest.verify(&dst, n, Lister::Bulk).unwrap();
+        assert!(v.is_ok(), "{:?}", v.mismatches);
+        let private = clone::private_bytes(&dst).ok().flatten().map_or(-1.0, |b| b as f64 / 1e6);
+        record(format!("clone | {} | {n}", method.name()), 0, ms(stats.elapsed));
+        println!("{}: private {private:.1} MB, free-disk drop {drop:.0} MB", method.name());
+        remove(&dst);
+    }
+    println!("medians over {runs} runs:");
+    for (key, v) in &totals {
+        println!("| {key} | median {:.0} ms | min {:.0} | max {:.0} |", median(v.clone()), v.iter().copied().fold(f64::MAX, f64::min), v.iter().copied().fold(0.0, f64::max));
+    }
+    std::fs::remove_dir(out).expect("removing the empty output directory");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("limit") {
-        return limit(Path::new(&args[2]), args[3].parse().unwrap());
+    match args.get(1).map(String::as_str) {
+        Some("limit") => return limit(Path::new(&args[2]), args[3].parse().unwrap()),
+        Some("seed") => return make_seed(Path::new(&args[2]), args[3].parse().unwrap()),
+        Some("wct1") => {
+            let runs = args.get(4).map_or(5, |r| r.parse().unwrap());
+            return wct1(Path::new(&args[2]), Path::new(&args[3]), runs);
+        }
+        _ => {}
     }
     let (Some(seed), Some(out)) = (args.get(1), args.get(2)) else {
-        eprintln!("usage: clone_bench <seed-dir> <out-dir> [runs]");
+        eprintln!("usage: clone_bench [wct1] <seed-dir> <out-dir> [runs] | seed <new-dir> <entries> | limit <out> <max>");
         std::process::exit(2);
     };
     let runs: usize = args.get(3).map_or(3, |r| r.parse().unwrap());
     let (seed, out) = (Path::new(seed), Path::new(out));
     std::fs::create_dir(out).expect("the output directory must not exist");
     let (files, bytes) = count(seed);
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let cores = cores();
     println!("seed: {files} files, {:.2} GB; {cores} cores; ladder {:?}", bytes as f64 / 1e9, clone::ladder());
-    println!("| method | threads | run | seconds | entries | private MB | free-disk drop MB |");
+    println!("| method | threads | run | seconds | clone calls | private MB | free-disk drop MB |");
     let mut plans: Vec<(Method, usize)> = vec![];
-    for method in clone::ladder() {
+    for method in clone::methods() {
         match method {
-            Method::Copy => plans.push((method, cores)),
-            Method::BtrfsSnapshot => plans.push((method, 1)),
+            Method::Copy | Method::TreeClonefile | Method::BtrfsSnapshot => plans.push((method, cores)),
             _ => {
                 for t in [1, 4, cores] {
                     if !plans.contains(&(method, t)) {
@@ -109,15 +294,12 @@ fn main() {
                     println!(
                         "| {} | {threads} | {run} | {secs:.3} | {} | {private} | {drop:.0} |",
                         method.name(),
-                        stats.entries
+                        stats.calls
                     );
                 }
                 Err(e) => println!("| {} | {threads} | {run} | failed: {e} | | | |", method.name()),
             }
-            // Only this run's own clone is removed; the seed is never written.
-            if dst.symlink_metadata().is_ok() {
-                std::fs::remove_dir_all(&dst).expect("removing this run's clone");
-            }
+            remove(&dst);
             if method == Method::Copy {
                 break;
             }

@@ -5,18 +5,21 @@
 //!
 //! | Platform | Methods |
 //! |---|---|
-//! | macOS (APFS) | `copyfile(3)` with `COPYFILE_CLONE | COPYFILE_RECURSIVE`, in parallel per top-level entry; directory `clonefile(2)`; copy |
+//! | macOS (APFS) | directory `clonefile(2)` per top-level entry, in parallel, verified against the seed's manifest; per-file `clonefile(2)` |
 //! | Linux (btrfs) | subvolume snapshot; `FICLONE` per file in parallel; copy |
 //! | Linux (XFS, bcachefs) | `FICLONE` per file in parallel; copy |
 //! | Windows (ReFS, Dev Drive) | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` per file in parallel; copy |
 //!
-//! A clone never hardlinks: a write through a hardlink would change the seed and every other working copy.
+//! A clone never hardlinks: a write through a hardlink would change the seed and every other working copy. When every
+//! rung fails, the caller makes a lazy working copy instead; a byte copy of a large tree is what clones exist to avoid,
+//! so [`Method::Copy`] is never on a ladder that has a clone rung.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use crate::wc::manifest::{Lister, Manifest, Verification};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -24,13 +27,18 @@ pub enum Method {
     CopyfileClone,
     /// macOS: one `clonefile(2)` call per top-level entry, in parallel (clonefile(2) discourages directories).
     DirClonefile,
+    /// macOS: one `clonefile(2)` call for the whole tree.
+    TreeClonefile,
+    /// macOS: directories recreated, every file cloned with its own `clonefile(2)` call, in parallel.
+    FileClonefile,
     /// Linux btrfs: the seed is a subvolume; the clone is a writable snapshot of it.
     BtrfsSnapshot,
     /// Linux: `ioctl(FICLONE)` per file, in parallel.
     Ficlone,
     /// Windows ReFS and Dev Drive: `FSCTL_DUPLICATE_EXTENTS_TO_FILE` per file, in parallel.
     BlockClone,
-    /// A plain copy of every byte; works everywhere, shares nothing.
+    /// A plain copy of every byte through a buffer; works everywhere, shares nothing. (`std::fs::copy` would clone on
+    /// APFS, and `copy_file_range` may reflink on Linux.)
     Copy,
 }
 
@@ -39,6 +47,8 @@ impl Method {
         match self {
             Self::CopyfileClone => "copyfile_clone",
             Self::DirClonefile => "dir_clonefile",
+            Self::TreeClonefile => "tree_clonefile",
+            Self::FileClonefile => "file_clonefile",
             Self::BtrfsSnapshot => "btrfs_snapshot",
             Self::Ficlone => "ficlone",
             Self::BlockClone => "block_clone",
@@ -50,7 +60,7 @@ impl Method {
 /// This platform's ladder, best first.
 pub fn ladder() -> Vec<Method> {
     if cfg!(target_os = "macos") {
-        vec![Method::CopyfileClone, Method::DirClonefile, Method::Copy]
+        vec![Method::DirClonefile, Method::FileClonefile]
     } else if cfg!(target_os = "linux") {
         vec![Method::BtrfsSnapshot, Method::Ficlone, Method::Copy]
     } else if cfg!(windows) {
@@ -60,9 +70,23 @@ pub fn ladder() -> Vec<Method> {
     }
 }
 
+/// Every method this platform can run, ladder or not, for measurements and tests.
+pub fn methods() -> Vec<Method> {
+    if cfg!(target_os = "macos") {
+        vec![Method::DirClonefile, Method::TreeClonefile, Method::FileClonefile, Method::CopyfileClone, Method::Copy]
+    } else {
+        let mut m = ladder();
+        if !m.contains(&Method::Copy) {
+            m.push(Method::Copy);
+        }
+        m
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
-    pub entries: u64,
+    /// Clone calls made: one per top-level entry for directory clones, one per file for per-file methods.
+    pub calls: u64,
     pub elapsed: Duration,
 }
 
@@ -75,43 +99,30 @@ pub fn clone_tree(src: &Path, dst: &Path, method: Method, threads: usize) -> Res
         return Err(Error::NotFound(format!("{} is not a directory", src.display())));
     }
     let started = Instant::now();
-    let entries = match method {
+    let calls = match method {
         Method::CopyfileClone | Method::DirClonefile => per_top_level_entry(src, dst, threads, method)?,
+        Method::TreeClonefile => {
+            platform::clonefile(src, dst)?;
+            1
+        }
         Method::BtrfsSnapshot => platform::btrfs_snapshot(src, dst)?,
-        Method::Ficlone | Method::BlockClone | Method::Copy => per_file(src, dst, threads, method)?,
+        Method::FileClonefile | Method::Ficlone | Method::BlockClone | Method::Copy => {
+            per_file(src, dst, threads, method)?
+        }
     };
-    Ok(Stats { entries, elapsed: started.elapsed() })
+    Ok(Stats { calls, elapsed: started.elapsed() })
 }
 
 /// Clones one regular file with `method` (never through a hardlink).
 pub fn clone_file(src: &Path, dst: &Path, method: Method) -> Result<()> {
     match method {
         Method::CopyfileClone => platform::copyfile_clone(src, dst),
-        Method::DirClonefile => platform::clonefile(src, dst),
+        Method::DirClonefile | Method::TreeClonefile | Method::FileClonefile => platform::clonefile(src, dst),
         Method::Ficlone => platform::ficlone(src, dst),
         Method::BlockClone => platform::block_clone(src, dst),
-        Method::Copy => std::fs::copy(src, dst).map(|_| ()).map_err(Error::io(src.display())),
+        Method::Copy => byte_copy(src, dst),
         Method::BtrfsSnapshot => Err(Error::Refused("a snapshot clones a subvolume, not a file".into())),
     }
-}
-
-/// Tries each method of the ladder in turn; returns the one that worked. A failed attempt leaves nothing behind
-/// except a partial clone in `dst`, which is moved aside to `<dst>.failed-<method>` (never deleted).
-pub fn clone_with_ladder(src: &Path, dst: &Path, threads: usize) -> Result<(Method, Stats)> {
-    let mut last = None;
-    for method in ladder() {
-        match clone_tree(src, dst, method, threads) {
-            Ok(stats) => return Ok((method, stats)),
-            Err(e) => {
-                if dst.symlink_metadata().is_ok() {
-                    let aside = PathBuf::from(format!("{}.failed-{}", dst.display(), method.name()));
-                    std::fs::rename(dst, &aside).map_err(Error::io(aside.display()))?;
-                }
-                last = Some(e);
-            }
-        }
-    }
-    Err(last.unwrap_or_else(|| Error::Refused("no clone method on this platform".into())))
 }
 
 fn run_parallel<T: Send>(items: Vec<T>, threads: usize, f: impl Fn(T) -> Result<u64> + Sync) -> Result<u64> {
@@ -183,15 +194,105 @@ fn per_file(src: &Path, dst: &Path, threads: usize, method: Method) -> Result<u6
     let count = files.len() as u64;
     run_parallel(files, threads, |(from, to)| {
         match method {
+            Method::FileClonefile => platform::clonefile(&from, &to)?,
             Method::Ficlone => platform::ficlone(&from, &to)?,
             Method::BlockClone => platform::block_clone(&from, &to)?,
-            _ => {
-                std::fs::copy(&from, &to).map_err(Error::io(from.display()))?;
-            }
+            _ => byte_copy(&from, &to)?,
         }
         Ok(1)
     })?;
     Ok(count)
+}
+
+/// Copies every byte through a buffer, then the permission bits. Never asks the file system to share blocks.
+fn byte_copy(src: &Path, dst: &Path) -> Result<()> {
+    use std::io::{Read as _, Write as _};
+    let mut from = std::fs::File::open(src).map_err(Error::io(src.display()))?;
+    let perms = from.metadata().map_err(Error::io(src.display()))?.permissions();
+    let mut to =
+        std::fs::OpenOptions::new().write(true).create_new(true).open(dst).map_err(Error::io(dst.display()))?;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = from.read(&mut buf).map_err(Error::io(src.display()))?;
+        if n == 0 {
+            break;
+        }
+        to.write_all(&buf[..n]).map_err(Error::io(dst.display()))?;
+    }
+    std::fs::set_permissions(dst, perms).map_err(Error::io(dst.display()))
+}
+
+/// A clone that matched the seed's manifest, and what it took to get one.
+#[derive(Debug)]
+pub struct VerifiedClone {
+    pub method: Method,
+    pub clone_time: Duration,
+    pub verify_time: Duration,
+    pub verification: Verification,
+    /// Clones that failed or did not match, moved aside (never deleted), with the reason.
+    pub set_aside: Vec<(PathBuf, String)>,
+}
+
+/// Clones `seed` to `dst` with the first rung of the ladder whose result matches `manifest`. A failed or mismatched
+/// clone is moved aside to `<dst>.unverified-<method>` and kept; the next rung is tried. When no rung gives a
+/// matching tree, nothing is left at `dst` and the error names every clone set aside.
+pub fn clone_verified(seed: &Path, manifest: &Manifest, dst: &Path, threads: usize) -> Result<VerifiedClone> {
+    clone_verified_with(seed, manifest, dst, threads, &ladder(), &|_, _| {})
+}
+
+pub(crate) fn clone_verified_with(
+    seed: &Path,
+    manifest: &Manifest,
+    dst: &Path,
+    threads: usize,
+    methods: &[Method],
+    after_clone: &dyn Fn(Method, &Path),
+) -> Result<VerifiedClone> {
+    let mut set_aside = vec![];
+    for &method in methods {
+        let started = Instant::now();
+        let outcome = clone_tree(seed, dst, method, threads);
+        let clone_time = started.elapsed();
+        let reason = match outcome {
+            Err(e) => {
+                if dst.symlink_metadata().is_err() {
+                    set_aside.push((dst.to_path_buf(), format!("{}: {e} (nothing written)", method.name())));
+                    continue;
+                }
+                format!("{}: {e}", method.name())
+            }
+            Ok(_) => {
+                after_clone(method, dst);
+                let started = Instant::now();
+                let verification = manifest.verify(dst, threads, Lister::Bulk)?;
+                let verify_time = started.elapsed();
+                if verification.is_ok() {
+                    return Ok(VerifiedClone { method, clone_time, verify_time, verification, set_aside });
+                }
+                format!(
+                    "{}: {} differences from the seed, first: {}",
+                    method.name(),
+                    verification.mismatch_count,
+                    verification.mismatches.join("; ")
+                )
+            }
+        };
+        let aside = free_name(&format!("{}.unverified-{}", dst.display(), method.name()));
+        std::fs::rename(dst, &aside).map_err(Error::io(aside.display()))?;
+        set_aside.push((aside, reason));
+    }
+    let list: Vec<String> = set_aside.iter().map(|(p, why)| format!("{} ({why})", p.display())).collect();
+    Err(Error::Refused(format!("no clone of {} matched its manifest: {}", seed.display(), list.join(", "))))
+}
+
+fn free_name(base: &str) -> PathBuf {
+    let mut candidate = PathBuf::from(base);
+    let mut n = 1;
+    while candidate.symlink_metadata().is_ok() {
+        candidate = PathBuf::from(format!("{base}-{n}"));
+        n += 1;
+    }
+    candidate
 }
 
 /// Bytes of `path` (a file or tree) not shared with any other file through clones, on file systems that report it.
@@ -615,11 +716,11 @@ mod tests {
     }
 
     #[test]
-    fn every_method_on_the_ladder_makes_an_identical_tree_that_writes_never_reach_the_seed() {
+    fn every_method_makes_an_identical_tree_that_writes_never_reach_the_seed() {
         let dir = tempfile::tempdir().unwrap();
         let seed = dir.path().join("seed");
         tree(&seed);
-        for method in ladder().into_iter().filter(|m| *m != Method::BtrfsSnapshot) {
+        for method in methods().into_iter().filter(|m| *m != Method::BtrfsSnapshot) {
             let dst = dir.path().join(method.name());
             // APFS clones everywhere on macOS; on Linux and Windows CI the disk may be ext4 or NTFS, where only a
             // copy works, and the ladder moves on.
@@ -640,6 +741,62 @@ mod tests {
                 "{} wrote through",
                 method.name()
             );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_byte_copy_shares_no_blocks_with_its_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("seed");
+        tree(&seed);
+        let dst = dir.path().join("copy");
+        clone_tree(&seed, &dst, Method::Copy, 2).unwrap();
+        let private = private_bytes(&dst).unwrap().expect("APFS reports private size");
+        assert!(private >= 300_000, "a copy owns its blocks: {private}");
+    }
+
+    #[test]
+    fn a_clone_that_differs_from_the_manifest_is_set_aside_and_the_next_rung_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("seed");
+        tree(&seed);
+        let manifest = Manifest::scan(&seed, 2, Lister::Bulk).unwrap();
+        let dst = dir.path().join("wc");
+        let first = methods()[0];
+        let second = *methods().iter().find(|m| **m != first && **m != Method::BtrfsSnapshot).unwrap();
+        let damage = |m: Method, at: &Path| {
+            if m == first {
+                std::fs::remove_file(at.join("top.txt")).unwrap();
+            }
+        };
+        let got = clone_verified_with(&seed, &manifest, &dst, 2, &[first, second], &damage).unwrap();
+        assert_eq!(got.method, second);
+        assert!(got.verification.is_ok());
+        same_tree(&seed, &dst);
+        assert_eq!(got.set_aside.len(), 1);
+        let (aside, why) = &got.set_aside[0];
+        assert!(why.contains("top.txt: missing"), "{why}");
+        assert!(aside.join("a/b/deep.bin").is_file(), "the bad clone is kept, not deleted");
+    }
+
+    #[test]
+    fn when_no_clone_matches_nothing_is_left_in_place_and_every_attempt_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("seed");
+        tree(&seed);
+        let manifest = Manifest::scan(&seed, 2, Lister::Bulk).unwrap();
+        // The seed changed after its manifest was recorded: every clone of it differs.
+        std::fs::write(seed.join("top.txt"), "changed since the manifest\n").unwrap();
+        let dst = dir.path().join("wc");
+        let ladder = [Method::Copy, Method::Copy];
+        let err = clone_verified_with(&seed, &manifest, &dst, 2, &ladder, &|_, _| {}).unwrap_err().to_string();
+        assert!(err.contains("no clone"), "{err}");
+        assert!(dst.symlink_metadata().is_err(), "no unverified tree is left where the working copy goes");
+        let kept = [dir.path().join("wc.unverified-copy"), dir.path().join("wc.unverified-copy-1")];
+        for k in &kept {
+            assert!(k.join("a/b/deep.bin").is_file(), "{} kept", k.display());
+            assert!(err.contains(&k.display().to_string()), "{err}");
         }
     }
 
