@@ -35,22 +35,17 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Checks every tree reachable from `tip` that the store did not have before; `incoming` is the ref the fetch
-/// wrote, left out of what the store had.
-pub(crate) fn check_new_trees(git_dir: &Path, tip: &str, incoming: &str) -> Result<Option<String>> {
-    let out = git_cmd::run(
-        git_dir,
-        [
-            "rev-list",
-            "--objects",
-            "--no-object-names",
-            "--filter=object:type=tree",
-            tip,
-            "--not",
-            &format!("--exclude={incoming}"),
-            "--all",
-        ],
-    )?;
+/// Refs whose history was not validated: refused tips and staging refs of transfers still being checked. Their
+/// trees are never taken as already checked.
+const UNCHECKED: &[&str] = &["refs/loom/refused/*", "refs/loom/incoming/*", "refs/loom/bundle-in/*"];
+
+/// Checks every tree reachable from `tip` that no validated ref already reaches.
+pub(crate) fn check_new_trees(git_dir: &Path, tip: &str) -> Result<Option<String>> {
+    let mut args = vec!["rev-list".to_string(), "--objects".into(), "--no-object-names".into()];
+    args.extend(["--filter=object:type=tree".to_string(), tip.to_string(), "--not".into()]);
+    args.extend(UNCHECKED.iter().map(|p| format!("--exclude={p}")));
+    args.push("--all".into());
+    let out = git_cmd::run(git_dir, &args)?;
     let repo = gix::open_opts(git_dir, gix::open::Options::isolated()).ctx("opening the bridge")?;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let id = gix::ObjectId::from_hex(line.trim().as_bytes())

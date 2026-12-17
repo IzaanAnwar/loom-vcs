@@ -23,7 +23,7 @@ use jj_lib::transaction::UnpublishedOperation;
 use jj_lib::working_copy::SnapshotOptions;
 
 use super::place::{self, Difference, differences, files_only, on_disk};
-use super::{Provenance, Repo, Rev, SnapshotOutcome, StoreImpl, Writer, block_on, nested, write_unique};
+use super::{Provenance, Repo, Rev, SnapshotOutcome, StoreImpl, Writer, block_on, nested, restack, write_unique};
 use crate::engine::store_git::durable;
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
@@ -167,6 +167,9 @@ impl Repo {
                 .set_sign_behavior(SignBehavior::Drop)
                 .detach();
             change = block_on(write_unique(tx.repo_mut(), builder)).ctx("writing the snapshot")?;
+            // Nor are descendants restacked onto it: saving never waits on a signing key.
+            block_on(restack(tx.repo_mut(), vec![current.id().clone()], |_| SignBehavior::Drop))
+                .ctx("restacking descendants")?;
         }
         self.back_up_nested(&mut tx, name, &change, &nested)?;
         let mut operation = None;
