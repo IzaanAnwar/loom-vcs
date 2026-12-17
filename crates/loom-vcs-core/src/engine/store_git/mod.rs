@@ -560,6 +560,7 @@ mod tests {
             fixed_time: Some("2026-01-02T03:04:05Z".into()),
             id_seed: Some(1),
             keep: KeepPolicy::default(),
+            signer: None,
         };
         let settings = user_settings(&opts).unwrap();
         GitStore::init(&root, &settings).unwrap();
