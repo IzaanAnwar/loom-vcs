@@ -292,11 +292,10 @@ both_backends!(every_corpus_object_survives_a_rewrite_of_its_descendant, |kind| 
         BackendKind::Git => corpus
             .iter()
             // jj's git backend asserts on a tree that names an entry twice, and cannot read a tree with a file
-            // name that is not UTF-8, so nothing can be built on top of either.
+            // name that is not UTF-8, so the import refuses both, by name, before jj ever reads them.
             .map(|(name, _)| {
                 let outcome = match *name {
-                    "duplicate entries" => Panicked,
-                    "non-UTF-8 file name" => Failed("writing a child"),
+                    "duplicate entries" | "non-UTF-8 file name" => Refused,
                     _ => RoundTrip,
                 };
                 (*name, outcome)
@@ -320,3 +319,31 @@ both_backends!(every_corpus_object_survives_a_rewrite_of_its_descendant, |kind| 
     };
     assert_eq!(got, want);
 });
+
+#[test]
+fn a_tree_jj_cannot_read_is_refused_by_name_and_kept_in_git_form() {
+    let env = Env::new(BackendKind::Git);
+    let (source, corpus) = fidelity_corpus(&env.dir.path().join("clone"));
+    for (i, (name, id)) in corpus.iter().enumerate() {
+        let want = match *name {
+            "duplicate entries" => "twice",
+            "non-UTF-8 file name" => "not UTF-8",
+            _ => continue,
+        };
+        let err = env
+            .store
+            .import_git_ref(&source.path, &format!("refs/corpus/{i}"), &format!("c{i}"), &prov("t"))
+            .expect_err(name);
+        let message = err.to_string();
+        assert!(matches!(err, loom_vcs_core::Error::Refused(_)), "{name}: {message}");
+        assert!(message.contains(want) && message.contains(id), "{name}: {message}");
+        let kept = Repo::open(&env.store.git_dir(), &source)
+            .out(&["rev-parse", &format!("refs/loom/refused/loom/import/c{i}")]);
+        assert_eq!(&kept, id, "{name}: the commit and its objects stay in the store");
+        assert!(env.store.show(&Rev::Bookmark(&format!("c{i}"))).is_err(), "{name}: never shown to the engine");
+    }
+    // The store keeps working, and every other corpus object still imports.
+    let plain = corpus.iter().position(|(n, _)| *n == "plain git commit").unwrap();
+    env.store.import_git_ref(&source.path, &format!("refs/corpus/{plain}"), "plain", &prov("t")).unwrap();
+    assert!(env.store.fsck(loom_vcs_core::engine::FsckDepth::Full).unwrap().problems.is_empty());
+}

@@ -18,6 +18,7 @@
 pub(crate) mod backend;
 pub(crate) mod durable;
 mod fsck;
+mod import_check;
 mod incoming;
 pub(crate) mod keep;
 pub(crate) mod object_copy;
@@ -491,13 +492,25 @@ impl Store for GitStore {
                 .ctx("peeling the git ref to a commit")?
                 .id;
             // jj's git backend reads commits from the store's own repository, so the objects are copied there, read
-            // through gix: git itself never runs on the clone.
+            // through gix: git itself never runs on the clone. Nothing reaches the engine before its trees are
+            // checked; until then no ref names the copied objects.
             let id = CommitId::from_bytes(tip.as_bytes());
             object_copy::copy_reachable(&repo, &self.git_dir, tip, true)?;
             if self.check_history(std::slice::from_ref(&id)).is_err() {
                 // A commit the store already had lacks something under it, which the clone has.
                 object_copy::copy_reachable(&repo, &self.git_dir, tip, false)?;
                 self.check_history(std::slice::from_ref(&id))?;
+            }
+            self.flush_object_names()?;
+            let incoming = format!("refs/loom/incoming/{}", import.store_ref.trim_start_matches("refs/"));
+            if let Some(problem) = import_check::check_new_trees(&self.git_dir, &id.hex(), &incoming)? {
+                let refused = format!("refs/loom/refused/{}", import.store_ref.trim_start_matches("refs/"));
+                self.set_ref(&refused, &id.hex())?;
+                return Err(Error::Refused(format!(
+                    "{} (commit {}) cannot be imported: {problem}. Its objects are kept in the store under {refused}",
+                    import.source_ref,
+                    id.hex()
+                )));
             }
             self.set_ref(&import.store_ref, &id.hex())?;
             report.refs.push((import.clone(), id));
