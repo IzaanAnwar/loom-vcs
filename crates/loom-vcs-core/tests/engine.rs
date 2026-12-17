@@ -243,3 +243,49 @@ both_backends!(an_edit_reverted_and_redone_within_one_second_is_saved_every_time
     assert_eq!(again.description, "a");
     assert_ne!(again.commit_id, msg.commit_id, "a new version of the change, never an old commit reused");
 });
+
+both_backends!(a_stack_rebased_away_and_back_within_one_second_gets_new_commits, |kind| {
+    // The store's clock is fixed, so moving a stack back onto its old parent recreates its old commits byte for byte.
+    let env = Env::new(kind);
+    let p = prov("a");
+    let trunk = env
+        .store
+        .write_change(&Rev::Commit(&env.store.root_commit_id()), &[("f.txt", Some(b"base\n"))], "trunk", &p)
+        .unwrap();
+    let other =
+        env.store.write_change(&Rev::Commit(&trunk.commit_id), &[("x.txt", Some(b"x\n"))], "other", &p).unwrap();
+    let wc = env.wc_path("w");
+    env.store.add_working_copy("w", &wc, Some(&Rev::Commit(&trunk.commit_id)), &p).unwrap();
+    write(&wc, "f.txt", "one\n");
+    env.store.snapshot("w", &wc, &p).unwrap();
+    let c1 = env.store.describe("w", "change 1", &p).unwrap();
+    env.store.new_change("w", &p).unwrap();
+    write(&wc, "g.txt", "two\n");
+    env.store.snapshot("w", &wc, &p).unwrap();
+    let c2 = env.store.describe("w", "change 2", &p).unwrap();
+
+    env.store.rebase(&Rev::Change(&c1.change_id), &Rev::Commit(&other.commit_id), &p).unwrap();
+    assert_eq!(env.store.show(&Rev::Change(&c1.change_id)).unwrap().parent_commit_ids, vec![other.commit_id.clone()]);
+    let moved = env
+        .store
+        .rebase(&Rev::Change(&c1.change_id), &Rev::Commit(&trunk.commit_id), &p)
+        .unwrap_or_else(|e| panic!("rebasing back onto the old parent: {e}"));
+    assert_eq!(moved.len(), 2, "both changes of the stack move back");
+
+    let c1_back = env.store.show(&Rev::Change(&c1.change_id)).unwrap();
+    let c2_back = env.store.show(&Rev::Change(&c2.change_id)).unwrap();
+    assert_eq!(c1_back.parent_commit_ids, vec![trunk.commit_id.clone()]);
+    assert_eq!(c2_back.parent_commit_ids, vec![c1_back.commit_id.clone()]);
+    assert_ne!(c1_back.commit_id, c1.commit_id, "a new version of the change, never an old commit reused");
+    assert_ne!(c2_back.commit_id, c2.commit_id, "a new version of the change, never an old commit reused");
+    assert!(c1_back.conflicted_paths.is_empty() && c2_back.conflicted_paths.is_empty());
+    assert_eq!(env.store.read_file(&Rev::Change(&c2.change_id), "f.txt").unwrap().unwrap(), b"one\n");
+    assert_eq!(env.store.read_file(&Rev::Change(&c2.change_id), "g.txt").unwrap().unwrap(), b"two\n");
+    assert_eq!(env.store.read_file(&Rev::Change(&c2.change_id), "x.txt").unwrap(), None);
+
+    // The working copy follows the stack back and loses nothing.
+    env.store.snapshot("w", &wc, &p).unwrap();
+    assert_eq!(file(&wc, "f.txt").unwrap(), "one\n");
+    assert_eq!(file(&wc, "g.txt").unwrap(), "two\n");
+    assert_eq!(file(&wc, "x.txt"), None);
+});
