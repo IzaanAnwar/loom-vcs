@@ -31,6 +31,7 @@ const FORBIDDEN_CONFIG: &[&str] =
 /// Builds a hardened `git` command for the bare repository `git_dir`.
 pub fn command(git_dir: &Path) -> Result<Command> {
     refuse_risky_config(git_dir)?;
+    crate::fault::note_git_call(|| format!("--git-dir {}", git_dir.display()));
     let mut cmd = Command::new("git");
     for setting in HARDENING {
         cmd.arg("-c").arg(setting);
@@ -58,6 +59,9 @@ where
 {
     let mut cmd = command(git_dir)?;
     cmd.args(args);
+    crate::fault::note_git_call(|| {
+        cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
+    });
     let out = cmd.output().map_err(Error::io("running git"))?;
     if !out.status.success() {
         return Err(Error::Engine {

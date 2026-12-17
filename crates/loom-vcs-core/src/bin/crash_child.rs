@@ -5,6 +5,7 @@
 //!   snapshot                  snapshot the working copy
 //!   write-snapshot <f> <text> write a file into the working copy, then snapshot
 //!   describe <text>           describe the working copy's change
+//!   add                       make the working copy, on the root commit
 
 use std::path::Path;
 
@@ -31,6 +32,7 @@ fn main() {
             store.snapshot(wc, wc_path, &prov).map(|_| ())
         }
         ("describe", [text]) => store.describe(wc, text, &prov).map(|_| ()),
+        ("add", []) => store.add_working_copy(wc, wc_path, None, &prov).map(|_| ()),
         _ => {
             eprintln!("unknown action {action} {rest:?}");
             std::process::exit(2);
