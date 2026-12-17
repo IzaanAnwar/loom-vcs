@@ -79,14 +79,7 @@ pub(crate) fn kept_head(git_dir: &Path) -> Result<Option<String>> {
 /// the epoch and offset in minutes), from the store's clock.
 pub(super) fn fold(store: &GitStore, when: (i64, i32)) -> Result<FoldReport> {
     let git_dir = store.git_dir.as_path();
-    let lock_path = git_dir.join("loom-fold.lock");
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .map_err(Error::io(lock_path.display()))?;
-    lock.lock().map_err(Error::io(lock_path.display()))?;
+    let _lock = store.lock("loom-fold.lock")?;
 
     // Only a fold locks keep refs, and this is the only one running: a lock there was left by one that died.
     let mut locks = vec![];
