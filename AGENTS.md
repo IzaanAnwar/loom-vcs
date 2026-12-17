@@ -5,9 +5,9 @@
 2. Nothing is ever deleted: no branches (local or remote), commits, stashes, worktrees, uncommitted files or working
    copies. "Remove" means archived and recoverable through the operation log. Garbage collection and purge are explicit
    owner commands, never automatic.
-3. Never force-push a branch loom-vcs did not create. Force pushes are `--force-with-lease` against the last published
-   head only, and the old head is kept as a ref. Never push to a trunk or protected branch directly. Never delete a
-   remote branch.
+3. A force push may drop only commits loom-vcs wrote, on a branch it has recorded pushing to. It is
+   `--force-with-lease` against the remote head read just before, and the old head is kept as a ref. Never push to a
+   trunk or protected branch directly. Never delete a remote branch.
 4. An existing clone and its `.git` are never written, except by an explicit `adopt` or `detach` the person runs.
 5. Tests use scratch repos, local bare remotes and the fake GitHub only. No test pushes to a real remote.
 
