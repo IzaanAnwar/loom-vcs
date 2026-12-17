@@ -119,6 +119,16 @@ pub struct StoreStats {
     pub native_objects: Option<u64>,
 }
 
+/// Imported git objects the native store keeps byte for byte instead of re-encoding them (see
+/// `Store::verbatim_git_objects`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerbatimObjects {
+    /// The commit itself.
+    pub commit: bool,
+    /// Trees reachable from the commit's root tree.
+    pub trees: usize,
+}
+
 /// A revision named by the caller.
 #[derive(Clone, Debug)]
 pub enum Rev<'a> {
@@ -367,6 +377,67 @@ impl Store {
             targets.iter().flat_map(|t| t.visible_with_offsets().map(|(_, id)| to_hex(id))).collect();
         ids.sort();
         Ok(ids)
+    }
+
+    /// The number of commits in a revision's history, the revision and the root commit included.
+    pub fn ancestor_count(&self, rev: &Rev<'_>) -> Result<usize> {
+        let repo = self.head()?;
+        let tip = self.resolve(&repo, rev)?;
+        let revset = RevsetExpression::commits(vec![tip.id().clone()])
+            .ancestors()
+            .evaluate(repo.as_ref())
+            .ctx("evaluating ancestors")?;
+        let mut stream = revset.stream();
+        let mut n = 0;
+        while let Some(id) = block_on(stream.next()) {
+            id.ctx("walking ancestors")?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// The newest `limit` commits of a revision's history, newest first, each read from the store.
+    pub fn log(&self, rev: &Rev<'_>, limit: usize) -> Result<Vec<ChangeInfo>> {
+        let repo = self.head()?;
+        let tip = self.resolve(&repo, rev)?;
+        let revset = RevsetExpression::commits(vec![tip.id().clone()])
+            .ancestors()
+            .evaluate(repo.as_ref())
+            .ctx("evaluating the log")?;
+        let mut stream = revset.stream();
+        let mut out = Vec::with_capacity(limit);
+        while out.len() < limit {
+            let Some(id) = block_on(stream.next()) else { break };
+            let id = id.ctx("walking the log")?;
+            let commit = repo.store().get_commit(&id).ctx("reading a commit")?;
+            out.push(self.info(&commit)?);
+        }
+        Ok(out)
+    }
+
+    /// For the native store: whether a commit, and how many trees under it, are kept as their original git bytes
+    /// because re-encoding them from the engine's fields would not give the same git id. `None` for the git backend,
+    /// whose objects always are the original git objects.
+    pub fn verbatim_git_objects(&self, rev: &Rev<'_>) -> Result<Option<VerbatimObjects>> {
+        let Some(native) = self.native() else { return Ok(None) };
+        let repo = self.head()?;
+        let commit = self.resolve(&repo, rev)?;
+        let stored = native.read_stored_commit(commit.id()).ctx("reading a native commit")?;
+        let mut trees = 0;
+        let mut seen = std::collections::HashSet::new();
+        let mut stack: Vec<jj_lib::backend::TreeId> = stored.commit.root_tree.iter().cloned().collect();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let tree = native.read_stored_tree(&id).ctx("reading a native tree")?;
+            trees += usize::from(tree.git_raw.is_some());
+            stack.extend(tree.tree.entries().filter_map(|e| match e.value() {
+                TreeValue::Tree(sub) => Some(sub.clone()),
+                _ => None,
+            }));
+        }
+        Ok(Some(VerbatimObjects { commit: stored.git_raw.is_some(), trees }))
     }
 
     /// Reads a file of a revision. `None` when the path is absent; an error when it is conflicted.
