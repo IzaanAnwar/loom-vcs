@@ -144,14 +144,17 @@ pub(crate) fn fold(git_dir: &Path, when: (i64, i32)) -> Result<FoldReport> {
         head = Some(hex);
         written += 1;
     }
+    // A writer killed before its operation was published can leave keep refs whose objects were never flushed. An
+    // archive commit naming them would outlive them after a power cut, so every object is made durable first.
+    durable::sync_objects(git_dir)?;
     pending.flush()?;
     durable::barrier(git_dir)?;
     kill_point("fold.objects.after");
 
     let new_head = head.expect("at least one archive commit");
     hardened(git_dir, &["update-ref", KEPT_REF, &new_head, old_head.as_deref().unwrap_or(ZERO)])?;
-    durable::sync_file(&git_dir.join(KEPT_REF))?;
-    durable::sync_dir(&git_dir.join("refs/loom"))?;
+    // The first fold creates `refs/loom`, whose own entry in `refs` must be durable too.
+    durable::sync_ref(git_dir, KEPT_REF)?;
     durable::barrier(git_dir)?;
     kill_point("fold.chain.after");
 
@@ -168,5 +171,6 @@ pub(crate) fn fold(git_dir: &Path, when: (i64, i32)) -> Result<FoldReport> {
         durable::sync_dir(git_dir)?;
     }
     durable::barrier(git_dir)?;
+    kill_point("fold.done");
     Ok(FoldReport { folded: ids.len(), archive_commits: written })
 }

@@ -179,8 +179,10 @@ impl Backend for LoomGitBackend {
             self.wrote_conflict_objects(&id)?;
         }
         // The keep ref jj made for the commit, so the commit stays safe from git's garbage collection after a power
-        // cut too.
-        self.pending.file(self.git_dir.join("refs/jj/keep").join(id.hex()));
+        // cut too. jj creates `refs/jj/keep` (and `refs/jj`) with the first keep ref, and again after a fold
+        // emptied it, so their own entries are flushed as well.
+        let keep_ref = self.git_dir.join("refs/jj/keep").join(id.hex());
+        self.pending.file_in_tree(keep_ref, &self.git_dir.join("refs"));
         self.provenance.append(id.as_bytes(), &context.attributes).map_err(|e| other(e.to_string()))?;
         self.pending.file(self.provenance.path().to_path_buf());
         Ok((id, commit))
