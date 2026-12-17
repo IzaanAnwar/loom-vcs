@@ -1,52 +1,54 @@
 # loom-vcs
 
-Version control for coding agents that speaks plain git to everyone else.
+Version control built for coding agents, that speaks plain git to everyone else.
 
-## Status
+git worktrees were made for people who switch branches by hand. Coding agents need something else: their own working
+copy in a moment, every edit saved, undo for everything, rebases that never stop halfway, and stacks of changes that
+stay current. loom-vcs is being built to give them that, and to push ordinary commits and branches, so your teammates
+can keep using plain git and notice nothing.
 
-**Pre-release. Nothing here is usable yet.** `main` holds only the workspace: four crates with no engine code, and a
-`loom-vcs` binary that prints "no commands yet" and exits. The engine is being built in a stack of open pull requests
-and lands on `main` once it is reviewed. Commands, formats and APIs will change without notice until a first release.
+## What works today
 
-## What it is meant to be
+Nothing you can install and use yet. There is a Rust library, `loom-vcs-core`, with tests; the `loom-vcs` program has no
+commands. The library can:
 
-git worktrees were made for people switching branches by hand. Agents need something else:
+- **Keep history in a store of its own**, outside your project, so nothing there can damage it. Commits are real git
+  commits.
+- **Give each agent a working copy**: a plain directory with files and nothing else, no `.git` in it.
+- **Save and update, apart.** Saving (`snapshot`) records the files of a working copy, except ignored ones, and never
+  touches any. Only `update` changes them, when you ask, and it saves first.
+- **Keep changes, not branches.** A change keeps its id while it is edited, described or moved. What is stacked on it
+  moves along.
+- **Record conflicts instead of stopping.** A rebase always finishes. A change with a conflict is marked, and cannot be
+  pushed until you resolve it.
+- **Undo.** Every operation is in a log. You can undo one, or return to any earlier state.
+- **Survive crashes.** A process may be killed, or the power cut, at any moment. What was saved stays saved.
+- **Work with git.** It imports history from a git clone without writing to it, fetches from git remotes that need no
+  login, and pushes to bare repositories on the same disk.
 
-- a fresh, isolated working copy in under a second;
-- every edit saved, so removing a copy never loses work;
-- undo for every operation;
-- rebases that record conflicts instead of stopping;
-- stacks of changes that keep themselves current.
+A push adds to a branch. It may also replace commits that loom-vcs itself wrote and put there, but if someone else
+pushed to the branch in between, that is refused. What it replaces is kept in the store. It never pushes to `main` or
+another protected branch, and never deletes a branch.
 
-loom-vcs aims to give agents all of that while still pushing ordinary commits, branches and pull requests. A team
-where one person uses loom-vcs and everyone else uses plain git should work normally.
+## What does not exist yet
 
-Everything in this section is **planned, not built**:
+- Commands, and the background process they will talk to.
+- Logging in to a remote, over https or ssh. So it cannot push to GitHub yet.
+- Turning an existing git clone into a loom-vcs store, and back.
+- Working copies that start with their dependencies installed.
+- Opening and updating pull requests.
+- A `git` command for tools that only know git.
+- Sharing a store between your own machines, other than by bundle files.
 
-- **Working copies that are cheap to create.** Copy-on-write clones where the filesystem supports them, plain copies
-  where it doesn't, with the cost shown.
-- **Changes, not branches.** A change keeps its id while it is rewritten. A branch name is assigned when the change is
-  first published.
-- **Nothing is lost.** Every save is an operation in an operation log, and every operation can be undone.
-- **Conflicts are data.** Rebases always finish. A conflicted change is marked, and it can't be published until it is
-  resolved.
-- **Plain git outside.** Adopting an existing git clone and detaching back to it, both without loss. Pushed commits are
-  real git commits. A force push only ever drops commits loom-vcs wrote, is leased on the remote head it read just
-  before, and keeps the old head.
-- **A `git` shim for agent tools.** Reads go to a read-only git view of the working copy, and writes become loom-vcs
-  operations.
-
-loom-vcs is meant to be standalone. It is to be built on [jj-lib](https://github.com/jj-vcs/jj) (Apache-2.0); the engine
-in the open pull requests uses it. Host tools are meant to plug in through extension traits, and loom-vcs is never to
-depend on a host.
+loom-vcs is built on [jj-lib](https://github.com/jj-vcs/jj) (Apache-2.0).
 
 ## Layout
 
 | Crate | What it is |
 |---|---|
-| `crates/loom-vcs-core` | The library: store, changes, operation log, working copies, git import and export, publishing |
-| `crates/loom-vcs` | The `loom-vcs` command line and the local daemon that owns each store |
-| `crates/loom-vcs-shim` | The `git` shim and the read-only git view |
+| `crates/loom-vcs-core` | The library: store, changes, operation log, working copies, git import, fetch and push |
+| `crates/loom-vcs` | The `loom-vcs` program: a placeholder |
+| `crates/loom-vcs-shim` | The `git` command for tools that only know git: a placeholder |
 | `crates/loom-vcs-fixtures` | Test fixtures: scratch git repos and local bare remotes |
 | `crates/loom-vcs-fakehub` | A fake GitHub on loopback for automated tests: pull requests, landing styles, retargeting |
 

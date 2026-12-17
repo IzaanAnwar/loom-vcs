@@ -25,7 +25,7 @@ pub(crate) trait Flush: Send + Sync + std::fmt::Debug {
 }
 
 #[derive(Debug)]
-pub(crate) struct LoomOpHeadsStore {
+pub(crate) struct VcsOpHeadsStore {
     inner: SimpleOpHeadsStore,
     heads_dir: PathBuf,
     flush: Option<Arc<dyn Flush>>,
@@ -35,8 +35,8 @@ fn write_error(new_id: &OperationId, err: crate::Error) -> OpHeadsStoreError {
     OpHeadsStoreError::Write { new_op_id: new_id.clone(), source: err.into() }
 }
 
-impl LoomOpHeadsStore {
-    pub(crate) const NAME: &'static str = "loom";
+impl VcsOpHeadsStore {
+    pub(crate) const NAME: &'static str = "loom-vcs";
 
     pub(crate) fn init(dir: &Path, root_op_id: &OperationId) -> Result<Self, OpHeadsStoreError> {
         let inner = SimpleOpHeadsStore::init(dir, root_op_id)
@@ -50,7 +50,7 @@ impl LoomOpHeadsStore {
 }
 
 #[async_trait]
-impl OpHeadsStore for LoomOpHeadsStore {
+impl OpHeadsStore for VcsOpHeadsStore {
     fn name(&self) -> &str {
         Self::NAME
     }

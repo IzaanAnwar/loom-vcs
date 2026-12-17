@@ -94,11 +94,12 @@ store_test!(provenance_is_on_every_operation_and_queryable_per_agent, |kind| {
     write(&w2, "y.txt", "y\n");
     env.store.snapshot("w2", &w2, &prov("agent-2")).unwrap();
     let ops = env.reopen().oplog(1000).unwrap();
-    let by =
-        |agent: &str| ops.iter().filter(|o| o.attributes.get("loom.agent").map(String::as_str) == Some(agent)).count();
+    let by = |agent: &str| {
+        ops.iter().filter(|o| o.attributes.get("loom-vcs.agent").map(String::as_str) == Some(agent)).count()
+    };
     assert_eq!(by("agent-1"), 4, "one add plus three snapshots");
     assert_eq!(by("agent-2"), 2, "one add plus one snapshot");
-    assert!(ops.iter().filter(|o| o.is_snapshot).all(|o| o.attributes.contains_key("loom.via")));
+    assert!(ops.iter().filter(|o| o.is_snapshot).all(|o| o.attributes.contains_key("loom-vcs.via")));
 });
 
 store_test!(stack_rebase_records_conflicts_resolve_clears_and_undo_reaches_every_state, |kind| {

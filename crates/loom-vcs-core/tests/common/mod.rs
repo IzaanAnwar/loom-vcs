@@ -22,7 +22,7 @@ pub fn opts(seed: u64) -> StoreOptions {
 }
 
 pub fn prov(agent: &str) -> Provenance {
-    [("loom.agent".to_string(), agent.to_string()), ("loom.via".to_string(), "test".to_string())].into()
+    [("loom-vcs.agent".to_string(), agent.to_string()), ("loom-vcs.via".to_string(), "test".to_string())].into()
 }
 
 /// A store plus one working-copy directory in a scratch directory.

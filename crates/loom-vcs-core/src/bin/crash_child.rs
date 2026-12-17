@@ -43,7 +43,7 @@ fn main() {
         return;
     }
     let store = Repo::open(Path::new(store), &opts).expect("opening the store");
-    let prov: Provenance = [("loom.via".to_string(), "crash-child".to_string())].into();
+    let prov: Provenance = [("loom-vcs.via".to_string(), "crash-child".to_string())].into();
     let wc_path = Path::new(wc_path);
     let result = match (action.as_str(), rest) {
         ("snapshot", []) => store.snapshot(wc, wc_path, &prov).map(|_| ()),

@@ -2,9 +2,10 @@
 //!
 //! jj skips every file under a directory that holds a `.git` or `.jj` entry, and git treats such a directory as a
 //! separate repository. An agent that runs `git init` in a subdirectory (a test fixture, a vendored tool) would then
-//! have files that exist only on disk. loom vcs keeps git's meaning (the nested files are not part of the change),
+//! have files that exist only on disk. loom-vcs keeps git's meaning (the nested files are not part of the change),
 //! and still saves them: each snapshot finds nested repositories and records their files (never their `.git`) in a
-//! hidden backup commit on top of the change, kept by the ref `refs/loom/nested/<working copy>` in the operation log.
+//! hidden backup commit on top of the change, kept by the ref `refs/loom-vcs/nested/<working copy>` in the operation
+//! log.
 
 use std::path::Path;
 use std::sync::Arc;

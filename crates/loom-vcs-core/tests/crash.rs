@@ -559,7 +559,7 @@ fn a_bundle_import_keeps_commits_a_killed_writer_had_already_written() {
         let written = refs.lines().find(|id| !git(&["ls-tree", id]).is_empty());
         let written = written.expect("the killed writer's commit").to_string();
         let bundle = env.dir.path().join("same.bundle").display().to_string();
-        let tip = format!("refs/loom/bundle/{written}");
+        let tip = format!("refs/loom-vcs/bundle/{written}");
         git(&["update-ref", &tip, &written]);
         git(&["bundle", "create", "--quiet", &bundle, &tip]);
         git(&["update-ref", "-d", &tip]);
@@ -598,7 +598,7 @@ fn packing_keeps_a_loose_object_until_its_packed_copy_is_durable() {
 #[test]
 fn the_first_keep_ref_and_the_first_archive_ref_survive_a_power_cut() {
     each(UNFLUSHED, |&&left| {
-        // A new store has no `refs/jj` yet: the child's write creates it, and the first fold creates `refs/loom`.
+        // A new store has no `refs/jj` yet: the child's write creates it, and the first fold creates `refs/loom-vcs`.
         let env = Env::new(BackendKind::Git);
         let wc = env.wc_path("w");
         assert!(!env.store.git_dir().join("refs/jj").exists());
@@ -612,10 +612,10 @@ fn the_first_keep_ref_and_the_first_archive_ref_survive_a_power_cut() {
         let registered = store.show(&Rev::WorkingCopy("w")).unwrap();
         assert_consistent(&store, "first write");
         let who = store.provenance(&Rev::WorkingCopy("w")).unwrap();
-        assert_eq!(who.get("loom.via").map(String::as_str), Some("crash-child"), "who wrote it survived");
+        assert_eq!(who.get("loom-vcs.via").map(String::as_str), Some("crash-child"), "who wrote it survived");
         drop(store);
 
-        assert!(!env.store.git_dir().join("refs/loom").exists());
+        assert!(!env.store.git_dir().join("refs/loom-vcs").exists());
         crash_child(BackendKind::Git, env.store.root(), &wc, "fold.done", Cut::Power(left), &["fold"]);
         let store = env.reopen();
         assert_consistent(&store, "first fold");
@@ -1026,7 +1026,7 @@ fn a_refused_tip_keeps_its_ref_through_a_power_cut() {
             &["fetch", "origin", &r.url()],
         );
 
-        let refused = format!("refs/loom/refused/remotes/origin/odd/{bad}");
+        let refused = format!("refs/loom-vcs/refused/remotes/origin/odd/{bad}");
         assert_eq!(r.bridge_ref(&refused).as_deref(), Some(bad.as_str()), "kept, as the report says");
         let store = r.env.reopen();
         assert_consistent(&store, "refused fetch");
@@ -1071,7 +1071,7 @@ fn a_push_cut_after_it_reaches_the_remote_kept_the_old_head_and_completes_on_ret
         );
 
         assert_eq!(
-            r.bridge_ref(&format!("refs/loom/keep/work/{}", first.commit_id)).as_deref(),
+            r.bridge_ref(&format!("refs/loom-vcs/keep/work/{}", first.commit_id)).as_deref(),
             Some(first.commit_id.as_str()),
             "kept before the push"
         );

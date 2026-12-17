@@ -1,4 +1,4 @@
-//! Signing commits as the person: jj's signer, backed by a callback the host supplies (with loom, `Policy::sign`).
+//! Signing commits as the person: jj's signer, backed by a callback the host supplies.
 //!
 //! Commits are signed when a change is sealed (`describe`, `new`) or by an explicit signing rewrite, never on
 //! snapshots. Signatures are part of the commit, so a signed commit has one git id everywhere.
@@ -24,20 +24,20 @@ impl std::fmt::Debug for SignFn {
 /// to record it), so the last signature is reused for the same bytes: one prompt per commit, and the commit recorded
 /// is the one whose id was checked.
 #[derive(Debug)]
-pub(crate) struct LoomSigner {
+pub(crate) struct CallbackSigner {
     sign: SignFn,
     last: Mutex<Option<(Vec<u8>, Vec<u8>)>>,
 }
 
-impl LoomSigner {
+impl CallbackSigner {
     pub(crate) fn new(sign: SignFn) -> Self {
         Self { sign, last: Mutex::new(None) }
     }
 }
 
-impl SigningBackend for LoomSigner {
+impl SigningBackend for CallbackSigner {
     fn name(&self) -> &str {
-        "loom"
+        "loom-vcs"
     }
 
     fn can_read(&self, _signature: &[u8]) -> bool {
@@ -72,11 +72,11 @@ mod tests {
 
     #[test]
     fn a_signature_always_ends_in_a_newline_so_it_reads_back_as_written() {
-        let bare = LoomSigner::new(SignFn(Arc::new(|_: &[u8]| Ok(b"sig".to_vec()))));
+        let bare = CallbackSigner::new(SignFn(Arc::new(|_: &[u8]| Ok(b"sig".to_vec()))));
         assert_eq!(bare.sign(b"data", None).unwrap(), b"sig\n");
-        let ended = LoomSigner::new(SignFn(Arc::new(|_: &[u8]| Ok(b"sig\n".to_vec()))));
+        let ended = CallbackSigner::new(SignFn(Arc::new(|_: &[u8]| Ok(b"sig\n".to_vec()))));
         assert_eq!(ended.sign(b"data", None).unwrap(), b"sig\n");
-        let failing = LoomSigner::new(SignFn(Arc::new(|_: &[u8]| Err("locked".to_string()))));
+        let failing = CallbackSigner::new(SignFn(Arc::new(|_: &[u8]| Err("locked".to_string()))));
         assert!(failing.sign(b"data", None).is_err());
     }
 }

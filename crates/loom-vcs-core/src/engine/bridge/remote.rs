@@ -8,16 +8,16 @@
 //!    there, and this store wrote every commit that goes: whatever someone else pushed in between is never dropped. The
 //!    old head is kept.
 //!
-//! For each branch of each remote address the store records, as refs under `refs/loom/pushes/<remote>/<branch>/`:
+//! For each branch of each remote address the store records, as refs under `refs/loom-vcs/pushes/<remote>/<branch>/`:
 //!
 //! - `sent`: the last head it knows it put there.
 //! - `sending`: what it was about to send. It is found to have landed, after a crash, by being the head.
 //! - `theirs`: the last head someone else put there and this store built on, which may be a commit this store wrote.
 //!
 //! Protected branches are refused before any network call, and a remote branch is never deleted. A fetch never drops a
-//! tracking ref, and a branch it cannot take in is kept under `refs/loom/refused/` and reported, without holding up the
-//! others. A remote on this disk must be a bare repository the store was told about (`authorize_local_remote`), so git
-//! never runs inside someone's clone.
+//! tracking ref, and a branch it cannot take in is kept under `refs/loom-vcs/refused/` and reported, without holding up
+//! the others. A remote on this disk must be a bare repository the store was told about (`authorize_local_remote`), so
+//! git never runs inside someone's clone.
 
 use std::path::{Path, PathBuf};
 
@@ -28,14 +28,13 @@ use jj_lib::ref_name::{GitRefName, GitRefNameBuf};
 use jj_lib::repo::Repo as _;
 
 use crate::engine::model::{Provenance, Repo, Rev, block_on};
-use crate::engine::store::Store as _;
 use crate::engine::store_git::durable;
 use crate::engine::store_git::import_check::check_new_trees;
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
 use crate::git_cmd;
 
-/// Branches loom vcs never pushes to, whatever the caller asks.
+/// Branches loom-vcs never pushes to, whatever the caller asks.
 pub const ALWAYS_PROTECTED: &[&str] = &["main", "master", "trunk", "release", "desktop-app"];
 
 /// Bare repositories on this disk the store may fetch from and push to, one canonical path per line.
@@ -46,7 +45,7 @@ const LOCAL_REMOTES_FILE: &str = "local-remotes";
 pub struct FetchReport {
     /// Remote branches and the commit each now points at, for every branch that moved or appeared.
     pub updated: Vec<(String, String)>,
-    /// Remote branches loom vcs cannot take in, each with the reason; kept in git form.
+    /// Remote branches loom-vcs cannot take in, each with the reason; kept in git form.
     pub refused: Vec<(String, String)>,
 }
 
@@ -56,7 +55,7 @@ pub struct PushReport {
     pub branch: String,
     pub commit: String,
     /// The commit the remote branch was at before, if it was another one. When the push dropped it, it is kept under
-    /// `refs/loom/keep/<branch>/`.
+    /// `refs/loom-vcs/keep/<branch>/`.
     pub replaced: Option<String>,
 }
 
@@ -78,7 +77,7 @@ impl Remote<'_> {
 
     /// What this store recorded of its pushes to `branch` is under this.
     fn pushes(&self, branch: &str) -> String {
-        format!("refs/loom/pushes/{}/{}/", key(self.address.as_bytes()), key(branch.as_bytes()))
+        format!("refs/loom-vcs/pushes/{}/{}/", key(self.address.as_bytes()), key(branch.as_bytes()))
     }
 
     /// git repeats the address in its messages, which end up in logs and in front of people.
@@ -113,7 +112,7 @@ fn valid_branch(name: &str) -> Result<()> {
         && !name.ends_with('/')
         && !name.ends_with(".lock")
         && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c));
-    if ok { Ok(()) } else { Err(Error::Refused(format!("{name:?} is not a branch name loom vcs pushes"))) }
+    if ok { Ok(()) } else { Err(Error::Refused(format!("{name:?} is not a branch name loom-vcs pushes"))) }
 }
 
 /// Whether a URL may hold what only its owner may know: a login other than a plain user name of ssh, a query or a
@@ -162,7 +161,7 @@ fn bare_repository(path: &Path) -> Result<PathBuf> {
     let repo = gix::open_opts(path, gix::open::Options::isolated())
         .map_err(|e| not_bare(&format!("a git repository: {e}")))?;
     if !repo.is_bare() {
-        return Err(not_bare("a bare repository; loom vcs pushes only to bare remotes"));
+        return Err(not_bare("a bare repository; loom-vcs pushes only to bare remotes"));
     }
     // Not `path`: where that holds a `.git`, both gix and git open the `.git`.
     let found = repo.git_dir().canonicalize().map_err(Error::io(path.display()))?;
@@ -252,8 +251,8 @@ impl Repo {
         }
         if carries_credentials(url) {
             return Err(Error::Refused(format!(
-                "the URL of {name} carries credentials, or a query or fragment that may hold some. git would show them to \
-                 every process; take them out of it"
+                "the URL of {name} carries credentials, or a query or fragment that may hold some. git would show them \
+                 to every process; take them out of it"
             )));
         }
         let address = match local_path(url) {
@@ -288,8 +287,8 @@ impl Repo {
     }
 
     /// Fetches every branch of `url`. Each that moved becomes visible as the git ref `refs/remotes/<remote>/<branch>`,
-    /// so the operation log records it; one loom vcs cannot take in is kept under `refs/loom/refused/` and reported. A
-    /// branch gone from the remote keeps its ref.
+    /// so the operation log records it; one loom-vcs cannot take in is kept under `refs/loom-vcs/refused/` and
+    /// reported. A branch gone from the remote keeps its ref.
     pub fn fetch(&self, remote: &str, url: &str, provenance: &Provenance) -> Result<FetchReport> {
         let remote = self.remote(remote, url)?;
         let store = self.git_store();
@@ -322,7 +321,8 @@ impl Repo {
                 Err(_) => Some("the branch name is not UTF-8".to_string()),
             };
             if let Some(problem) = problem {
-                let kept = format!("refs/loom/refused/{}/{hex}", remote.tracking(&branch).trim_start_matches("refs/"));
+                let kept =
+                    format!("refs/loom-vcs/refused/{}/{hex}", remote.tracking(&branch).trim_start_matches("refs/"));
                 report.refused.push((name, format!("commit {hex}: {problem}; kept under {kept}")));
                 refs.push((kept, hex));
             } else {
@@ -372,7 +372,7 @@ impl Repo {
     ) -> Result<PushReport> {
         valid_branch(branch)?;
         if ALWAYS_PROTECTED.contains(&branch) || protected.contains(&branch) {
-            return Err(Error::Refused(format!("{branch} is protected: loom vcs never pushes to it")));
+            return Err(Error::Refused(format!("{branch} is protected: loom-vcs never pushes to it")));
         }
         let repo = self.head()?;
         let commit = self.resolve(&repo, rev)?;
@@ -398,7 +398,7 @@ impl Repo {
             let mut refs = vec![(format!("{pushes}sending"), id.hex())];
             if let Some(old) = &head {
                 if self.drops_own_commits(&remote, branch, old, id, ours, record.get("theirs"))? {
-                    refs.push((format!("refs/loom/keep/{}/{}", key(branch.as_bytes()), old.hex()), old.hex()));
+                    refs.push((format!("refs/loom-vcs/keep/{}/{}", key(branch.as_bytes()), old.hex()), old.hex()));
                 }
                 refs.push((format!("{pushes}{}", if ours { "sent" } else { "theirs" }), old.hex()));
             }
@@ -421,7 +421,8 @@ impl Repo {
     }
 
     /// Whether replacing `old` with `new` on a remote branch takes commits off it. An error when any of them may be
-    /// someone else's: `ours` says whether this store put `old` there, `theirs` is the last head someone else put there.
+    /// someone else's: `ours` says whether this store put `old` there, `theirs` is the last head someone else put
+    /// there.
     fn drops_own_commits(
         &self,
         remote: &Remote<'_>,
@@ -488,7 +489,7 @@ impl Repo {
 
 /// One fetch or push of a remote at a time: each moves the refs the other reads.
 fn lock_name(remote: &Remote<'_>) -> String {
-    format!("loom-remote-{}.lock", key(remote.name.as_bytes()))
+    format!("loom-vcs-remote-{}.lock", key(remote.name.as_bytes()))
 }
 
 #[cfg(test)]
