@@ -16,6 +16,11 @@
 #![forbid(unsafe_code)]
 #![deny(unused_must_use)]
 
+// LOOM: loom vcs never builds the Watchman monitor: its clock conversion can reach `unimplemented!`, and snapshots
+// take the paths to walk from loom vcs's own watcher instead.
+#[cfg(feature = "watchman")]
+compile_error!("loom vcs builds jj-local-working-copy without the `watchman` feature");
+
 mod eol;
 pub mod fsmonitor;
 pub mod local_working_copy;
