@@ -1,12 +1,12 @@
 //! The store on jj's git backend.
 //!
 //! ```text
-//! <store>/store.toml       format version, the oldest format a reader must understand, backend, object format
+//! <store>/store.toml       store format, backend, object format
 //! <store>/bridge/          bare git repository: every commit, tree and blob; never colocated, never a work tree
 //! <store>/repo/            jj's stores: backend metadata (store/), operations, operation heads, index
 //! <store>/provenance.log   who wrote each commit (never stored in the commit itself)
 //! <store>/incoming/<n>/    what one open store wrote and has not published (`incoming`)
-//! <store>/torn/            torn tails, stale locks, damaged files and unpublished writes set aside; never deleted
+//! <store>/torn/            torn tails, stale locks and unpublished writes set aside; never deleted
 //! <store>/wc/<wc>/         working-copy state
 //! ```
 //!
@@ -16,7 +16,6 @@
 //! keeps unreachable objects.
 
 pub(crate) mod backend;
-mod damaged;
 pub(crate) mod durable;
 mod fsck;
 mod incoming;
@@ -26,7 +25,7 @@ pub(crate) mod op_heads;
 mod op_store;
 pub(crate) mod provenance;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -55,8 +54,7 @@ use self::op_heads::{Flush, LoomOpHeadsStore};
 use self::op_store::LoomOpStore;
 use self::provenance::ProvenanceLog;
 use super::store::{
-    BackendKind, FsckDepth, FsckReport, GitId, GitObjectSource, ImportRef, ImportReport,
-    Shared, Store,
+    BackendKind, FsckDepth, FsckReport, GitId, GitObjectSource, ImportRef, ImportReport, Shared, Store,
 };
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
@@ -68,8 +66,7 @@ pub(crate) const REPO_DIR: &str = "repo";
 pub(crate) const BRIDGE_DIR: &str = "bridge";
 pub(crate) const TORN_DIR: &str = "torn";
 const LAYOUT_FILE: &str = "store.toml";
-/// The store format this build writes. Format 1 could name a file whose content was never flushed; opening such a store
-/// sets those aside (`damaged`) and makes it format 2.
+/// The store format this build reads and writes.
 pub(crate) const FORMAT: u32 = 2;
 /// Locks older than this were left by a process that died; live git commands hold ref locks for milliseconds.
 const STALE_LOCK_SECS: u64 = 600;
@@ -91,13 +88,12 @@ type BackendInit<'a> = &'a dyn Fn(&UserSettings, &Path) -> Result<Box<dyn Backen
 
 /// Writes `store.toml`. A store without it is not opened.
 pub(crate) fn write_layout(root: &Path, backend: &str) -> Result<()> {
-    let text =
-        format!("format = {FORMAT}\nmin_readers = {FORMAT}\nbackend = \"{backend}\"\nobject_format = \"sha1\"\n");
+    let text = format!("format = {FORMAT}\nbackend = \"{backend}\"\nobject_format = \"sha1\"\n");
     durable::write_atomic(&root.join(LAYOUT_FILE), text.as_bytes())
 }
 
-/// The store's format. Refuses one this build cannot read: no `store.toml`, or one that needs a newer reader.
-pub(crate) fn check_layout(root: &Path) -> Result<u32> {
+/// Refuses a directory that is not a store, and a store in another format than this build's.
+pub(crate) fn check_layout(root: &Path) -> Result<()> {
     let path = root.join(LAYOUT_FILE);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
@@ -106,29 +102,15 @@ pub(crate) fn check_layout(root: &Path) -> Result<u32> {
         }
         Err(e) => return Err(Error::io(path.display())(e)),
     };
-    let field = |key: &str| {
-        text.lines()
-            .filter_map(|l| l.split_once('='))
-            .find(|(k, _)| k.trim() == key)
-            .and_then(|(_, v)| v.trim().parse::<u32>().ok())
-            .ok_or_else(|| Error::Refused(format!("{} has no readable {key}", path.display())))
-    };
-    let (format, min_readers) = (field("format")?, field("min_readers")?);
-    // A newer format may still be readable by this build, but writing would record operations in a format this
-    // build does not know; until a read-only open exists, it is refused.
-    if format > FORMAT {
-        return Err(Error::Refused(format!(
-            "{} is in store format {format}; this build writes format {FORMAT} and cannot change it safely",
-            root.display()
-        )));
+    let format = text.lines().filter_map(|line| line.split_once('=')).find(|(key, _)| key.trim() == "format");
+    match format.map(|(_, value)| value.trim()) {
+        Some(format) if format == FORMAT.to_string() => Ok(()),
+        format => Err(Error::Refused(format!(
+            "{} is in store format {}; this build only knows format {FORMAT}",
+            root.display(),
+            format.unwrap_or("unknown")
+        ))),
     }
-    if min_readers > FORMAT {
-        return Err(Error::Refused(format!(
-            "{} needs loom-vcs that reads store format {min_readers}; this build reads format {FORMAT}",
-            root.display()
-        )));
-    }
-    Ok(format)
 }
 
 /// Creates jj's stores under `<root>/repo` around a commit backend: the operation store, the operation heads, the
@@ -264,6 +246,9 @@ impl GitStore {
                     .map_err(|e| BackendInitError(e))?,
             ))
         })?;
+        // Made here, so its name is as durable as the store. What is added to it later is flushed by the file alone.
+        let provenance = root.join(ProvenanceLog::FILE);
+        std::fs::write(&provenance, "").map_err(Error::io(provenance.display()))?;
         // `store.toml` certifies the layout, so everything it certifies is durable first.
         durable::sync_tree(root)?;
         durable::barrier(root)?;
@@ -271,7 +256,7 @@ impl GitStore {
     }
 
     pub(crate) fn open(root: &Path, settings: &UserSettings, keep_policy: KeepPolicy) -> Result<Self> {
-        let format = check_layout(root)?;
+        check_layout(root)?;
         let git_dir = root.join(BRIDGE_DIR);
         set_aside_dangling_extras_heads(root)?;
         let incoming = Incoming::take(root)?;
@@ -281,7 +266,7 @@ impl GitStore {
         let git = git.ctx("loading the git backend")?;
         let backend = Arc::new(LoomGitBackend::new(git, durability.clone(), provenance.clone()));
         let stores = JjStores::load(root, backend.root_commit_id(), Some(durability.clone()))?;
-        let store = Self {
+        Ok(Self {
             root: root.to_path_buf(),
             git_dir,
             settings: settings.clone(),
@@ -292,12 +277,7 @@ impl GitStore {
             keep_policy,
             published: AtomicU64::new(0),
             maintenance_error: Mutex::new(None),
-        };
-        if format < FORMAT {
-            damaged::set_aside(&store)?;
-            write_layout(root, "git")?;
-        }
-        Ok(store)
+        })
     }
 
     pub(crate) fn git_backend(&self) -> &GitBackend {
@@ -325,16 +305,9 @@ impl GitStore {
         Ok(report)
     }
 
-    /// The commits that published operations name now.
-    fn published_commits(&self) -> Result<BTreeSet<CommitId>> {
-        let mut commits = BTreeSet::new();
-        for head in block_on(self.stores.op_heads.get_op_heads()).ctx("reading operation heads")? {
-            let operation = block_on(self.stores.op_store.read_operation(&head)).ctx("reading an operation")?;
-            let view = block_on(self.stores.op_store.read_view(&operation.view_id)).ctx("reading a view")?;
-            fsck::commits_of(&view, &mut commits);
-        }
-        commits.remove(self.backend.root_commit_id());
-        Ok(commits)
+    /// Puts everything written so far into the store, for something outside it that is about to name it.
+    pub(crate) fn settle(&self) -> Result<()> {
+        self.durability.settle()
     }
 
     /// Fails when anything the commits `tips` reach is missing, as far as no ref vouches for it: a ref is made only
@@ -411,7 +384,9 @@ impl GitStore {
         };
         // Packs reachable loose objects into a new pack. The loose copies are removed only once the pack's name is as
         // durable as its content, so a power cut can never lose both; unreachable loose objects stay as they are.
-        // Packs are never merged: every call, and every import, adds one for later reads to look through.
+        // Packs are never merged: every call, and every import, adds one for later reads to look through. A process
+        // can read only about 32 more than there were when it opened the store, so one that stays open has to open it
+        // again before that.
         git_cmd::run(&self.git_dir, ["repack", "-q"])?;
         self.durability.flush()?;
         kill_point("maintain.packed");
@@ -469,10 +444,6 @@ fn free_name(path: &Path) -> PathBuf {
         name = PathBuf::from(format!("{}.{n}", path.display()));
     }
     name
-}
-
-fn unavailable(what: &str) -> Error {
-    Error::Unavailable(format!("{what} is not available on this store yet"))
 }
 
 impl Store for GitStore {
@@ -725,30 +696,18 @@ mod tests {
     }
 
     #[test]
-    fn a_store_needing_a_newer_reader_or_without_a_layout_file_is_refused() {
-        let (dir, store) = store();
-        let root = store.root().to_path_buf();
-        drop(store);
-        let layout = root.join(LAYOUT_FILE);
-        let text = std::fs::read_to_string(&layout).unwrap();
-        assert!(text.contains("format = 2\nmin_readers = 2\n"), "{text}");
-        std::fs::write(&layout, text.replace("min_readers = 2", "min_readers = 3")).unwrap();
-        let err = check_layout(&root).unwrap_err().to_string();
-        assert!(err.contains("format 3") && err.contains("format 2"), "{err}");
-        std::fs::remove_file(&layout).unwrap();
-        assert!(check_layout(&root).unwrap_err().to_string().contains("not a loom-vcs store"));
-        drop(dir);
-    }
-
-    #[test]
-    fn a_store_in_a_newer_format_is_not_opened_for_writing_even_if_this_build_could_read_it() {
+    fn a_store_in_another_format_or_without_a_layout_file_is_refused() {
         let (_dir, store) = store();
-        let root = store.root().to_path_buf();
-        drop(store);
-        let layout = root.join(LAYOUT_FILE);
+        let layout = store.root().join(LAYOUT_FILE);
         let text = std::fs::read_to_string(&layout).unwrap();
-        std::fs::write(&layout, text.replace("format = 2\n", "format = 3\n")).unwrap();
-        let err = check_layout(&root).unwrap_err().to_string();
-        assert!(err.contains("store format 3") && err.contains("cannot change it safely"), "{err}");
+        let opened = || GitStore::open(store.root(), &store.settings, KeepPolicy::default());
+        for other in [FORMAT - 1, FORMAT + 1] {
+            std::fs::write(&layout, text.replace(&format!("format = {FORMAT}\n"), &format!("format = {other}\n")))
+                .unwrap();
+            let err = opened().unwrap_err().to_string();
+            assert!(err.contains(&format!("store format {other}")), "{err}");
+        }
+        std::fs::remove_file(&layout).unwrap();
+        assert!(opened().unwrap_err().to_string().contains("not a loom-vcs store"));
     }
 }

@@ -13,7 +13,7 @@
 //! before it reach the disk before anything after it, and one `barrier` (`F_FULLFSYNC`) makes all of it durable. On
 //! Linux `fsync` already reaches stable storage and both are free.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -123,6 +123,8 @@ struct Written {
     /// In the order they were written, which puts an object after those it names.
     objects: Vec<PathBuf>,
     refs: Vec<PathBuf>,
+    /// What either list holds. A process that stays open writes the same objects again and again without publishing.
+    listed: HashSet<PathBuf>,
 }
 
 /// The gate every published operation passes: see the rule at the top of this module.
@@ -153,12 +155,20 @@ impl Durability {
 
     /// Records an object jj wrote, or found in the store and relies on.
     pub(crate) fn object(&self, hex: &str) {
-        lock(&self.written).objects.push(Path::new("objects").join(&hex[..2]).join(&hex[2..]));
+        let path = Path::new("objects").join(&hex[..2]).join(&hex[2..]);
+        let mut written = lock(&self.written);
+        if written.listed.insert(path.clone()) {
+            written.objects.push(path);
+        }
     }
 
     /// Records the ref jj made so that git's garbage collection never removes a commit.
     pub(crate) fn keep_ref(&self, hex: &str) {
-        lock(&self.written).refs.push(Path::new(KEEP_PREFIX).join(hex));
+        let path = Path::new(KEEP_PREFIX).join(hex);
+        let mut written = lock(&self.written);
+        if written.listed.insert(path.clone()) {
+            written.refs.push(path);
+        }
     }
 
     /// Makes sure of the names of every object in the store, for history this process relies on and did not write.
@@ -198,6 +208,17 @@ impl Durability {
         order(&self.git_dir)
     }
 
+    /// Puts everything written so far into the store, for something outside it that is about to name it.
+    pub(crate) fn settle(&self) -> Result<()> {
+        let one = lock(&self.flushing);
+        let written = lock(&self.written);
+        if written.objects.is_empty() && written.refs.is_empty() {
+            return Ok(());
+        }
+        drop((one, written));
+        self.flush()
+    }
+
     fn flush_written(&self, written: &Written) -> Result<()> {
         for path in written.objects.iter().chain(&written.refs) {
             if_present(sync_file(&self.incoming.git_dir().join(path)))?;
@@ -227,6 +248,7 @@ impl Flush for Durability {
             let mut now = lock(&self.written);
             now.objects.splice(0..0, written.objects);
             now.refs.splice(0..0, written.refs);
+            now.listed.extend(written.listed);
         }
         done
     }
@@ -365,6 +387,18 @@ mod tests {
         for file in [object, &keep] {
             assert!(dir.path().join("bridge").join(file).is_file(), "{}", file.display());
         }
+    }
+
+    #[test]
+    fn what_is_written_again_and_again_is_listed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let durability = durability(dir.path());
+        for _ in 0..3 {
+            durability.object("abcd");
+            durability.keep_ref("c");
+        }
+        let written = lock(&durability.written);
+        assert_eq!((written.objects.len(), written.refs.len()), (1, 1));
     }
 
     /// The check runs each time a store is opened, so it must not read whole files.

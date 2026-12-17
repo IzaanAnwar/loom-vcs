@@ -15,6 +15,7 @@ use jj_lib::backend::{ChangeId, CommitId, MillisSinceEpoch, TreeValue};
 use jj_lib::commit::Commit;
 use jj_lib::commit_builder::DetachedCommitBuilder;
 use jj_lib::lock::FileLock;
+use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
@@ -235,14 +236,15 @@ pub(crate) fn to_hex(id: &CommitId) -> String {
 impl Repo {
     /// Creates a new store in `root`, which must not exist yet.
     pub fn init(root: &Path, kind: BackendKind, opts: &StoreOptions) -> Result<Self> {
+        let already_exists = || Error::Refused(format!("{} already exists", root.display()));
         if root.exists() {
-            return Err(Error::Refused(format!("{} already exists", root.display())));
+            return Err(already_exists());
         }
         if let Some(parent) = root.parent() {
             std::fs::create_dir_all(parent).map_err(Error::io(parent.display()))?;
         }
         // Made beside `root` and moved there whole, so one cut short is nobody's store and blocks no other attempt.
-        let stage = place::stage(root, "init")?;
+        let stage = place::stage_of_its_own(root, "init")?;
         std::fs::create_dir(stage.join("wc")).map_err(Error::io(stage.display()))?;
         let settings = settings::user_settings(opts)?;
         match kind {
@@ -251,7 +253,11 @@ impl Repo {
             BackendKind::Native => NativeStore::init(&stage, &settings)?,
         }
         kill_point("store.init.before");
-        std::fs::rename(&stage, root).map_err(Error::io(root.display()))?;
+        // Another process may have been faster. What a rename replaces is an empty directory at most.
+        if let Err(e) = std::fs::rename(&stage, root) {
+            std::fs::remove_dir_all(&stage).map_err(Error::io(stage.display()))?;
+            return Err(if root.exists() { already_exists() } else { Error::io(root.display())(e) });
+        }
         durable::sync_parents(root)?;
         durable::barrier(root)?;
         kill_point("store.init.after");
@@ -659,7 +665,7 @@ impl Repo {
         std::fs::create_dir(&state).map_err(Error::io(state.display()))?;
         durable::write_atomic(&state.join(WC_PATH_FILE), target.as_os_str().as_encoded_bytes())?;
         let mut files = self.write_files(&state, &stage, &files_of.tree())?;
-        working_copy::save_state(&mut files, &state)?;
+        self.save_state(&mut files, &state)?;
         durable::sync_tree(&stage)?;
 
         let writer = self.write(provenance)?;
@@ -1159,19 +1165,20 @@ mod tests {
         let b = store.write_change(&Rev::Commit(&a.commit_id), &[("g", Some(b"b"))], "b", &p).unwrap();
         let base = store.head().unwrap();
         let c_change = {
-            let _context = store.enter(&p);
             // One operation rewrites `a`; a sibling operation from the same starting point adds a child of `b`.
+            let writer = store.write(&p).unwrap();
             let mut tx = base.start_transaction();
             let a_commit = store.resolve(&base, &Rev::Change(&a.change_id)).unwrap();
             let builder = block_on(tx.repo_mut().rewrite_commit(&a_commit)).set_description("a2").detach();
             block_on(write_unique(tx.repo_mut(), builder)).unwrap();
-            store.commit(tx, "rewrite a", &p).unwrap();
+            writer.commit(tx, "rewrite a").unwrap();
+            let writer = store.write(&p).unwrap();
             let mut tx = base.start_transaction();
             let b_commit = store.resolve(&base, &Rev::Change(&b.change_id)).unwrap();
             let builder =
                 tx.repo_mut().new_commit(vec![b_commit.id().clone()], b_commit.tree()).set_description("c").detach();
             let c = block_on(write_unique(tx.repo_mut(), builder)).unwrap();
-            store.commit(tx, "add c", &p).unwrap();
+            writer.commit(tx, "add c").unwrap();
             c.change_id().reverse_hex()
         };
         assert_eq!(store.op_heads().unwrap().len(), 2);
@@ -1187,7 +1194,7 @@ mod tests {
         let p = prov();
         let repo = store.head().unwrap();
         let middle = {
-            let _context = store.enter(&p);
+            let writer = store.write(&p).unwrap();
             // Written and rewritten twice within one transaction: the middle commit is in no view.
             let mut tx = repo.start_transaction();
             let tree = block_on(repo.store().root_commit()).tree();
@@ -1198,7 +1205,7 @@ mod tests {
             let middle = block_on(write_unique(tx.repo_mut(), middle)).unwrap();
             let last = block_on(tx.repo_mut().rewrite_commit(&middle)).set_description("3").detach();
             block_on(write_unique(tx.repo_mut(), last)).unwrap();
-            store.commit(tx, "write three times", &p).unwrap();
+            writer.commit(tx, "write three times").unwrap();
             middle.id().hex()
         };
         let report = store.fsck(FsckDepth::Full).unwrap();

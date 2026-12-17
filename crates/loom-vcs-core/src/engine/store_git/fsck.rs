@@ -24,7 +24,7 @@ fn targets(target: &RefTarget, out: &mut BTreeSet<CommitId>) {
 }
 
 /// Every commit a view names.
-pub(super) fn commits_of(view: &View, out: &mut BTreeSet<CommitId>) {
+fn commits_of(view: &View, out: &mut BTreeSet<CommitId>) {
     out.extend(view.head_ids.iter().cloned());
     out.extend(view.wc_commit_ids.values().cloned());
     for target in view.local_bookmarks.values().chain(view.local_tags.values()).chain(view.git_refs.values()) {

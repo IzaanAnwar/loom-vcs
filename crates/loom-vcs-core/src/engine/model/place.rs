@@ -56,6 +56,19 @@ pub(super) fn stage(dir: &Path, what: &str) -> Result<PathBuf> {
     Ok(stage)
 }
 
+/// Makes a hidden directory beside `dir` for `what` that no other attempt uses, whether it is running or was cut short.
+pub(super) fn stage_of_its_own(dir: &Path, what: &str) -> Result<PathBuf> {
+    for n in 0.. {
+        let stage = beside(dir, &format!("{what}-{n}"));
+        match std::fs::create_dir(&stage) {
+            Ok(()) => return Ok(stage),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(Error::io(stage.display())(e)),
+        }
+    }
+    unreachable!("the numbers do not end")
+}
+
 /// Makes an empty directory in the stage of an update, for jj to write files in.
 pub(super) fn stage_part(stage: &Path, part: &str) -> Result<PathBuf> {
     let part = stage.join(part);
