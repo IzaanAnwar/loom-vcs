@@ -34,7 +34,7 @@ use jj_lib::working_copy::{SnapshotOptions, WorkingCopyFactory as _};
 pub use self::settings::{Identity, StoreOptions};
 use self::working_copy::LoomWorkingCopyFactory;
 use super::store::{BackendKind, Store};
-use super::store_git::{self, GitStore};
+use super::store_git::{self, GitStore, durable};
 #[cfg(feature = "native-store")]
 use super::store_native::{NativeBackend, NativeStore};
 use crate::error::{EngineContext as _, Error, Result};
@@ -42,8 +42,30 @@ use crate::fault::kill_point;
 
 /// In a working copy's state directory: the canonical path of the directory the state belongs to.
 const WC_PATH_FILE: &str = "loom-wc-path";
-/// In a working copy's state directory: present once the state and the files were written in full.
+/// In a working copy's state directory: what the working copy was asked to start from (`WcStart::record`).
+const WC_START_FILE: &str = "loom-wc-start";
+/// In a working copy's state directory: present once the state and the files were written in full. State without it
+/// is a working copy whose making was interrupted, and is never read as one.
 const WC_READY_FILE: &str = "loom-wc-ready";
+
+/// What a new working copy starts from.
+enum WcStart<'a> {
+    /// A new change on top of this commit.
+    NewChangeOn(&'a Commit),
+    /// This existing change.
+    Edit(&'a Commit),
+}
+
+impl WcStart<'_> {
+    /// The request in words, recorded before the working copy is registered so that only the same request resumes
+    /// it. A change is named by its change id: the commit it is at may be rewritten in between.
+    fn record(&self) -> String {
+        match self {
+            WcStart::NewChangeOn(parent) => format!("a new change on commit {}", parent.id().hex()),
+            WcStart::Edit(commit) => format!("the existing change {}", commit.change_id().reverse_hex()),
+        }
+    }
+}
 
 /// Who and what caused an operation. Recorded on the operation, never in a commit.
 pub type Provenance = BTreeMap<String, String>;
@@ -440,38 +462,38 @@ impl Repo {
 
     // ---- working copies ----
 
-    /// The state directory of working copy `name`, `<store>/wc/<name>`. The name must be one plain path component,
-    /// so it can never name a directory outside `wc/`.
+    /// The state directory of working copy `name`: `<store>/wc/<name in lower case>`. The name must be one plain path
+    /// component, so it can never name a directory outside `wc/`. It is folded, and cannot end in a dot (Windows
+    /// drops it), so two names that share a directory on some file system share it on every one, and
+    /// `create_working_copy` refuses the second.
     fn wc_state_path(&self, name: &str) -> Result<PathBuf> {
         let plain = !name.is_empty()
             && name.len() <= 128
-            && name != "."
-            && name != ".."
+            && !name.ends_with('.')
             && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
         if !plain {
             return Err(Error::Refused(format!(
-                "{name:?} is not a working-copy name: use letters, digits, '-', '_' and '.' only"
+                "{name:?} is not a working-copy name: use letters, digits, '-', '_' and '.' only, and no '.' at the end"
             )));
         }
-        Ok(self.root.join("wc").join(name))
+        Ok(self.root.join("wc").join(name.to_ascii_lowercase()))
     }
 
     /// Binds a working copy's state to the directory it was made in, so its state is never applied to another
-    /// directory's files. Binding again to the same directory is a no-op.
+    /// directory's files. Binding again to the same directory is a no-op. An empty binding names no directory, so
+    /// it binds nothing.
     fn bind_wc_path(state: &Path, path: &Path) -> Result<()> {
         let canonical = path.canonicalize().map_err(Error::io(path.display()))?;
         let file = state.join(WC_PATH_FILE);
         match std::fs::read(&file) {
             Ok(bound) if bound == canonical.as_os_str().as_encoded_bytes() => Ok(()),
-            Ok(_) => Err(Error::Refused(format!(
+            Ok(bound) if !bound.is_empty() => Err(Error::Refused(format!(
                 "working copy state {} belongs to another directory than {}",
                 state.display(),
                 path.display()
             ))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::write(&file, canonical.as_os_str().as_encoded_bytes()).map_err(Error::io(file.display()))
-            }
-            Err(e) => Err(Error::io(file.display())(e)),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::io(file.display())(e)),
+            _ => durable::write_atomic(&file, canonical.as_os_str().as_encoded_bytes()),
         }
     }
 
@@ -504,9 +526,7 @@ impl Repo {
             Some(rev) => self.resolve(&repo, rev)?,
             None => block_on(repo.store().root_commit()),
         };
-        self.create_working_copy(name, path, provenance, &format!("add working copy {name}"), |mut_repo, ws| {
-            block_on(mut_repo.check_out(ws, &parent)).ctx("starting the working copy's change")
-        })
+        self.create_working_copy(name, path, provenance, WcStart::NewChangeOn(&parent))
     }
 
     /// Makes a working copy `name` at `path` that edits the existing change `rev` (to rebuild a deleted working copy
@@ -520,41 +540,65 @@ impl Repo {
     ) -> Result<ChangeInfo> {
         let repo = self.head()?;
         let commit = self.resolve(&repo, rev)?;
-        self.create_working_copy(name, path, provenance, &format!("open working copy {name}"), |mut_repo, ws| {
-            block_on(mut_repo.edit(ws, &commit)).ctx("opening the change for editing")?;
-            Ok(commit.clone())
-        })
+        self.create_working_copy(name, path, provenance, WcStart::Edit(&commit))
     }
 
-    /// Registers working copy `name` with the change `register` gives it, then writes its state and its files.
-    /// A crash at any step can be resumed by calling again with the same name and directory: the state directory and
-    /// its binding to `path` come first, and a name registered by an earlier attempt whose state was never finished
-    /// is finished here with the change it was registered with, not registered twice.
+    /// Registers working copy `name` with the change `start` asks for, then writes its state and its files.
+    /// A crash at any step is resumed by making the same request again: the state directory, its binding to `path`
+    /// and the request are recorded first, and a name registered by an attempt that never finished is finished here
+    /// with the change it was registered with. Another request for that name is refused, never answered with the
+    /// first one's change.
     fn create_working_copy(
         &self,
         name: &str,
         path: &Path,
         provenance: &Provenance,
-        description: &str,
-        register: impl FnOnce(&mut MutableRepo, WorkspaceNameBuf) -> Result<Commit>,
+        start: WcStart<'_>,
     ) -> Result<ChangeInfo> {
         let state = self.wc_state_path(name)?;
+        let ws = WorkspaceNameBuf::from(name);
+        let repo = self.head()?;
+        let shares_state = |other: &&WorkspaceNameBuf| **other != ws && other.as_str().eq_ignore_ascii_case(name);
+        if let Some(other) = repo.view().wc_commit_ids().keys().find(shares_state) {
+            return Err(Error::Refused(format!(
+                "working copy {name} differs from the existing working copy {} only in case",
+                other.as_str()
+            )));
+        }
         if state.join(WC_READY_FILE).exists() {
             return Err(Error::Refused(format!("working copy {name} already exists")));
         }
         std::fs::create_dir_all(&state).map_err(Error::io(state.display()))?;
         Self::bind_wc_path(&state, path)?;
-        let ws = WorkspaceNameBuf::from(name);
-        let repo = self.head()?;
+        let start_file = state.join(WC_START_FILE);
         let (repo, wc_commit) = match repo.view().get_wc_commit_id(&ws) {
             Some(id) => {
+                let recorded = std::fs::read_to_string(&start_file).map_err(Error::io(start_file.display()))?;
+                if recorded != start.record() {
+                    return Err(Error::Refused(format!(
+                        "working copy {name} was started on {recorded} and not finished; asked for {} now. Make it \
+                         again as it was started, or use another name",
+                        start.record()
+                    )));
+                }
                 let commit = repo.store().get_commit(id).ctx("reading the working copy's change")?;
                 (repo, commit)
             }
             None => {
+                durable::write_atomic(&start_file, start.record().as_bytes())?;
                 let mut tx = repo.start_transaction();
-                let commit = register(tx.repo_mut(), ws.clone())?;
-                (self.commit(tx, description, provenance)?, commit)
+                let (verb, commit) = match start {
+                    WcStart::NewChangeOn(parent) => (
+                        "add",
+                        block_on(tx.repo_mut().check_out(ws.clone(), parent))
+                            .ctx("starting the working copy's change")?,
+                    ),
+                    WcStart::Edit(commit) => {
+                        block_on(tx.repo_mut().edit(ws.clone(), commit)).ctx("opening the change for editing")?;
+                        ("open", commit.clone())
+                    }
+                };
+                (self.commit(tx, &format!("{verb} working copy {name}"), provenance)?, commit)
             }
         };
         kill_point("wc.add.published");
@@ -571,13 +615,20 @@ impl Repo {
         let mut locked = block_on(wc.start_mutation()).ctx("locking the working copy")?;
         block_on(locked.check_out(&wc_commit)).ctx("writing the working copy's files")?;
         block_on(locked.finish(repo.op_id().clone())).ctx("saving the working copy state")?;
-        let ready = state.join(WC_READY_FILE);
-        std::fs::write(&ready, b"").map_err(Error::io(ready.display()))?;
+        durable::write_atomic(&state.join(WC_READY_FILE), b"")?;
         self.info(&wc_commit)
     }
 
+    /// Loads a finished working copy. An unfinished one is refused: its state claims files that were never all
+    /// written, so a snapshot of it would record the missing ones as deleted.
     fn load_wc(&self, name: &str, path: &Path) -> Result<Box<dyn jj_lib::working_copy::WorkingCopy>> {
         let state = self.wc_state_path(name)?;
+        if !state.join(WC_READY_FILE).exists() {
+            return Err(Error::Refused(format!(
+                "working copy {name} was not finished being made; make it again, with the same name and directory, \
+                 to finish it"
+            )));
+        }
         Self::check_wc_path(&state, path)?;
         LoomWorkingCopyFactory
             .load_working_copy(self.loader.store().clone(), path.to_path_buf(), state, &self.settings)
