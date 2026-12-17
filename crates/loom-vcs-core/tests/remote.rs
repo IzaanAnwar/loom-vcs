@@ -293,3 +293,236 @@ fn a_branch_whose_name_a_kept_tracking_ref_blocks_still_arrives() {
     assert_eq!(bridge(&s).out(&["rev-parse", &format!("refs/loom/displaced/remotes/origin/topic/{topic}")]), topic);
     assert_eq!(s.env.store.read_file(&Rev::Commit(&topic), "t.txt").unwrap().unwrap(), b"t\n");
 }
+
+/// A store that pushed `work` (one change on top of `main`) and a teammate who has it checked out.
+fn shared_branch() -> (Setup, String, String) {
+    let s = setup();
+    let p = prov("a");
+    s.env.store.fetch("origin", &url(&s.remote), &p).unwrap();
+    let main = bridge(&s).out(&["rev-parse", "refs/remotes/origin/main"]);
+    let mine = s.env.store.write_change(&Rev::Commit(&main), &[("w.txt", Some(b"1\n"))], "work", &p).unwrap();
+    s.env.store.push("origin", &url(&s.remote), "work", &Rev::Commit(&mine.commit_id), &[], &p).unwrap();
+    s.teammate.git(&["fetch", "--quiet", "origin"]);
+    s.teammate.git(&["checkout", "--quiet", "-b", "work", "origin/work"]);
+    (s, main, mine.commit_id)
+}
+
+#[test]
+fn a_push_that_builds_on_a_teammates_commit_is_sent_and_no_later_push_may_drop_it() {
+    let (s, main, mine) = shared_branch();
+    let p = prov("a");
+    let theirs = s.teammate.commit(&[("t.txt", "theirs\n")], "fixup");
+    s.teammate.git(&["push", "--quiet", "origin", "work"]);
+    let store = &s.env.store;
+    let push = |commit: &str| store.push("origin", &url(&s.remote), "work", &Rev::Commit(commit), &[], &p);
+    let write = |parent: &str, text: &str| {
+        store.write_change(&Rev::Commit(parent), &[("w.txt", Some(text.as_bytes()))], text, &p).unwrap().commit_id
+    };
+    store.fetch("origin", &url(&s.remote), &p).unwrap();
+
+    // Beside their commit, not on top of it.
+    let beside = write(&mine, "beside");
+    let err = push(&beside).unwrap_err().to_string();
+    assert!(err.contains("moved on origin") && err.contains(&theirs), "{err}");
+    assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(theirs.as_str()));
+
+    let on_top = write(&theirs, "on top");
+    assert_eq!(push(&on_top).unwrap().replaced.as_deref(), Some(theirs.as_str()));
+    assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(on_top.as_str()));
+
+    // loom vcs published the newest head itself, but their commit is still under it.
+    for rewrite in [write(&main, "rewritten"), write(&mine, "rewritten too")] {
+        let err = push(&rewrite).unwrap_err().to_string();
+        assert!(err.contains(&theirs), "{err}");
+    }
+    assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(on_top.as_str()));
+    // Its own commit on top of theirs may still change.
+    let again = write(&theirs, "on top, rewritten");
+    push(&again).unwrap();
+    assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(again.as_str()));
+
+    // The teammate replaces their own commit; only what the branch holds now counts.
+    s.teammate.git(&["reset", "--quiet", "--hard", &mine]);
+    let instead = s.teammate.commit(&[("t.txt", "better\n")], "fixup, again");
+    push_raw(&s, &instead, "work");
+    store.fetch("origin", &url(&s.remote), &p).unwrap();
+    assert!(push(&again).unwrap_err().to_string().contains(&instead));
+    push(&write(&instead, "on top of the new one")).unwrap();
+}
+
+#[test]
+fn a_teammates_push_not_fetched_yet_is_never_overwritten_even_by_a_commit_that_could_contain_it() {
+    let (s, _, mine) = shared_branch();
+    let p = prov("a");
+    let theirs = s.teammate.commit(&[("t.txt", "theirs\n")], "fixup");
+    s.teammate.git(&["push", "--quiet", "origin", "work"]);
+    let files: &[(&str, Option<&[u8]>)] = &[("w.txt", Some(b"2\n"))];
+    let next = s.env.store.write_change(&Rev::Commit(&mine), files, "next", &p).unwrap();
+    let err = s.env.store.push("origin", &url(&s.remote), "work", &Rev::Commit(&next.commit_id), &[], &p);
+    assert!(err.unwrap_err().to_string().contains("moved on origin"));
+    assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(theirs.as_str()));
+}
+
+#[test]
+fn a_branch_a_teammate_made_at_this_stores_own_commit_is_not_claimed() {
+    let (s, main, mine) = shared_branch();
+    let p = prov("a");
+    // They start their branch from the pushed commit and push it before adding anything.
+    s.teammate.git(&["push", "--quiet", "origin", "work:refs/heads/theirs"]);
+    let store = &s.env.store;
+    let push = |branch: &str, commit: &str| {
+        store.push("origin", &url(&s.remote), branch, &Rev::Commit(commit), &[], &p).map_err(|e| e.to_string())
+    };
+    let files: &[(&str, Option<&[u8]>)] = &[("w.txt", Some(b"2\n"))];
+    let rewrite = store.write_change(&Rev::Commit(&main), files, "work v2", &p).unwrap().commit_id;
+    for commit in [&mine, &rewrite, &mine] {
+        assert!(push("theirs", commit).unwrap_err().contains("did not create"));
+    }
+    assert_eq!(remote_head(&s.remote, "theirs").as_deref(), Some(mine.as_str()));
+
+    // On a branch this store did create, a head they put there is theirs too, whatever commit it is.
+    push("other", &rewrite).unwrap();
+    s.teammate.git(&["fetch", "--quiet", "origin"]);
+    s.teammate.git(&["push", "--quiet", "--force", "origin", "origin/other:refs/heads/work"]);
+    let err = push("work", &rewrite).unwrap_err();
+    assert!(err.contains("someone else already put it"), "{err}");
+    let third = store.write_change(&Rev::Commit(&main), files, "work v3", &p).unwrap().commit_id;
+    assert!(push("work", &third).unwrap_err().contains("moved on origin"));
+    store.fetch("origin", &url(&s.remote), &p).unwrap();
+    push("work", &rewrite).unwrap();
+    assert!(push("work", &third).unwrap_err().contains(&rewrite));
+    assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(rewrite.as_str()));
+}
+
+#[test]
+fn a_branch_named_under_an_earlier_pushed_branch_is_pushed_and_recorded() {
+    let s = setup();
+    let p = prov("a");
+    let root = s.env.store.root_commit_id();
+    let change = |text: &str| {
+        let files: &[(&str, Option<&[u8]>)] = &[("f", Some(text.as_bytes()))];
+        s.env.store.write_change(&Rev::Commit(&root), files, text, &p).unwrap().commit_id
+    };
+    let push = |branch: &str, commit: &str| {
+        s.env.store.push("origin", &url(&s.remote), branch, &Rev::Commit(commit), &[], &p).unwrap()
+    };
+    let (topic, sub, sub2, back) = (change("topic"), change("sub"), change("sub 2"), change("back"));
+    push("topic", &topic);
+    s.teammate.git(&["push", "--quiet", "origin", "--delete", "topic"]);
+    push("topic/sub", &sub);
+    assert_eq!(bridge(&s).out(&["rev-parse", "refs/remotes/origin/topic/sub"]), sub);
+    assert_eq!(bridge(&s).out(&["rev-parse", &format!("refs/loom/displaced/remotes/origin/topic/{topic}")]), topic);
+    assert_eq!(push("topic/sub", &sub2).replaced.as_deref(), Some(sub.as_str()), "recorded, so it may be updated");
+    // And the other way round.
+    s.teammate.git(&["push", "--quiet", "origin", "--delete", "topic/sub"]);
+    s.teammate.git(&["push", "--quiet", "origin", "main:refs/heads/other"]);
+    let err = s.env.store.push("origin", &url(&s.remote), "topic", &Rev::Commit(&back), &[], &p);
+    assert!(err.is_err(), "a deleted branch is not recreated over the lease");
+    assert_eq!(remote_head(&s.remote, "topic"), None);
+}
+
+#[test]
+fn a_staging_ref_left_by_a_killed_fetch_is_taken_in_and_blocks_nothing() {
+    let s = setup();
+    let p = prov("a");
+    s.teammate.git(&["checkout", "--quiet", "-b", "topic/sub"]);
+    let sub = s.teammate.commit(&[("s.txt", "s\n")], "sub");
+    s.teammate.git(&["push", "--quiet", "origin", "topic/sub"]);
+    // What a fetch killed right after its transfer left, from when the remote had a branch `topic`.
+    let left = s.teammate.commit(&[("t.txt", "t\n")], "topic");
+    let into = format!("{left}:refs/loom/incoming/remotes/origin/topic");
+    s.teammate.git(&["push", "--quiet", &s.env.store.git_dir().display().to_string(), &into]);
+    let report = s.env.store.fetch("origin", &url(&s.remote), &p).unwrap();
+    for (branch, id) in [("topic", &left), ("topic/sub", &sub)] {
+        assert!(report.updated.contains(&(branch.to_string(), id.clone())), "{report:?}");
+        s.env.store.show(&Rev::Commit(id)).unwrap();
+    }
+}
+
+#[test]
+fn a_full_check_reports_a_tree_the_engine_cannot_read_only_where_the_engine_sees_it() {
+    let s = setup();
+    let p = prov("a");
+    let full = || s.env.store.fsck(loom_vcs_core::engine::FsckDepth::Full).unwrap().problems;
+    let bad = bad_commit(&s, "twice");
+    push_raw(&s, &bad, "odd");
+    assert_eq!(s.env.store.fetch("origin", &url(&s.remote), &p).unwrap().refused.len(), 1);
+    assert_eq!(full(), Vec::<String>::new(), "kept aside, not damage");
+    bridge(&s).git(&["update-ref", "refs/remotes/origin/odd", &bad]);
+    let problems = full();
+    assert!(problems.iter().any(|p| p.contains("twice")), "{problems:?}");
+}
+
+#[test]
+fn a_fetched_tree_git_calls_unsorted_is_not_damage() {
+    let s = setup();
+    let blob = s.teammate.out(&["rev-parse", "HEAD:a.txt"]);
+    let mut raw = vec![];
+    for name in ["z", "a"] {
+        raw.extend_from_slice(format!("100644 {name}\0").as_bytes());
+        raw.extend((0..20).map(|i| u8::from_str_radix(&blob[i * 2..i * 2 + 2], 16).unwrap()));
+    }
+    let tree = s.teammate.git_stdin(&["hash-object", "-t", "tree", "-w", "--literally", "--stdin"], &raw);
+    let commit = s.teammate.out(&["commit-tree", &tree, "-p", "HEAD", "-m", "unsorted"]);
+    push_raw(&s, &commit, "unsorted");
+    assert!(s.env.store.fetch("origin", &url(&s.remote), &prov("a")).unwrap().refused.is_empty());
+    assert_eq!(s.env.store.read_file(&Rev::Commit(&commit), "z").unwrap().unwrap(), b"a\n");
+    let report = s.env.store.fsck(loom_vcs_core::engine::FsckDepth::Full).unwrap();
+    assert_eq!(report.problems, Vec::<String>::new());
+}
+
+#[test]
+fn a_branch_set_back_to_the_published_head_is_this_stores_again() {
+    let s = setup();
+    let p = prov("a");
+    let store = &s.env.store;
+    store.fetch("origin", &url(&s.remote), &p).unwrap();
+    let main = bridge(&s).out(&["rev-parse", "refs/remotes/origin/main"]);
+    let wc = s.env.wc_path("w");
+    store.add_working_copy("w", &wc, Some(&Rev::Commit(&main)), &p).unwrap();
+    let first = store.describe("w", "work", &p).unwrap();
+    let push = |commit: &str| store.push("origin", &url(&s.remote), "work", &Rev::Commit(commit), &[], &p);
+    push(&first.commit_id).unwrap();
+    s.teammate.git(&["fetch", "--quiet", "origin"]);
+    let theirs = s.teammate.commit(&[("t.txt", "t\n")], "put there by mistake");
+    push_raw(&s, &theirs, "work");
+    store.fetch("origin", &url(&s.remote), &p).unwrap();
+    let next = store.describe("w", "work, edited since", &p).unwrap();
+    push_raw(&s, &first.commit_id, "work");
+    store.fetch("origin", &url(&s.remote), &p).unwrap();
+    assert_eq!(store.change_commits(&next.change_id).unwrap(), vec![next.commit_id.clone()], "not shown as divergent");
+    push(&next.commit_id).unwrap();
+    assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(next.commit_id.as_str()));
+}
+
+#[test]
+fn a_fetch_and_a_push_of_one_remote_never_read_each_others_half_written_records() {
+    use std::sync::mpsc;
+    let s = setup();
+    let p = prov("a");
+    let files: &[(&str, Option<&[u8]>)] = &[("f", Some(b"x"))];
+    let change = s.env.store.write_change(&Rev::Commit(&s.env.store.root_commit_id()), files, "c", &p).unwrap();
+    // Held as by another process in the middle of a fetch or push.
+    let held = std::fs::File::create(s.env.store.git_dir().join("loom-remote-origin.lock")).unwrap();
+    held.lock().unwrap();
+    let (done, finished) = mpsc::channel();
+    std::thread::scope(|scope| {
+        for (push, store) in [(true, s.env.reopen()), (false, s.env.reopen())] {
+            let (done, url, p, id) = (done.clone(), url(&s.remote), &p, &change.commit_id);
+            scope.spawn(move || {
+                let ok = if push {
+                    store.push("origin", &url, "work", &Rev::Commit(id), &[], p).is_ok()
+                } else {
+                    store.fetch("origin", &url, p).is_ok()
+                };
+                done.send(ok).unwrap();
+            });
+        }
+        let early = finished.recv_timeout(std::time::Duration::from_millis(1500));
+        let remote = remote_head(&s.remote, "work");
+        held.unlock().unwrap();
+        assert!(early.is_err() && remote.is_none(), "one went ahead: {early:?}, {remote:?}");
+        assert!(finished.recv().unwrap() && finished.recv().unwrap());
+    });
+    assert_eq!(remote_head(&s.remote, "work"), Some(change.commit_id));
+}

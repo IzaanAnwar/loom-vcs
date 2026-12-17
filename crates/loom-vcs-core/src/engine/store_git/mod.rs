@@ -326,6 +326,21 @@ impl GitStore {
         Ok(())
     }
 
+    /// Makes sure of the names of objects that `git`, or a writer since killed, put into the store.
+    pub(crate) fn flush_object_names(&self) -> Result<()> {
+        self.durability.flush_object_names()
+    }
+
+    /// Waits for, and takes, a lock between processes on the store. It is released when the file is dropped, or when
+    /// the process dies.
+    pub(crate) fn lock(&self, name: &str) -> Result<std::fs::File> {
+        let path = self.git_dir.join(name);
+        let mut options = std::fs::OpenOptions::new();
+        let file = options.create(true).truncate(false).write(true).open(&path).map_err(Error::io(path.display()))?;
+        file.lock().map_err(Error::io(path.display()))?;
+        Ok(file)
+    }
+
     /// Points the ref `name` at `id`, which must be in the store with everything under it.
     pub(crate) fn set_ref(&self, name: &str, id: &str) -> Result<()> {
         // Some may have been put there by a writer killed before it made sure of their names.
