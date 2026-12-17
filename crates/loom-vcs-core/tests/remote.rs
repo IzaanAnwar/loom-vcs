@@ -132,15 +132,14 @@ fn a_push_over_a_teammates_newer_push_is_refused_and_the_remote_keeps_their_work
     let rewrite = s.env.store.write_change(&Rev::Commit(&main), &[("w.txt", Some(b"2\n"))], "work v2", &p).unwrap();
     let err = s.env.store.push("origin", &url(&s.remote), "work", &Rev::Commit(&rewrite.commit_id), &[], &p);
     let message = err.expect_err("a commit this store does not have").to_string();
-    assert!(message.contains(&theirs) && message.contains("Fetch first"), "{message}");
+    assert!(message.contains(&theirs) && message.contains("does not have"), "{message}");
     assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(theirs.as_str()), "their push survives");
 
     // A fetch brings their push in; it does not make the rewrite safe.
     s.env.store.fetch("origin", &url(&s.remote), &p).unwrap();
     let err = s.env.store.push("origin", &url(&s.remote), "work", &Rev::Commit(&rewrite.commit_id), &[], &p);
     let message = err.expect_err("still their work on top").to_string();
-    assert!(message.contains("did not write") && message.contains(&theirs), "{message}");
-    assert!(!message.contains(&mine.commit_id), "only what is not this store's: {message}");
+    assert!(message.contains("someone else put there") && message.contains(&theirs), "{message}");
     assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(theirs.as_str()), "their push still survives");
 }
 
@@ -162,7 +161,7 @@ fn a_branch_someone_else_made_takes_what_builds_on_it_and_loses_nothing() {
     };
     let push = |id: &str| s.env.store.push("origin", &url(&s.remote), "theirs", &Rev::Commit(id), &[], &p);
     let message = push(&write(&main, "beside")).unwrap_err().to_string();
-    assert!(message.contains(&theirs) && message.contains("and 2 more"), "{message}");
+    assert!(message.contains(&theirs), "{message}");
     assert_eq!(remote_head(&s.remote, "theirs").as_deref(), Some(theirs.as_str()));
 
     let on_top = write(&theirs, "on top");
@@ -170,6 +169,11 @@ fn a_branch_someone_else_made_takes_what_builds_on_it_and_loses_nothing() {
     assert_eq!(remote_head(&s.remote, "theirs").as_deref(), Some(on_top.as_str()));
     let kept = bridge(&s).out(&["for-each-ref", "refs/loom/keep/"]);
     assert_eq!(kept, "", "nothing was dropped, so there is nothing to keep");
+
+    // The head is this store's now, but not what is under it.
+    let message = push(&write(&main, "beside, again")).unwrap_err().to_string();
+    assert!(message.contains(&theirs) && message.contains("and 2 more") && !message.contains(&on_top), "{message}");
+    assert_eq!(remote_head(&s.remote, "theirs").as_deref(), Some(on_top.as_str()));
 }
 
 #[test]
@@ -352,7 +356,7 @@ fn a_push_that_builds_on_a_teammates_commit_is_sent_and_no_later_push_may_drop_i
     // Beside their commit, not on top of it.
     let beside = write(&mine, "beside");
     let err = push(&beside).unwrap_err().to_string();
-    assert!(err.contains("did not write") && err.contains(&theirs), "{err}");
+    assert!(err.contains("someone else put there") && err.contains(&theirs), "{err}");
     assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(theirs.as_str()));
 
     let on_top = write(&theirs, "on top");
@@ -388,12 +392,12 @@ fn a_teammates_push_not_fetched_yet_is_never_overwritten_even_by_a_commit_that_c
     let files: &[(&str, Option<&[u8]>)] = &[("w.txt", Some(b"2\n"))];
     let next = s.env.store.write_change(&Rev::Commit(&mine), files, "next", &p).unwrap();
     let err = s.env.store.push("origin", &url(&s.remote), "work", &Rev::Commit(&next.commit_id), &[], &p);
-    assert!(err.unwrap_err().to_string().contains("Fetch first"));
+    assert!(err.unwrap_err().to_string().contains("does not have"));
     assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(theirs.as_str()));
 }
 
 #[test]
-fn a_branch_a_teammate_made_at_this_stores_own_commit_is_moved_only_once_this_store_pushed_to_it() {
+fn a_branch_a_teammate_made_at_this_stores_own_commit_never_loses_it() {
     let (s, main, mine) = shared_branch();
     let p = prov("a");
     s.teammate.git(&["push", "--quiet", "origin", "work:refs/heads/theirs"]);
@@ -407,10 +411,133 @@ fn a_branch_a_teammate_made_at_this_stores_own_commit_is_moved_only_once_this_st
         assert_eq!(push(commit).is_ok(), *commit == mine);
     }
     assert_eq!(remote_head(&s.remote, "theirs").as_deref(), Some(mine.as_str()));
+    // Building on it does not make it this store's push either.
     push(&write(&mine, "on top")).unwrap();
-    let rewrite = write(&main, "rewritten at last");
-    push(&rewrite).unwrap();
-    assert_eq!(remote_head(&s.remote, "theirs"), Some(rewrite));
+    assert!(push(&write(&main, "rewritten at last")).unwrap_err().to_string().contains(&mine));
+    let again = write(&mine, "on top, rewritten");
+    push(&again).unwrap();
+    assert_eq!(remote_head(&s.remote, "theirs"), Some(again));
+}
+
+#[test]
+fn a_branch_a_teammate_moved_to_another_commit_of_this_store_never_loses_it() {
+    // What a remote refused this store is no push of it either.
+    for refused_before in [false, true] {
+        let (s, _, mine) = shared_branch();
+        let p = prov("a");
+        let store = &s.env.store;
+        let push = |branch: &str, id: &str| store.push("origin", &url(&s.remote), branch, &Rev::Commit(id), &[], &p);
+        let write = |text: &str| {
+            let files: &[(&str, Option<&[u8]>)] = &[("w.txt", Some(text.as_bytes()))];
+            store.write_change(&Rev::Commit(&mine), files, text, &p).unwrap().commit_id
+        };
+        let next = write("next");
+        if refused_before {
+            s.remote.git(&["config", "receive.denyNonFastForwards", "true"]);
+            s.remote.git(&["config", "receive.maxInputSize", "1"]);
+            let err = push("work", &next).unwrap_err().to_string();
+            assert!(err.contains("nothing was pushed"), "{err}");
+            s.remote.git(&["config", "--unset", "receive.maxInputSize"]);
+            s.remote.git(&["config", "--unset", "receive.denyNonFastForwards"]);
+        }
+        push("preview", &next).unwrap();
+        s.teammate.git(&["fetch", "--quiet", "origin"]);
+        s.teammate.git(&["push", "--quiet", "origin", "origin/preview:refs/heads/work"]);
+        for fetched in [false, true] {
+            if fetched {
+                store.fetch("origin", &url(&s.remote), &p).unwrap();
+            }
+            let err = push("work", &write("beside next")).unwrap_err().to_string();
+            assert!(err.contains("someone else put there") && err.contains("Fetch, then"), "{err}");
+            assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(next.as_str()), "fetched {fetched}");
+        }
+    }
+}
+
+#[test]
+fn a_branch_a_teammate_put_back_to_an_earlier_commit_of_this_store_stays_there() {
+    let (s, _, mine) = shared_branch();
+    let p = prov("a");
+    let store = &s.env.store;
+    let push = |id: &str| store.push("origin", &url(&s.remote), "work", &Rev::Commit(id), &[], &p);
+    let versions = ["v1", "v2", "v3"].map(|text| {
+        let files: &[(&str, Option<&[u8]>)] = &[("w.txt", Some(text.as_bytes()))];
+        store.write_change(&Rev::Commit(&mine), files, text, &p).unwrap().commit_id
+    });
+    push(&versions[0]).unwrap();
+    s.teammate.git(&["fetch", "--quiet", "origin"]);
+    push(&versions[1]).unwrap();
+    push_raw(&s, &versions[0], "work");
+    let err = push(&versions[2]).unwrap_err().to_string();
+    assert!(err.contains("someone else put there"), "{err}");
+    assert_eq!(remote_head(&s.remote, "work").as_ref(), Some(&versions[0]));
+}
+
+#[test]
+fn a_teammates_commit_stays_theirs_when_this_store_makes_the_very_same_one() {
+    // Two stores with one clock, one person and one set of ids.
+    let (s, other) = (setup(), Env::new(BackendKind::Git));
+    let p = prov("a");
+    let store = &s.env.store;
+    let main = s.teammate.out(&["rev-parse", "main"]);
+    other.store.authorize_local_remote(&s.remote.path).unwrap();
+    for store in [store, &other.store] {
+        store.fetch("origin", &url(&s.remote), &p).unwrap();
+    }
+    let push = |store: &loom_vcs_core::engine::Repo, id: &str| {
+        store.push("origin", &url(&s.remote), "work", &Rev::Commit(id), &[], &p)
+    };
+    let write = |store: &loom_vcs_core::engine::Repo| {
+        store.write_change(&Rev::Commit(&main), &[("w.txt", Some(b"w\n"))], "work", &p).unwrap().commit_id
+    };
+    push(store, &main).unwrap();
+    let theirs = write(&other.store);
+    push(&other.store, &theirs).unwrap();
+    let bundle = other.dir.path().join("theirs.bundle");
+    other.store.bundle_export(&Rev::Commit(&theirs), &[Rev::Commit(&main)], &bundle).unwrap();
+    store.bundle_import(&bundle, &p).unwrap();
+
+    let ours = write(store);
+    let written = |id: &str| bridge(&s).out(&["show", "--no-patch", "--format=%T %P %an %ae %at %cn %ce %B", id]);
+    assert_eq!(written(&ours), written(&theirs), "the same commit, but for its time");
+    assert_ne!(ours, theirs);
+    assert!(store.provenance(&Rev::Commit(&theirs)).unwrap().is_empty(), "this store did not write it");
+    assert!(push(store, &ours).unwrap_err().to_string().contains(&theirs));
+    assert_eq!(remote_head(&s.remote, "work"), Some(theirs));
+}
+
+#[test]
+fn a_change_nobody_has_on_disk_as_it_is_now_is_not_pushed() {
+    for sealed in [false, true] {
+        let s = setup();
+        let p = prov("a");
+        let store = &s.env.store;
+        store.fetch("origin", &url(&s.remote), &p).unwrap();
+        let main = s.teammate.out(&["rev-parse", "main"]);
+        let trunk = store.write_change(&Rev::Commit(&main), &[("t.txt", Some(b"t\n"))], "trunk", &p).unwrap().commit_id;
+        let wc = s.env.wc_path("w");
+        store.add_working_copy("w", &wc, Some(&Rev::Commit(&main)), &p).unwrap();
+        loom_vcs_fixtures::write(&wc, "w.txt", "w\n");
+        let change = store.snapshot("w", &wc, &p).unwrap().change.change_id;
+        store.describe("w", "work", &p).unwrap();
+        if sealed {
+            store.new_change("w", &p).unwrap();
+        }
+        let push = || store.push("origin", &url(&s.remote), "work", &Rev::Change(&change), &[], &p);
+        push().unwrap();
+        let before = remote_head(&s.remote, "work");
+
+        store.rebase(&Rev::Change(&change), &Rev::Commit(&trunk), &p).unwrap();
+        let err = push().unwrap_err().to_string();
+        assert!(err.contains("working copy w") && err.contains("loom-vcs update"), "{err}");
+        // Saving is not updating.
+        store.snapshot("w", &wc, &p).unwrap();
+        assert!(push().is_err());
+        assert_eq!(remote_head(&s.remote, "work"), before, "sealed {sealed}");
+        store.update("w", &wc, &p).unwrap();
+        push().unwrap();
+        assert_ne!(remote_head(&s.remote, "work"), before, "sealed {sealed}");
+    }
 }
 
 #[test]

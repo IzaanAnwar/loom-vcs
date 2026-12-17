@@ -127,6 +127,10 @@ struct Written {
     listed: HashSet<PathBuf>,
 }
 
+fn object_path(hex: &str) -> PathBuf {
+    Path::new("objects").join(&hex[..2]).join(&hex[2..])
+}
+
 /// The gate every published operation passes: see the rule at the top of this module.
 #[derive(Debug)]
 pub(crate) struct Durability {
@@ -155,11 +159,16 @@ impl Durability {
 
     /// Records an object jj wrote, or found in the store and relies on.
     pub(crate) fn object(&self, hex: &str) {
-        let path = Path::new("objects").join(&hex[..2]).join(&hex[2..]);
+        let path = object_path(hex);
         let mut written = lock(&self.written);
         if written.listed.insert(path.clone()) {
             written.objects.push(path);
         }
+    }
+
+    /// Whether an object jj just wrote was new, and not in the store before. To be asked before `object` records it.
+    pub(crate) fn is_unpublished(&self, hex: &str) -> bool {
+        self.incoming.git_dir().join(object_path(hex)).exists()
     }
 
     /// Records the ref jj made so that git's garbage collection never removes a commit.

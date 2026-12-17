@@ -149,6 +149,8 @@ impl Backend for LoomGitBackend {
         let conflicted = !contents.root_tree.is_resolved();
         let empty_tree = contents.root_tree.iter().any(|id| id == self.inner.empty_tree_id());
         let (id, commit) = self.inner.write_commit(contents, sign_with).await?;
+        // One the store already had keeps the author it has: someone else may have made the very same commit.
+        let is_new = self.durability.is_unpublished(&id.hex());
         self.durability.object(&id.hex());
         if empty_tree {
             self.durability.object(&self.inner.empty_tree_id().hex());
@@ -157,7 +159,9 @@ impl Backend for LoomGitBackend {
             self.wrote_conflict_objects(&id)?;
         }
         self.durability.keep_ref(&id.hex());
-        self.provenance.append(id.as_bytes(), &context.attributes).map_err(|e| other(e.to_string()))?;
+        if is_new {
+            self.provenance.append(id.as_bytes(), &context.attributes).map_err(|e| other(e.to_string()))?;
+        }
         Ok((id, commit))
     }
 
