@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/loom-vcs-core", "crates/loom-vcs", "crates/loom-vcs-shim", "crates/loom-vcs-fixtures", "crates/loom-vcs-fakehub", "crates/loom-vcs-fs"]
+# Upstream code kept as published; it is used through the patch below, not built as a member.
+exclude = ["vendor/jj-local-working-copy"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,3 +19,7 @@ debug = "line-tables-only"
 # Dependencies optimized even in dev builds: tests and spike measurements run against realistic engine speed.
 [profile.dev.package."*"]
 opt-level = 2
+
+# jj's local working copy with loom vcs's hooks (vendor/jj-local-working-copy/VENDOR.md).
+[patch.crates-io]
+jj-local-working-copy = { path = "vendor/jj-local-working-copy" }
