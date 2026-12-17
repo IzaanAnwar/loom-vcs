@@ -11,6 +11,7 @@ pub fn opts(seed: u64) -> StoreOptions {
         identity: Identity { name: "Test Person".into(), email: "person@example.com".into() },
         fixed_time: Some(TIME.into()),
         id_seed: Some(seed),
+        keep: Default::default(),
     }
 }
 

@@ -33,8 +33,9 @@ use jj_lib::working_copy::{SnapshotOptions, WorkingCopyFactory as _};
 
 pub use self::settings::{Identity, StoreOptions};
 use self::working_copy::LoomWorkingCopyFactory;
-use super::store::{BackendKind, Store};
-use super::store_git::{self, GitStore};
+use super::op_context::{self, ContextGuard, OperationContext};
+use super::store::{BackendKind, FsckDepth, FsckReport, Store};
+use super::store_git::{self, FoldReport, GitStore, RecoveryReport};
 #[cfg(feature = "native-store")]
 use super::store_native::{NativeBackend, NativeStore};
 use crate::error::{EngineContext as _, Error, Result};
@@ -82,6 +83,14 @@ pub struct SnapshotOutcome {
     /// Directories holding their own repository. Their files are not part of the change (as in git), and are
     /// saved in a hidden backup commit (`nested_backup`).
     pub nested_repos: Vec<String>,
+}
+
+/// One file for an archive commit.
+#[derive(Clone, Copy, Debug)]
+pub struct ArchiveFile<'a> {
+    pub path: &'a str,
+    pub bytes: &'a [u8],
+    pub executable: bool,
 }
 
 /// Size and shape of a store on disk.
@@ -196,7 +205,7 @@ impl Repo {
     pub fn open(root: &Path, opts: &StoreOptions) -> Result<Self> {
         let settings = settings::user_settings(opts)?;
         let store = match store_git::recorded_backend(root)?.as_str() {
-            "git" => StoreImpl::Git(Arc::new(GitStore::open(root, &settings)?)),
+            "git" => StoreImpl::Git(Arc::new(GitStore::open(root, &settings, opts.keep)?)),
             #[cfg(feature = "native-store")]
             NativeBackend::NAME => StoreImpl::Native(Arc::new(NativeStore::open(root)?)),
             other => {
@@ -273,7 +282,68 @@ impl Repo {
         kill_point("tx.publish.before");
         let repo = block_on(unpublished.publish()).ctx("publishing the operation")?;
         kill_point("tx.publish.after");
+        match &self.store {
+            StoreImpl::Git(store) => store.after_publish(),
+            #[cfg(feature = "native-store")]
+            StoreImpl::Native(_) => {}
+        }
         Ok(repo)
+    }
+
+    /// Sets the operation context for the rest of a call, so every commit the call writes, including commits jj
+    /// restacks on its own, records this provenance.
+    pub(in crate::engine) fn enter(&self, provenance: &Provenance) -> ContextGuard {
+        op_context::enter(OperationContext { attributes: provenance.clone() })
+    }
+
+    fn git_store(&self, what: &str) -> Result<&GitStore> {
+        let _ = what;
+        match &self.store {
+            StoreImpl::Git(store) => Ok(store),
+            #[cfg(feature = "native-store")]
+            StoreImpl::Native(_) => Err(Error::Unavailable(format!("{what} is not available on the native store"))),
+        }
+    }
+
+    /// The provenance recorded when a revision's commit was written (empty for commits imported from git).
+    pub fn provenance(&self, rev: &Rev<'_>) -> Result<Provenance> {
+        let repo = self.head()?;
+        let commit = self.resolve(&repo, rev)?;
+        self.store.as_store().provenance(commit.id())
+    }
+
+    /// Checks the store's consistency; an empty `problems` list means it is consistent.
+    pub fn fsck(&self, depth: FsckDepth) -> Result<FsckReport> {
+        self.store.as_store().fsck(depth)
+    }
+
+    /// Recovery for the store's owner when it starts: torn tails and locks left by dead processes are set aside.
+    pub fn recover(&self) -> Result<RecoveryReport> {
+        self.git_store("recovery")?.recover()
+    }
+
+    /// Folds keep refs past the bound into the archive chain and packs loose objects. Nothing is pruned.
+    pub fn maintain(&self) -> Result<FoldReport> {
+        self.git_store("maintenance")?.maintain()
+    }
+
+    /// Folds every keep ref into the archive chain now.
+    pub fn fold_keep_refs(&self) -> Result<FoldReport> {
+        self.git_store("folding keep refs")?.fold_keep_refs()
+    }
+
+    /// The number of keep refs (one per commit written since the last fold).
+    pub fn keep_ref_count(&self) -> Result<usize> {
+        self.git_store("keep refs")?.keep_ref_count()
+    }
+
+    /// The last error from maintenance run after an operation, if the last run failed.
+    pub fn maintenance_error(&self) -> Option<String> {
+        match &self.store {
+            StoreImpl::Git(store) => store.maintenance_error(),
+            #[cfg(feature = "native-store")]
+            StoreImpl::Native(_) => None,
+        }
     }
 
     pub(in crate::engine) fn resolve(&self, repo: &ReadonlyRepo, rev: &Rev<'_>) -> Result<Commit> {
@@ -499,6 +569,7 @@ impl Repo {
         parent: Option<&Rev<'_>>,
         provenance: &Provenance,
     ) -> Result<ChangeInfo> {
+        let _context = self.enter(provenance);
         let repo = self.head()?;
         let parent = match parent {
             Some(rev) => self.resolve(&repo, rev)?,
@@ -518,6 +589,7 @@ impl Repo {
         rev: &Rev<'_>,
         provenance: &Provenance,
     ) -> Result<ChangeInfo> {
+        let _context = self.enter(provenance);
         let repo = self.head()?;
         let commit = self.resolve(&repo, rev)?;
         self.create_working_copy(name, path, provenance, &format!("open working copy {name}"), |mut_repo, ws| {
@@ -599,6 +671,7 @@ impl Repo {
     /// change (conflicts recorded as data), and a working copy whose last operation was lost in a crash is recovered
     /// from its files.
     pub fn snapshot(&self, name: &str, path: &Path, provenance: &Provenance) -> Result<SnapshotOutcome> {
+        let _context = self.enter(provenance);
         let ws = WorkspaceNameBuf::from(name);
         let repo = self.head()?;
         let current = self.resolve(&repo, &Rev::WorkingCopy(name))?;
@@ -708,6 +781,53 @@ impl Repo {
         Ok(())
     }
 
+    /// Writes an archive commit for a working copy that is closing: a hidden commit on top of `parent` whose tree
+    /// holds exactly `files` (the ignored files worth keeping, by path relative to the working copy). It is kept by
+    /// the ref `refs/loom/archive/<name>` in the operation log, never shown as a head, and an earlier archive of the
+    /// same working copy stays its second parent, so no archive is ever dropped.
+    pub fn write_archive(
+        &self,
+        name: &str,
+        parent: &Rev<'_>,
+        files: &[ArchiveFile<'_>],
+        provenance: &Provenance,
+    ) -> Result<String> {
+        let _context = self.enter(provenance);
+        let repo = self.head()?;
+        let parent = self.resolve(&repo, parent)?;
+        let empty = MergedTree::resolved(repo.store().clone(), repo.store().empty_tree_id().clone());
+        let mut builder = MergedTreeBuilder::new(empty);
+        for file in files {
+            let path = RepoPathBuf::from_internal_string(file.path).ctx("parsing a path")?;
+            let id = block_on(repo.store().write_file(&path, &mut futures::io::Cursor::new(file.bytes.to_vec())))
+                .ctx("archiving a file")?;
+            let value =
+                TreeValue::File { id, executable: file.executable, copy_id: jj_lib::backend::CopyId::placeholder() };
+            builder.set_or_remove(path, Some(value));
+        }
+        let tree = block_on(builder.write_tree()).ctx("writing the archive tree")?;
+        let ref_name = GitRefNameBuf::from(format!("refs/loom/archive/{name}"));
+        let mut parents = vec![parent.id().clone()];
+        if let Some(previous) = repo.view().get_git_ref(&ref_name).as_normal() {
+            parents.push(previous.clone());
+        }
+        let mut tx = repo.start_transaction();
+        let message = format!("loom vcs: archived files of working copy {name}");
+        let builder = tx.repo_mut().new_commit(parents, tree).set_description(message).detach();
+        let archive = block_on(builder.write_hidden()).ctx("writing the archive commit")?;
+        block_on(tx.repo_mut().index_commits(std::slice::from_ref(&archive))).ctx("indexing the archive commit")?;
+        tx.repo_mut().set_git_ref_target(&ref_name, jj_lib::op_store::RefTarget::normal(archive.id().clone()));
+        self.commit(tx, &format!("archive working copy {name}"), provenance)?;
+        Ok(to_hex(archive.id()))
+    }
+
+    /// The newest archive commit of a working copy, if it was archived.
+    pub fn archive(&self, name: &str) -> Result<Option<String>> {
+        let repo = self.head()?;
+        let ref_name = GitRefNameBuf::from(format!("refs/loom/archive/{name}"));
+        Ok(repo.view().get_git_ref(&ref_name).as_normal().map(to_hex))
+    }
+
     /// The hidden commit holding the files of nested repositories in a working copy, if any were found.
     pub fn nested_backup(&self, name: &str) -> Result<Option<String>> {
         let repo = self.head()?;
@@ -719,6 +839,7 @@ impl Repo {
 
     /// Sets the description (message) of the working copy's change.
     pub fn describe(&self, name: &str, message: &str, provenance: &Provenance) -> Result<ChangeInfo> {
+        let _context = self.enter(provenance);
         let repo = self.head()?;
         let commit = self.resolve(&repo, &Rev::WorkingCopy(name))?;
         let mut tx = repo.start_transaction();
@@ -730,6 +851,7 @@ impl Repo {
 
     /// Starts a new, empty change on top of the working copy's change; the working copy edits it from now on.
     pub fn new_change(&self, name: &str, provenance: &Provenance) -> Result<ChangeInfo> {
+        let _context = self.enter(provenance);
         let repo = self.head()?;
         let commit = self.resolve(&repo, &Rev::WorkingCopy(name))?;
         let mut tx = repo.start_transaction();
@@ -747,6 +869,7 @@ impl Repo {
         message: &str,
         provenance: &Provenance,
     ) -> Result<ChangeInfo> {
+        let _context = self.enter(provenance);
         let repo = self.head()?;
         let parent = self.resolve(&repo, parent)?;
         let mut builder = MergedTreeBuilder::new(parent.tree());
@@ -772,6 +895,7 @@ impl Repo {
 
     /// Points a local bookmark at a revision.
     pub fn set_bookmark(&self, bookmark: &str, rev: &Rev<'_>, provenance: &Provenance) -> Result<()> {
+        let _context = self.enter(provenance);
         let repo = self.head()?;
         let commit = self.resolve(&repo, rev)?;
         let mut tx = repo.start_transaction();
@@ -786,6 +910,7 @@ impl Repo {
     /// Moves `source` and its descendants onto `dest`. Always finishes: conflicts are recorded on the changes.
     /// Returns every rebased change.
     pub fn rebase(&self, source: &Rev<'_>, dest: &Rev<'_>, provenance: &Provenance) -> Result<Vec<ChangeInfo>> {
+        let _context = self.enter(provenance);
         let repo = self.head()?;
         let source = self.resolve(&repo, source)?;
         let dest = self.resolve(&repo, dest)?;
@@ -833,6 +958,7 @@ impl Repo {
 
     /// Resolves a conflicted path of a change by taking one side (0 = the first added side, as listed by the engine).
     pub fn resolve_take(&self, rev: &Rev<'_>, path: &str, side: usize, provenance: &Provenance) -> Result<ChangeInfo> {
+        let _context = self.enter(provenance);
         let repo = self.head()?;
         let commit = self.resolve(&repo, rev)?;
         let path = RepoPathBuf::from_internal_string(path).ctx("parsing a path")?;
@@ -953,6 +1079,7 @@ impl Repo {
     /// Reverts one operation, keeping every operation after it. The working copies pick the result up at their next
     /// snapshot.
     pub fn undo(&self, op_hex: &str, provenance: &Provenance) -> Result<String> {
+        let _context = self.enter(provenance);
         let bad = self.load_op(op_hex)?;
         let [parent_id] = bad.parent_ids() else {
             return Err(Error::Refused(format!(
@@ -972,6 +1099,7 @@ impl Repo {
     /// Returns the whole store (changes, bookmarks, working copies' changes) to how it was after `op_hex`, as a new
     /// operation. Nothing after it is lost: it stays in the operation log.
     pub fn restore(&self, op_hex: &str, provenance: &Provenance) -> Result<String> {
+        let _context = self.enter(provenance);
         let op = self.load_op(op_hex)?;
         let view = block_on(op.view()).ctx("loading the operation's view")?;
         let repo = self.head()?;

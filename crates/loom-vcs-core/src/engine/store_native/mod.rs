@@ -411,16 +411,19 @@ pub(crate) struct NativeStore {
 impl NativeStore {
     pub(crate) fn init(root: &Path, settings: &jj_lib::settings::UserSettings) -> crate::Result<()> {
         use crate::error::EngineContext as _;
-        gix::init_bare(root.join(crate::engine::store_git::GIT_DIR)).ctx("creating the store's git repository")?;
-        crate::engine::store_git::init_jj_stores(root, settings, &|_, path| Ok(Box::new(NativeBackend::init(path)?)))
+        std::fs::create_dir_all(root).map_err(crate::Error::io(root.display()))?;
+        gix::init_bare(root.join(crate::engine::store_git::BRIDGE_DIR)).ctx("creating the store's git repository")?;
+        crate::engine::store_git::init_jj_stores(root, settings, &|_, path| Ok(Box::new(NativeBackend::init(path)?)))?;
+        crate::engine::store_git::write_layout(root, NativeBackend::NAME)
     }
 
     pub(crate) fn open(root: &Path) -> crate::Result<Self> {
         use crate::error::EngineContext as _;
+        crate::engine::store_git::check_layout(root)?;
         let path = root.join(crate::engine::store_git::REPO_DIR).join("store");
         let backend = std::sync::Arc::new(NativeBackend::load(&path).ctx("loading the native store")?);
-        let stores = crate::engine::store_git::JjStores::load(root, backend.root_commit_id())?;
-        Ok(Self { root: root.to_path_buf(), git_dir: root.join(crate::engine::store_git::GIT_DIR), backend, stores })
+        let stores = crate::engine::store_git::JjStores::load(root, backend.root_commit_id(), None)?;
+        Ok(Self { root: root.to_path_buf(), git_dir: root.join(crate::engine::store_git::BRIDGE_DIR), backend, stores })
     }
 
     pub(crate) fn native(&self) -> &NativeBackend {

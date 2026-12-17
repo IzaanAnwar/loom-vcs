@@ -32,6 +32,7 @@ impl Repo {
         bookmark: &str,
         provenance: &Provenance,
     ) -> Result<ChangeInfo> {
+        let _context = self.enter(provenance);
         let import = ImportRef { source_ref: git_ref.to_string(), store_ref: format!("refs/loom/import/{bookmark}") };
         let report = self
             .store_impl()
@@ -146,6 +147,7 @@ impl Repo {
     /// Imports a bundle from another store. Every commit in it becomes visible; a change edited on both sides shows
     /// as one change with two commits (divergent), never as an overwrite.
     pub fn bundle_import(&self, bundle_path: &Path, provenance: &Provenance) -> Result<Vec<ChangeInfo>> {
+        let _context = self.enter(provenance);
         let ids: Vec<CommitId> = match self.store_impl() {
             #[cfg(feature = "native-store")]
             StoreImpl::Native(native) => native.bundle_import(bundle_path)?,

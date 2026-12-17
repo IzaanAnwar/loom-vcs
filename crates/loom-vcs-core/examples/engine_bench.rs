@@ -32,6 +32,7 @@ fn opts() -> StoreOptions {
         identity: Identity { name: "Bench".into(), email: "bench@example.com".into() },
         fixed_time: None,
         id_seed: None,
+        keep: Default::default(),
     }
 }
 
