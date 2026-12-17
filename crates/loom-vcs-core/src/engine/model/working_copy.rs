@@ -219,8 +219,6 @@ impl Repo {
     pub(super) fn save_state(&self, files: &mut TreeState, state: &Path) -> Result<()> {
         match self.store_impl() {
             StoreImpl::Git(store) => store.settle()?,
-            #[cfg(feature = "native-store")]
-            StoreImpl::Native(store) => store.native().sync().ctx("syncing objects to disk")?,
         }
         kill_point("wc.finish.before");
         files.save().ctx("saving the working copy's state")?;

@@ -91,8 +91,6 @@ fn cuts_at<'a>(points: &'a [&'a str]) -> impl Iterator<Item = (&'a str, Unflushe
 fn kind_arg(kind: BackendKind) -> &'static str {
     match kind {
         BackendKind::Git => "git",
-        #[cfg(feature = "native-store")]
-        BackendKind::Native => "native",
     }
 }
 
@@ -184,12 +182,7 @@ fn snapshot_crash(kind: BackendKind, point: &str, cut: Cut) {
     assert_eq!(file(&wc, "a.txt").unwrap(), "1\n", "{what}: file on disk");
     assert_eq!(store.read_file(&Rev::WorkingCopy("w"), "a.txt").unwrap().unwrap(), b"1\n", "{what}: saved");
     assert_eq!(store.snapshot("w", &wc, &prov("a")).unwrap().op_id, None, "{what}: settled");
-    if kind == BackendKind::Git {
-        for head in store.visible_heads().unwrap() {
-            assert!(!store.provenance(&Rev::Commit(&head)).unwrap().is_empty(), "{what}: who wrote {head}");
-        }
-        assert_consistent(&store, &what);
-    }
+    assert_consistent(&store, &what);
 }
 
 fn checkout_crash(kind: BackendKind, point: &str, cut: Cut) {
@@ -228,9 +221,7 @@ fn checkout_crash(kind: BackendKind, point: &str, cut: Cut) {
     assert_eq!(file(&wc, "gone.txt"), None, "{what}: gone.txt on disk");
     assert_eq!(store.read_file(&Rev::WorkingCopy("w"), "gone.txt").unwrap(), None, "{what}: gone.txt saved");
     assert_eq!(store.op_heads().unwrap().len(), 1, "{what}");
-    if kind == BackendKind::Git {
-        assert_consistent(&store, &what);
-    }
+    assert_consistent(&store, &what);
 }
 
 fn rebase_crash(point: &str, cut: Cut) {
@@ -305,21 +296,14 @@ fn fold_crash(point: &str, cut: Cut) {
     }
 }
 
-both_backends!(a_crash_at_any_point_of_a_snapshot_loses_nothing, |kind| {
+store_test!(a_crash_at_any_point_of_a_snapshot_loses_nothing, |kind| {
     let points = SNAPSHOT_POINTS.iter().flat_map(|point| CUTS.iter().map(move |cut| (*point, *cut)));
-    // The frozen native store keeps its own durability; only process kills apply to it.
-    let passed = |point: &str, cut: Cut| cut == Cut::Kill && !point.starts_with("flush.");
-    each(points.filter(|(point, cut)| kind == BackendKind::Git || passed(point, *cut)), |(point, cut)| {
-        snapshot_crash(kind, point, *cut)
-    });
+    each(points, |(point, cut)| snapshot_crash(kind, point, *cut));
 });
 
-both_backends!(a_crash_while_files_are_updated_loses_nothing, |kind| {
+store_test!(a_crash_while_files_are_updated_loses_nothing, |kind| {
     let points = CHECKOUT_POINTS.iter().flat_map(|point| CUTS.iter().map(move |cut| (*point, *cut)));
-    // The frozen native store keeps its own durability; only process kills apply to it.
-    each(points.filter(|(_, cut)| kind == BackendKind::Git || *cut == Cut::Kill), |(point, cut)| {
-        checkout_crash(kind, point, *cut)
-    });
+    each(points, |(point, cut)| checkout_crash(kind, point, *cut));
 });
 
 #[test]

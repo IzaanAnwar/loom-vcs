@@ -1,7 +1,7 @@
 //! A child process for crash tests: runs one engine action and is killed at the kill point named in
 //! `LOOM_VCS_KILL_AT` (built only with the `test-fault` feature).
 //!
-//! Usage: loom-vcs-crash-child <git|native> <store> <wc-name> <wc-path> <action> [args...]
+//! Usage: loom-vcs-crash-child <git> <store> <wc-name> <wc-path> <action> [args...]
 //!   snapshot                  snapshot the working copy
 //!   write-snapshot <f> <text> write a file into the working copy, then snapshot
 //!   update                    bring the working copy's files up to date with its change
@@ -23,7 +23,7 @@ use loom_vcs_core::engine::{BackendKind, Identity, Provenance, Repo, Rev, StoreO
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let [_, _kind, store, wc, wc_path, action, rest @ ..] = args.as_slice() else {
-        eprintln!("usage: loom-vcs-crash-child <git|native> <store> <wc-name> <wc-path> <action> [args...]");
+        eprintln!("usage: loom-vcs-crash-child <git> <store> <wc-name> <wc-path> <action> [args...]");
         std::process::exit(2);
     };
     let opts = StoreOptions {
