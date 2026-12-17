@@ -2,6 +2,7 @@
 //! repository used for views and transport). The model is written against this trait, so the commit store can change
 //! without touching it.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -55,6 +56,25 @@ pub struct ImportReport {
     pub refs: Vec<(ImportRef, CommitId)>,
 }
 
+/// How much a consistency check reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsckDepth {
+    /// Operation heads, the newest operations and the commits their views name.
+    Sample,
+    /// Every operation, every view, and every object reachable from them.
+    Full,
+    /// As `Full`, and the commit index is rebuilt from the operation log.
+    Reindex,
+}
+
+/// What a consistency check found. An empty `problems` list means the store is consistent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FsckReport {
+    pub operations: u64,
+    pub commits: u64,
+    pub problems: Vec<String>,
+}
+
 pub trait Store: Send + Sync + std::fmt::Debug {
     fn kind(&self) -> BackendKind;
     /// The store's directory.
@@ -75,6 +95,10 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     fn export_git(&self, commit: &CommitId) -> Result<GitId>;
     /// The bridge repository, for views and transport.
     fn git_dir(&self) -> &Path;
+
+    /// The provenance attributes recorded when the commit was written.
+    fn provenance(&self, commit: &CommitId) -> Result<BTreeMap<String, String>>;
+    fn fsck(&self, depth: FsckDepth) -> Result<FsckReport>;
 }
 
 /// Hands jj a backend the store keeps a handle to: jj's repository loader takes ownership of a boxed backend, while

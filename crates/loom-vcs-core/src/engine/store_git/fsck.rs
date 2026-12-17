@@ -1,0 +1,137 @@
+//! The store's consistency check: every operation and view loads, every commit a view names is readable, every such
+//! commit is reachable from a git ref (so git's garbage collection could never remove it), git's own connectivity
+//! holds, and the provenance log parses.
+
+use std::collections::{BTreeSet, HashSet};
+
+use jj_lib::backend::{Backend as _, CommitId};
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_heads_store::OpHeadsStore as _;
+use jj_lib::op_store::{OperationId, RefTarget, View};
+
+use super::GitStore;
+use super::provenance;
+use crate::engine::model::block_on;
+use crate::engine::store::{FsckDepth, FsckReport};
+use crate::error::{EngineContext as _, Result};
+use crate::git_cmd;
+
+/// Operations read by a sample check, newest first from each head.
+const SAMPLE_OPERATIONS: usize = 100;
+
+fn targets(target: &RefTarget, out: &mut BTreeSet<CommitId>) {
+    out.extend(target.iter().flatten().cloned());
+}
+
+fn commits_of(view: &View, out: &mut BTreeSet<CommitId>) {
+    out.extend(view.head_ids.iter().cloned());
+    out.extend(view.wc_commit_ids.values().cloned());
+    for target in view.local_bookmarks.values().chain(view.local_tags.values()).chain(view.git_refs.values()) {
+        targets(target, out);
+    }
+    for target in view.git_heads.values() {
+        targets(target, out);
+    }
+    for remote in view.remote_views.values() {
+        for r in remote.bookmarks.values().chain(remote.tags.values()) {
+            targets(&r.target, out);
+        }
+    }
+}
+
+pub(crate) fn fsck(store: &GitStore, depth: FsckDepth) -> Result<FsckReport> {
+    let mut report = FsckReport::default();
+    let op_store = &store.stores.op_store;
+    let heads = block_on(store.stores.op_heads.get_op_heads()).ctx("reading operation heads")?;
+    if heads.is_empty() {
+        report.problems.push("there are no operation heads".into());
+    }
+    let limit = if depth == FsckDepth::Sample { SAMPLE_OPERATIONS } else { usize::MAX };
+    let mut seen: HashSet<OperationId> = HashSet::new();
+    let mut queue: Vec<OperationId> = heads;
+    let mut commits = BTreeSet::new();
+    let mut newest_view = None;
+    while let Some(id) = queue.pop() {
+        if seen.len() >= limit || !seen.insert(id.clone()) {
+            continue;
+        }
+        if &id == op_store.root_operation_id() {
+            continue;
+        }
+        let op = match block_on(op_store.read_operation(&id)) {
+            Ok(op) => op,
+            Err(e) => {
+                report.problems.push(format!("operation {} does not load: {e}", id.hex()));
+                continue;
+            }
+        };
+        report.operations += 1;
+        match block_on(op_store.read_view(&op.view_id)) {
+            Ok(view) => {
+                commits_of(&view, &mut commits);
+                newest_view.get_or_insert(view);
+            }
+            Err(e) => report.problems.push(format!("the view of operation {} does not load: {e}", id.hex())),
+        }
+        queue.extend(op.parents.iter().cloned());
+    }
+    let root = store.backend.root_commit_id().clone();
+    commits.remove(&root);
+    for id in &commits {
+        report.commits += 1;
+        if let Err(e) = block_on(store.backend.read_commit(id)) {
+            report.problems.push(format!("commit {} does not read: {e}", id.hex()));
+        }
+    }
+    // Commits a view names must be reachable from a git ref; otherwise a `git gc` could delete them.
+    if !commits.is_empty() {
+        let mut stdin = String::new();
+        for id in &commits {
+            stdin.push_str(&id.hex());
+            stdin.push('\n');
+        }
+        let unsafe_ids = rev_list_not_all(store, &stdin)?;
+        for id in unsafe_ids {
+            report.problems.push(format!("commit {id} is not reachable from any git ref; git gc could remove it"));
+        }
+    }
+    if depth != FsckDepth::Sample {
+        let out = git_cmd::command(&store.git_dir)?
+            .args(["fsck", "--connectivity-only", "--no-dangling", "--no-progress"])
+            .output()
+            .map_err(crate::Error::io("running git fsck"))?;
+        if !out.status.success() {
+            report.problems.push(format!("git fsck: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        if let Ok(buf) = std::fs::read(store.provenance.path()) {
+            let scanned = provenance::scan(&buf);
+            for range in scanned.torn {
+                // A torn tail is the expected trace of a crash mid-append; damage elsewhere is a problem.
+                if range.end != buf.len() {
+                    report.problems.push(format!("provenance.log bytes {}..{} are damaged", range.start, range.end));
+                }
+            }
+        }
+    }
+    if depth == FsckDepth::Reindex {
+        store.stores.index.reinit().ctx("clearing the commit index")?;
+    }
+    Ok(report)
+}
+
+fn rev_list_not_all(store: &GitStore, stdin: &str) -> Result<Vec<String>> {
+    use std::io::Write as _;
+    let mut cmd = git_cmd::command(&store.git_dir)?;
+    cmd.args(["rev-list", "--stdin", "--not", "--all"]);
+    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(crate::Error::io("running git rev-list"))?;
+    child.stdin.take().expect("piped").write_all(stdin.as_bytes()).map_err(crate::Error::io("writing to git"))?;
+    let out = child.wait_with_output().map_err(crate::Error::io("running git rev-list"))?;
+    if !out.status.success() {
+        return Err(crate::Error::Engine {
+            context: "git rev-list".into(),
+            message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect())
+}
