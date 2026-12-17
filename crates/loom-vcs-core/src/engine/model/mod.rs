@@ -190,7 +190,9 @@ impl Writer<'_> {
         kill_point("tx.publish.before");
         let repo = block_on(operation.publish()).ctx("publishing the operation")?;
         kill_point("tx.publish.after");
-        match &self.repo.store {
+        let store = &self.repo.store;
+        drop(self);
+        match store {
             StoreImpl::Git(store) => store.after_publish(),
             #[cfg(feature = "native-store")]
             StoreImpl::Native(_) => {}
@@ -658,6 +660,7 @@ impl Repo {
         std::fs::remove_dir(&target).map_err(Error::io(target.display()))?;
         std::fs::rename(&stage, &target).map_err(Error::io(target.display()))?;
         target.parent().map_or(Ok(()), durable::sync_dir)?;
+        durable::barrier(&target)?;
         writer.publish(operation)?;
         self.info(&commit)
     }

@@ -68,7 +68,8 @@ pub(super) fn stage_part(stage: &Path, part: &str) -> Result<PathBuf> {
 /// Makes a complete stage durable, before anything says that files are moved from it.
 pub(super) fn sync_stage(stage: &Path) -> Result<()> {
     durable::sync_tree(stage)?;
-    stage.parent().map_or(Ok(()), durable::sync_dir)
+    stage.parent().map_or(Ok(()), durable::sync_dir)?;
+    durable::barrier(stage)
 }
 
 /// Removes a stage nobody needs any more.
@@ -314,8 +315,8 @@ pub(super) fn place(root: &Path, store: &Arc<Store>, stage: &Path, moves: &[Diff
             .map_err(Error::io(live.display()))?;
         kill_point("wc.placed");
     }
-    // A directory emptied by a later removal is gone; the one above it is flushed instead.
-    touched.iter().filter(|dir| dir.is_dir()).try_for_each(|dir| durable::sync_dir(dir))
+    touched.iter().try_for_each(|dir| durable::sync_dir(dir))?;
+    durable::barrier(root)
 }
 
 /// Refuses to touch a file that is not the one that was saved.

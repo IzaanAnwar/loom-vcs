@@ -23,8 +23,7 @@ pub(crate) mod op_heads;
 mod op_store;
 pub(crate) mod provenance;
 
-use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsString;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,7 +45,7 @@ use jj_lib::submodule_store::SubmoduleStore;
 use jj_lib::workspace_store::WorkspaceStore;
 
 use self::backend::LoomGitBackend;
-use self::durable::Pending;
+use self::durable::{Durability, Pending};
 pub use self::keep::{FoldReport, KeepPolicy};
 use self::op_heads::{Flush, LoomOpHeadsStore};
 use self::op_store::LoomOpStore;
@@ -196,56 +195,6 @@ pub(crate) fn recorded_backend(root: &Path) -> Result<String> {
     std::fs::read_to_string(&path).map_err(Error::io(path.display()))
 }
 
-/// Everything a transaction leaves to flush: its tracked writes, jj's backend metadata table, and one barrier.
-#[derive(Debug)]
-struct Durability {
-    root: PathBuf,
-    pending: Arc<Pending>,
-    extras: PathBuf,
-    /// Metadata table files already durable. Files that existed when the store was opened were flushed by the
-    /// process that published the operation using them.
-    known_extras: Mutex<HashSet<OsString>>,
-}
-
-impl Durability {
-    fn new(root: &Path, pending: Arc<Pending>) -> Self {
-        let extras = root.join(REPO_DIR).join("store").join("extra");
-        let known = std::fs::read_dir(&extras)
-            .map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name()).collect())
-            .unwrap_or_default();
-        Self { root: root.to_path_buf(), pending, extras, known_extras: Mutex::new(known) }
-    }
-
-    /// jj's metadata table: its files are written with their contents flushed but not their directory entries, and
-    /// a head marker whose table file was lost makes every commit unreadable.
-    fn flush_extras(&self) -> Result<()> {
-        let Ok(entries) = std::fs::read_dir(&self.extras) else { return Ok(()) };
-        let mut known = self.known_extras.lock().unwrap_or_else(|e| e.into_inner());
-        for entry in entries.filter_map(|e| e.ok()) {
-            let name = entry.file_name();
-            if name == "heads" || name == "lock" || known.contains(&name) {
-                continue;
-            }
-            durable::sync_file(&entry.path())?;
-            known.insert(name);
-        }
-        durable::sync_dir(&self.extras)?;
-        let heads = self.extras.join("heads");
-        if heads.is_dir() {
-            durable::sync_dir(&heads)?;
-        }
-        Ok(())
-    }
-}
-
-impl Flush for Durability {
-    fn flush(&self) -> Result<()> {
-        self.pending.flush()?;
-        self.flush_extras()?;
-        durable::barrier(&self.root)
-    }
-}
-
 /// Sets aside head markers of jj's metadata table whose table file is missing (lost by a power cut on a store
 /// written before its directory entries were flushed, or damaged by hand). jj then rebuilds each commit's entry from
 /// the commit itself: the change id is a commit header and the predecessors are in the operation log.
@@ -272,18 +221,11 @@ fn table_chain_intact(extras: &Path, head: &str) -> bool {
     let mut name = head.to_string();
     // A chain never repeats a file; the bound stops a damaged chain that loops.
     for _ in 0..100_000 {
-        let Ok(bytes) = std::fs::read(extras.join(&name)) else { return false };
-        let read_u32 = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
-        let Some(parent_len) = read_u32(0) else { return false };
-        let Some(parent) = bytes.get(4..4 + parent_len) else { return false };
-        if read_u32(4 + parent_len).is_none() {
-            return false;
+        match durable::table_parent(&extras.join(&name)) {
+            Ok(Some(parent)) => name = parent,
+            Ok(None) => return true,
+            Err(_) => return false,
         }
-        if parent_len == 0 {
-            return true;
-        }
-        let Ok(parent) = std::str::from_utf8(parent) else { return false };
-        name = parent.to_string();
     }
     false
 }
@@ -307,8 +249,9 @@ pub(crate) struct GitStore {
     backend: Arc<LoomGitBackend>,
     stores: JjStores,
     provenance: Arc<ProvenanceLog>,
-    /// Writes outside jj's own (imported packs, refs the store sets) waiting for the next operation's flush.
+    /// Files written and not flushed yet.
     pending: Arc<Pending>,
+    durability: Arc<Durability>,
     keep_policy: KeepPolicy,
     published: AtomicU64,
     maintenance_error: Mutex<Option<String>>,
@@ -329,9 +272,9 @@ impl GitStore {
                     .map_err(|e| BackendInitError(e))?,
             ))
         })?;
-        // `store.toml` certifies the layout, so everything it certifies is durable first, the store's own entry in
-        // its parent included.
+        // `store.toml` certifies the layout, so everything it certifies is durable first, and so is the way to it.
         durable::sync_tree(root)?;
+        durable::sync_parents(root)?;
         durable::barrier(root)?;
         write_layout(root, "git")
     }
@@ -341,14 +284,13 @@ impl GitStore {
         let git_dir = root.join(BRIDGE_DIR);
         let store_path = root.join(REPO_DIR).join("store");
         check_git_target(&store_path, &git_dir)?;
-        set_aside_stale_lock(root, &git_dir.join("packed-refs.lock"), clock_secs(settings))?;
         set_aside_dangling_extras_heads(root)?;
         let git = GitBackend::load(&git_backend_settings(settings), &store_path).ctx("loading the git backend")?;
         let pending = Arc::new(Pending::default());
         let provenance = Arc::new(ProvenanceLog::new(root));
         let backend = Arc::new(LoomGitBackend::new(git, &git_dir, pending.clone(), provenance.clone()));
-        let flush: Arc<dyn Flush> = Arc::new(Durability::new(root, pending.clone()));
-        let stores = JjStores::load(root, backend.root_commit_id(), Some((pending.clone(), flush)))?;
+        let durability = Arc::new(Durability::new(root, &git_dir, store_path.join("extra"), pending.clone()));
+        let stores = JjStores::load(root, backend.root_commit_id(), Some((pending.clone(), durability.clone())))?;
         Ok(Self {
             root: root.to_path_buf(),
             git_dir,
@@ -357,6 +299,7 @@ impl GitStore {
             stores,
             provenance,
             pending,
+            durability,
             keep_policy,
             published: AtomicU64::new(0),
             maintenance_error: Mutex::new(None),
@@ -368,7 +311,8 @@ impl GitStore {
     }
 
     /// Recovery for the store's owner, once when it starts: a torn provenance tail and locks left by dead processes
-    /// are set aside into `torn/`, never deleted.
+    /// are set aside into `torn/`, never deleted. Opening a store does neither: any process opens it, and a lock that
+    /// looks old may belong to a git that was paused while the machine slept.
     pub(crate) fn recover(&self) -> Result<RecoveryReport> {
         let torn = self.root.join(TORN_DIR);
         let mut report =
@@ -387,14 +331,40 @@ impl GitStore {
         Ok(report)
     }
 
-    /// Records a pack file listing, to find the packs a git command is about to add.
-    pub(crate) fn packs_before(&self) -> std::collections::BTreeSet<PathBuf> {
-        durable::pack_files(&self.git_dir)
+    /// The commits that published operations name now. Whoever published them made everything they reach durable.
+    fn published_commits(&self) -> Result<BTreeSet<CommitId>> {
+        let mut commits = BTreeSet::new();
+        for head in block_on(self.stores.op_heads.get_op_heads()).ctx("reading operation heads")? {
+            let operation = block_on(self.stores.op_store.read_operation(&head)).ctx("reading an operation")?;
+            let view = block_on(self.stores.op_store.read_view(&operation.view_id)).ctx("reading a view")?;
+            fsck::commits_of(&view, &mut commits);
+        }
+        commits.remove(self.backend.root_commit_id());
+        Ok(commits)
     }
 
-    /// Records the packs a git command added since `before`, for the next operation's flush.
-    pub(crate) fn wrote_packs(&self, before: &std::collections::BTreeSet<PathBuf>) {
-        durable::track_new_packs(&self.git_dir, before, &self.pending);
+    /// Takes responsibility for history this process did not write: records, for the next flush, every loose object
+    /// the commits `tips` reach that no published operation already vouches for (packs need no record). Fails when
+    /// an object of that history is missing.
+    pub(crate) fn adopt(&self, tips: &[&str]) -> Result<()> {
+        let loose: HashSet<_> = durable::loose_objects(&self.git_dir).into_iter().map(|(id, _)| id).collect();
+        if loose.is_empty() {
+            return Ok(());
+        }
+        let mut revisions: String = tips.iter().map(|tip| format!("{tip}\n")).collect();
+        let published = self.published_commits()?.into_iter().map(|id| id.hex());
+        // Everything in the archive chain was flushed before the chain's ref moved to it.
+        for known in published.chain(keep::kept_head(&self.git_dir)?) {
+            revisions.push_str(&format!("^{known}\n"));
+        }
+        let args = ["rev-list", "--objects", "--no-object-names", "--stdin"];
+        let listed = git_cmd::run_with_input(&self.git_dir, args, revisions.as_bytes())?;
+        for line in String::from_utf8_lossy(&listed.stdout).lines() {
+            if gix::ObjectId::from_hex(line.as_bytes()).is_ok_and(|id| loose.contains(&id)) {
+                self.pending.object(&self.git_dir, line);
+            }
+        }
+        Ok(())
     }
 
     /// Records a ref the store set (its loose file, or `packed-refs`), with every directory up to `refs`, for the
@@ -416,7 +386,7 @@ impl GitStore {
 
     /// Folds every keep ref into the archive chain now.
     pub(crate) fn fold_keep_refs(&self) -> Result<FoldReport> {
-        keep::fold(&self.git_dir, self.now())
+        keep::fold(self, self.now())
     }
 
     pub(crate) fn keep_ref_count(&self) -> Result<usize> {
@@ -449,16 +419,12 @@ impl GitStore {
         } else {
             FoldReport::default()
         };
-        // Packs reachable loose objects into a new pack. The loose copies are removed only once the new pack and its
-        // index are durable, so a power cut can never lose both copies; unreachable loose objects stay as they are.
-        let before = self.packs_before();
+        // Packs reachable loose objects into a new pack. The loose copies are removed only once the packs that hold
+        // them are durable, so a power cut can never lose both; unreachable loose objects stay as they are.
         git_cmd::run(&self.git_dir, ["repack", "-q"])?;
-        let packed = Pending::default();
-        durable::track_new_packs(&self.git_dir, &before, &packed);
-        packed.flush()?;
-        durable::barrier(&self.git_dir)?;
+        self.durability.flush()?;
         kill_point("maintain.packed");
-        git_cmd::run(&self.git_dir, ["prune-packed", "-q"])?;
+        self.durability.prune_packed()?;
         kill_point("maintain.pruned");
         Ok(report)
     }
@@ -568,9 +534,8 @@ impl Store for GitStore {
                 .id;
             // jj's git backend reads commits from the store's own repository, so the objects are copied there, read
             // through gix: git itself never runs on the clone.
-            let before = self.packs_before();
             object_copy::copy_reachable(&repo, &self.git_dir, tip, &[])?;
-            self.wrote_packs(&before);
+            self.adopt(&[&tip.to_string()])?;
             git_cmd::run(&self.git_dir, ["update-ref", import.store_ref.as_str(), &tip.to_string()])?;
             self.wrote_ref(&import.store_ref);
             report.refs.push((import.clone(), CommitId::from_bytes(tip.as_bytes())));
@@ -705,6 +670,41 @@ mod tests {
         let _context = context();
         let (id, _) = block_on(store.backend.write_commit(commit_on(root, tree, 2), None)).unwrap();
         assert_eq!(store.provenance(&id).unwrap().get("actor").map(String::as_str), Some("test"));
+    }
+
+    #[test]
+    fn a_fold_by_another_handle_does_not_fail_a_write_still_waiting_to_publish() {
+        let (_dir, store) = store();
+        let _context = context();
+        let root = store.backend.root_commit_id().clone();
+        let tree = tree_with(&store, "f", b"x\n");
+        let (id, _) = block_on(store.backend.write_commit(commit_on(root, tree, 3), None)).unwrap();
+
+        let other = GitStore::open(store.root(), &store.settings, KeepPolicy::default()).unwrap();
+        assert_eq!(other.fold_keep_refs().unwrap().folded, 1);
+        assert!(!store.git_dir.join("refs/jj/keep").exists(), "git removed the emptied directory");
+
+        store.durability.flush().unwrap();
+        assert!(block_on(store.backend.read_commit(&id)).is_ok());
+    }
+
+    #[test]
+    fn a_loose_object_stays_until_this_process_flushed_the_pack_that_holds_it() {
+        let (_dir, store) = store();
+        let _context = context();
+        let root = store.backend.root_commit_id().clone();
+        let tree = tree_with(&store, "f", b"x\n");
+        block_on(store.backend.write_commit(commit_on(root, tree, 4), None)).unwrap();
+        store.durability.flush().unwrap();
+        let loose = || durable::loose_objects(&store.git_dir).len();
+        let before = loose();
+        // As another process's pack would appear after this one's last flush.
+        git_cmd::run(&store.git_dir, ["repack", "-q"]).unwrap();
+        store.durability.prune_packed().unwrap();
+        assert_eq!(loose(), before, "nobody vouched for that pack yet");
+        store.durability.flush().unwrap();
+        store.durability.prune_packed().unwrap();
+        assert_eq!(loose(), 0);
     }
 
     #[test]

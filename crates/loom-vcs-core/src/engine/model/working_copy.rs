@@ -333,6 +333,7 @@ fn replace(tree: &MergedTree, like: &MergedTree, to: &MergedTree, paths: &[RepoP
 /// Removes the record of an update whose files are in the saved state, and its stage.
 fn end_update(root: &Path, state: &Path) -> Result<()> {
     forget(&state.join(UPDATING_FILE))?;
+    durable::barrier(state)?;
     kill_point("wc.updated");
     place::clear(&place::beside(root, place::UPDATE))
 }
