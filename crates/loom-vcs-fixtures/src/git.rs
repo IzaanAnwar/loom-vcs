@@ -28,6 +28,9 @@ impl Repo {
         std::fs::create_dir_all(&home).expect("creating the fixture home");
         let repo = Self { path: path.to_path_buf(), home, clock: std::cell::Cell::new(1_700_000_000) };
         repo.git(args);
+        // Git for Windows writes a path past the old 260-character limit, as the ref of a long branch name is, only
+        // when told to. Elsewhere the setting does nothing.
+        repo.git(&["config", "core.longPaths", "true"]);
         repo
     }
 

@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
 #[cfg(feature = "test-fault")]
+pub mod other;
+#[cfg(feature = "test-fault")]
 pub mod power;
 
 use std::path::{Path, PathBuf};

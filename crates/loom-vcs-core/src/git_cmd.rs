@@ -71,6 +71,22 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    let out = attempt(git_dir, args, input)?;
+    if !out.status.success() {
+        return Err(Error::Engine {
+            context: "git".into(),
+            message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Like `run_with_input`, for a caller that reads what git says when it fails.
+pub fn attempt<I, S>(git_dir: &Path, args: I, input: &[u8]) -> Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     crate::fault::journal_git(git_dir, || output(git_dir, args, input))
 }
 
@@ -88,19 +104,12 @@ where
     let mut child = cmd.spawn().map_err(Error::io("running git"))?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     // Written from its own thread: git may fill its output pipe before it has read all of a long input.
-    let out = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         // A git that stops reading early reports why on stderr, which is the error worth returning.
         scope.spawn(move || std::io::Write::write_all(&mut stdin, input));
         child.wait_with_output()
     })
-    .map_err(Error::io("running git"))?;
-    if !out.status.success() {
-        return Err(Error::Engine {
-            context: "git".into(),
-            message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        });
-    }
-    Ok(out)
+    .map_err(Error::io("running git"))
 }
 
 fn refuse_risky_config(git_dir: &Path) -> Result<()> {

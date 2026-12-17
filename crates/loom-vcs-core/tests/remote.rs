@@ -81,6 +81,14 @@ fn fetch_brings_every_branch_and_keeps_tracking_refs_of_branches_deleted_on_the_
     s.teammate.git(&["push", "--quiet", "origin", "--delete", "feature"]);
     s.env.store.fetch("origin", &url(&s.remote), &p).unwrap();
     assert_eq!(bridge(&s).out(&["rev-parse", "refs/remotes/origin/feature"]), moved);
+
+    // The branch comes back rewritten: what it held before stays, reachable and whole.
+    s.teammate.git(&["reset", "--quiet", "--hard", "main"]);
+    s.teammate.commit(&[("f.txt", "f3\n")], "feature, again");
+    s.teammate.git(&["push", "--quiet", "origin", "feature"]);
+    s.env.store.fetch("origin", &url(&s.remote), &p).unwrap();
+    assert!(s.env.store.visible_heads().unwrap().contains(&moved));
+    assert_eq!(s.env.store.fsck(loom_vcs_core::engine::FsckDepth::Full).unwrap().problems, Vec::<String>::new());
 }
 
 #[test]
@@ -94,15 +102,17 @@ fn push_creates_a_branch_then_replaces_it_under_a_lease_and_keeps_the_old_head()
     assert_eq!(pushed.replaced, None);
     assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(first.commit_id.as_str()));
 
-    // The change is rewritten; the push replaces the branch only because the bridge's lease still matches.
+    // The change is rewritten; the push drops only what this store wrote.
     let second = s.env.store.write_change(&Rev::Commit(&main), &[("w.txt", Some(b"2\n"))], "work v2", &p).unwrap();
     let pushed = s.env.store.push("origin", &url(&s.remote), "work", &Rev::Commit(&second.commit_id), &[], &p).unwrap();
     assert_eq!(pushed.replaced.as_deref(), Some(first.commit_id.as_str()));
     assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(second.commit_id.as_str()));
-    assert_eq!(bridge(&s).out(&["rev-parse", "refs/loom/keep/work/1"]), first.commit_id, "the old head is kept");
+    let kept = format!("refs/loom/keep/work/{}", first.commit_id);
+    assert_eq!(bridge(&s).out(&["rev-parse", &kept]), first.commit_id, "the old head is kept");
     // Pushing what is already there changes nothing.
     let again = s.env.store.push("origin", &url(&s.remote), "work", &Rev::Commit(&second.commit_id), &[], &p).unwrap();
     assert_eq!(again.replaced, None);
+    assert_eq!(s.env.store.fetch("origin", &url(&s.remote), &p).unwrap().updated, vec![], "a push is seen already");
 }
 
 #[test]
@@ -121,35 +131,49 @@ fn a_push_over_a_teammates_newer_push_is_refused_and_the_remote_keeps_their_work
 
     let rewrite = s.env.store.write_change(&Rev::Commit(&main), &[("w.txt", Some(b"2\n"))], "work v2", &p).unwrap();
     let err = s.env.store.push("origin", &url(&s.remote), "work", &Rev::Commit(&rewrite.commit_id), &[], &p);
-    let message = err.expect_err("the lease is stale").to_string();
-    assert!(message.contains("moved on origin"), "{message}");
+    let message = err.expect_err("a commit this store does not have").to_string();
+    assert!(message.contains(&theirs) && message.contains("Fetch first"), "{message}");
     assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(theirs.as_str()), "their push survives");
 
     // A fetch brings their push in; it does not make the rewrite safe.
     s.env.store.fetch("origin", &url(&s.remote), &p).unwrap();
     let err = s.env.store.push("origin", &url(&s.remote), "work", &Rev::Commit(&rewrite.commit_id), &[], &p);
     let message = err.expect_err("still their work on top").to_string();
-    assert!(message.contains("moved on origin"), "{message}");
+    assert!(message.contains("did not write") && message.contains(&theirs), "{message}");
+    assert!(!message.contains(&mine.commit_id), "only what is not this store's: {message}");
     assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(theirs.as_str()), "their push still survives");
 }
 
 #[test]
-fn a_branch_loom_vcs_did_not_create_is_never_replaced() {
+fn a_branch_someone_else_made_takes_what_builds_on_it_and_loses_nothing() {
     let s = setup();
     let p = prov("a");
+    let main = s.teammate.out(&["rev-parse", "main"]);
     s.teammate.git(&["checkout", "--quiet", "-b", "theirs"]);
-    let theirs = s.teammate.commit(&[("t.txt", "t\n")], "their branch");
+    for n in 0..7 {
+        s.teammate.commit(&[("t.txt", &n.to_string())], "their branch");
+    }
+    let theirs = s.teammate.out(&["rev-parse", "HEAD"]);
     s.teammate.git(&["push", "--quiet", "origin", "theirs"]);
     s.env.store.fetch("origin", &url(&s.remote), &p).unwrap();
-    let mine = s.env.store.write_change(&Rev::Commit(&theirs), &[("m.txt", Some(b"m\n"))], "mine", &p).unwrap();
-    let err = s.env.store.push("origin", &url(&s.remote), "theirs", &Rev::Commit(&mine.commit_id), &[], &p);
-    let message = err.expect_err("their branch").to_string();
-    assert!(message.contains("did not create"), "{message}");
+    let write = |parent: &str, text: &str| {
+        let files: &[(&str, Option<&[u8]>)] = &[("m.txt", Some(text.as_bytes()))];
+        s.env.store.write_change(&Rev::Commit(parent), files, text, &p).unwrap().commit_id
+    };
+    let push = |id: &str| s.env.store.push("origin", &url(&s.remote), "theirs", &Rev::Commit(id), &[], &p);
+    let message = push(&write(&main, "beside")).unwrap_err().to_string();
+    assert!(message.contains(&theirs) && message.contains("and 2 more"), "{message}");
     assert_eq!(remote_head(&s.remote, "theirs").as_deref(), Some(theirs.as_str()));
+
+    let on_top = write(&theirs, "on top");
+    assert_eq!(push(&on_top).unwrap().replaced.as_deref(), Some(theirs.as_str()));
+    assert_eq!(remote_head(&s.remote, "theirs").as_deref(), Some(on_top.as_str()));
+    let kept = bridge(&s).out(&["for-each-ref", "refs/loom/keep/"]);
+    assert_eq!(kept, "", "nothing was dropped, so there is nothing to keep");
 }
 
 #[test]
-fn pushing_the_same_commit_again_still_checks_the_remote() {
+fn a_branch_someone_deleted_is_made_again() {
     let s = setup();
     let p = prov("a");
     s.env.store.fetch("origin", &url(&s.remote), &p).unwrap();
@@ -157,9 +181,8 @@ fn pushing_the_same_commit_again_still_checks_the_remote() {
     let work = s.env.store.write_change(&Rev::Commit(&main), &[("w.txt", Some(b"1\n"))], "work", &p).unwrap();
     s.env.store.push("origin", &url(&s.remote), "work", &Rev::Commit(&work.commit_id), &[], &p).unwrap();
     s.teammate.git(&["push", "--quiet", "origin", "--delete", "work"]);
-    let err = s.env.store.push("origin", &url(&s.remote), "work", &Rev::Commit(&work.commit_id), &[], &p);
-    assert!(err.is_err(), "the branch is gone from the remote; nothing there to report as pushed");
-    assert_eq!(remote_head(&s.remote, "work"), None, "and a deleted branch is not recreated over the lease");
+    s.env.store.push("origin", &url(&s.remote), "work", &Rev::Commit(&work.commit_id), &[], &p).unwrap();
+    assert_eq!(remote_head(&s.remote, "work"), Some(work.commit_id), "the remote was asked, not a record");
 }
 
 #[test]
@@ -200,6 +223,8 @@ fn protected_branches_and_conflicted_changes_are_refused_before_any_network_call
     }
     let err = s.env.store.push("origin", &nowhere, "x", &Rev::Commit(&root), &[], &p);
     assert!(err.expect_err("root").to_string().contains("root commit"));
+    // `a/b` and `c` would be the same tracking branch as `a` and `b/c`.
+    assert!(s.env.store.push("a/b", &url(&s.remote), "c", &Rev::Commit(&c.commit_id), &[], &p).is_err());
     for bad in ["", "-x", "a..b", "x.lock", "a b"] {
         assert!(s.env.store.push("origin", &nowhere, bad, &Rev::Commit(&c.commit_id), &[], &p).is_err(), "{bad:?}");
     }
@@ -273,25 +298,29 @@ fn every_refused_tip_keeps_its_own_ref() {
 }
 
 #[test]
-fn a_branch_whose_name_a_kept_tracking_ref_blocks_still_arrives() {
+fn a_branch_named_under_a_deleted_one_arrives_and_is_pushed_to() {
     let s = setup();
     let p = prov("a");
-    s.teammate.git(&["checkout", "--quiet", "-b", "topic"]);
-    let topic = s.teammate.commit(&[("t.txt", "t\n")], "topic");
-    s.teammate.git(&["push", "--quiet", "origin", "topic"]);
-    s.env.store.fetch("origin", &url(&s.remote), &p).unwrap();
+    let store = &s.env.store;
+    let push_main = |branch: &str| s.teammate.git(&["push", "--quiet", "origin", &format!("main:refs/heads/{branch}")]);
+    push_main("topic");
+    store.fetch("origin", &url(&s.remote), &p).unwrap();
     s.teammate.git(&["push", "--quiet", "origin", "--delete", "topic"]);
-    // The teammate's clone lets go of `topic` too, so it can name a branch `topic/sub`.
-    s.teammate.git(&["checkout", "--quiet", "main"]);
-    s.teammate.git(&["branch", "--quiet", "-D", "topic"]);
-    s.teammate.git(&["fetch", "--quiet", "--prune", "origin"]);
-    s.teammate.git(&["checkout", "--quiet", "-b", "topic/sub"]);
-    let sub = s.teammate.commit(&[("s.txt", "s\n")], "sub");
-    s.teammate.git(&["push", "--quiet", "origin", "topic/sub"]);
-    let report = s.env.store.fetch("origin", &url(&s.remote), &p).unwrap();
-    assert_eq!(report.updated, vec![("topic/sub".to_string(), sub.clone())]);
-    assert_eq!(bridge(&s).out(&["rev-parse", &format!("refs/loom/displaced/remotes/origin/topic/{topic}")]), topic);
-    assert_eq!(s.env.store.read_file(&Rev::Commit(&topic), "t.txt").unwrap().unwrap(), b"t\n");
+    push_main("topic/sub");
+    let main = s.teammate.out(&["rev-parse", "main"]);
+    assert_eq!(store.fetch("origin", &url(&s.remote), &p).unwrap().updated, vec![("topic/sub".into(), main.clone())]);
+    let change = |text: &str| {
+        let files: &[(&str, Option<&[u8]>)] = &[("f", Some(text.as_bytes()))];
+        store.write_change(&Rev::Commit(&main), files, text, &p).unwrap().commit_id
+    };
+    for (branch, gone) in [("topic/sub/deep", "topic/sub"), ("topic", "topic/sub/deep")] {
+        s.teammate.git(&["push", "--quiet", "origin", "--delete", gone]);
+        for text in ["one", "another"] {
+            let id = change(&format!("{branch} {text}"));
+            store.push("origin", &url(&s.remote), branch, &Rev::Commit(&id), &[], &p).unwrap();
+            assert_eq!(remote_head(&s.remote, branch), Some(id));
+        }
+    }
 }
 
 /// A store that pushed `work` (one change on top of `main`) and a teammate who has it checked out.
@@ -323,7 +352,7 @@ fn a_push_that_builds_on_a_teammates_commit_is_sent_and_no_later_push_may_drop_i
     // Beside their commit, not on top of it.
     let beside = write(&mine, "beside");
     let err = push(&beside).unwrap_err().to_string();
-    assert!(err.contains("moved on origin") && err.contains(&theirs), "{err}");
+    assert!(err.contains("did not write") && err.contains(&theirs), "{err}");
     assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(theirs.as_str()));
 
     let on_top = write(&theirs, "on top");
@@ -359,84 +388,61 @@ fn a_teammates_push_not_fetched_yet_is_never_overwritten_even_by_a_commit_that_c
     let files: &[(&str, Option<&[u8]>)] = &[("w.txt", Some(b"2\n"))];
     let next = s.env.store.write_change(&Rev::Commit(&mine), files, "next", &p).unwrap();
     let err = s.env.store.push("origin", &url(&s.remote), "work", &Rev::Commit(&next.commit_id), &[], &p);
-    assert!(err.unwrap_err().to_string().contains("moved on origin"));
+    assert!(err.unwrap_err().to_string().contains("Fetch first"));
     assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(theirs.as_str()));
 }
 
 #[test]
-fn a_branch_a_teammate_made_at_this_stores_own_commit_is_not_claimed() {
+fn a_branch_a_teammate_made_at_this_stores_own_commit_is_moved_only_once_this_store_pushed_to_it() {
     let (s, main, mine) = shared_branch();
     let p = prov("a");
-    // They start their branch from the pushed commit and push it before adding anything.
     s.teammate.git(&["push", "--quiet", "origin", "work:refs/heads/theirs"]);
     let store = &s.env.store;
-    let push = |branch: &str, commit: &str| {
-        store.push("origin", &url(&s.remote), branch, &Rev::Commit(commit), &[], &p).map_err(|e| e.to_string())
+    let push = |commit: &str| store.push("origin", &url(&s.remote), "theirs", &Rev::Commit(commit), &[], &p);
+    let write = |parent: &str, text: &str| {
+        store.write_change(&Rev::Commit(parent), &[("w.txt", Some(text.as_bytes()))], text, &p).unwrap().commit_id
     };
-    let files: &[(&str, Option<&[u8]>)] = &[("w.txt", Some(b"2\n"))];
-    let rewrite = store.write_change(&Rev::Commit(&main), files, "work v2", &p).unwrap().commit_id;
-    for commit in [&mine, &rewrite, &mine] {
-        assert!(push("theirs", commit).unwrap_err().contains("did not create"));
+    // Finding its own commit there is not having pushed it.
+    for commit in [&write(&main, "rewritten"), &mine, &write(&main, "rewritten too")] {
+        assert_eq!(push(commit).is_ok(), *commit == mine);
     }
     assert_eq!(remote_head(&s.remote, "theirs").as_deref(), Some(mine.as_str()));
-
-    // On a branch this store did create, a head they put there is theirs too, whatever commit it is.
-    push("other", &rewrite).unwrap();
-    s.teammate.git(&["fetch", "--quiet", "origin"]);
-    s.teammate.git(&["push", "--quiet", "--force", "origin", "origin/other:refs/heads/work"]);
-    let err = push("work", &rewrite).unwrap_err();
-    assert!(err.contains("someone else already put it"), "{err}");
-    let third = store.write_change(&Rev::Commit(&main), files, "work v3", &p).unwrap().commit_id;
-    assert!(push("work", &third).unwrap_err().contains("moved on origin"));
-    store.fetch("origin", &url(&s.remote), &p).unwrap();
-    push("work", &rewrite).unwrap();
-    assert!(push("work", &third).unwrap_err().contains(&rewrite));
-    assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(rewrite.as_str()));
+    push(&write(&mine, "on top")).unwrap();
+    let rewrite = write(&main, "rewritten at last");
+    push(&rewrite).unwrap();
+    assert_eq!(remote_head(&s.remote, "theirs"), Some(rewrite));
 }
 
 #[test]
-fn a_branch_named_under_an_earlier_pushed_branch_is_pushed_and_recorded() {
-    let s = setup();
+fn a_rewrite_made_elsewhere_stays_theirs_when_this_store_makes_the_very_same_one() {
+    // Two stores with one clock, one person and one set of ids, which both rebase the same commit.
+    let (s, other) = (setup(), Env::new(BackendKind::Git));
     let p = prov("a");
-    let root = s.env.store.root_commit_id();
-    let change = |text: &str| {
-        let files: &[(&str, Option<&[u8]>)] = &[("f", Some(text.as_bytes()))];
-        s.env.store.write_change(&Rev::Commit(&root), files, text, &p).unwrap().commit_id
-    };
-    let push = |branch: &str, commit: &str| {
-        s.env.store.push("origin", &url(&s.remote), branch, &Rev::Commit(commit), &[], &p).unwrap()
-    };
-    let (topic, sub, sub2, back) = (change("topic"), change("sub"), change("sub 2"), change("back"));
-    push("topic", &topic);
-    s.teammate.git(&["push", "--quiet", "origin", "--delete", "topic"]);
-    push("topic/sub", &sub);
-    assert_eq!(bridge(&s).out(&["rev-parse", "refs/remotes/origin/topic/sub"]), sub);
-    assert_eq!(bridge(&s).out(&["rev-parse", &format!("refs/loom/displaced/remotes/origin/topic/{topic}")]), topic);
-    assert_eq!(push("topic/sub", &sub2).replaced.as_deref(), Some(sub.as_str()), "recorded, so it may be updated");
-    // And the other way round.
-    s.teammate.git(&["push", "--quiet", "origin", "--delete", "topic/sub"]);
-    s.teammate.git(&["push", "--quiet", "origin", "main:refs/heads/other"]);
-    let err = s.env.store.push("origin", &url(&s.remote), "topic", &Rev::Commit(&back), &[], &p);
-    assert!(err.is_err(), "a deleted branch is not recreated over the lease");
-    assert_eq!(remote_head(&s.remote, "topic"), None);
-}
-
-#[test]
-fn a_staging_ref_left_by_a_killed_fetch_is_taken_in_and_blocks_nothing() {
-    let s = setup();
-    let p = prov("a");
-    s.teammate.git(&["checkout", "--quiet", "-b", "topic/sub"]);
-    let sub = s.teammate.commit(&[("s.txt", "s\n")], "sub");
-    s.teammate.git(&["push", "--quiet", "origin", "topic/sub"]);
-    // What a fetch killed right after its transfer left, from when the remote had a branch `topic`.
-    let left = s.teammate.commit(&[("t.txt", "t\n")], "topic");
-    let into = format!("{left}:refs/loom/incoming/remotes/origin/topic");
-    s.teammate.git(&["push", "--quiet", &s.env.store.git_dir().display().to_string(), &into]);
-    let report = s.env.store.fetch("origin", &url(&s.remote), &p).unwrap();
-    for (branch, id) in [("topic", &left), ("topic/sub", &sub)] {
-        assert!(report.updated.contains(&(branch.to_string(), id.clone())), "{report:?}");
-        s.env.store.show(&Rev::Commit(id)).unwrap();
+    let store = &s.env.store;
+    let onto = s.teammate.commit(&[("o.txt", "o\n")], "onto");
+    s.teammate.git(&["checkout", "--quiet", "-b", "work", "HEAD~1"]);
+    let old = s.teammate.commit(&[("w.txt", "w\n")], "work");
+    for (store, branches) in [(&other.store, &["main", "work", "work"][..]), (store, &["main", "work"])] {
+        for branch in branches {
+            store.import_git_ref(&s.teammate.path, &format!("refs/heads/{branch}"), branch, &p).unwrap();
+        }
     }
+    let rebase = |store: &loom_vcs_core::engine::Repo| {
+        store.rebase(&Rev::Commit(&old), &Rev::Commit(&onto), &p).unwrap()[0].commit_id.clone()
+    };
+    let theirs = rebase(&other.store);
+    let bundle = other.dir.path().join("theirs.bundle");
+    other.store.bundle_export(&Rev::Commit(&theirs), &[], &bundle).unwrap();
+    store.bundle_import(&bundle, &p).unwrap();
+    let ours = rebase(store);
+    let written = |id: &str| bridge(&s).out(&["show", "--no-patch", "--format=%T %P %an %ae %at %cn %ce %B", id]);
+    assert_eq!(written(&ours), written(&theirs), "the same rewrite");
+    assert_ne!(ours, theirs);
+
+    let push = |commit: &str| store.push("origin", &url(&s.remote), "work", &Rev::Commit(commit), &[], &p);
+    push(&theirs).unwrap();
+    assert!(push(&ours).unwrap_err().to_string().contains(&theirs));
+    assert_eq!(remote_head(&s.remote, "work"), Some(theirs));
 }
 
 #[test]
@@ -472,7 +478,7 @@ fn a_fetched_tree_git_calls_unsorted_is_not_damage() {
 }
 
 #[test]
-fn a_branch_set_back_to_the_published_head_is_this_stores_again() {
+fn a_branch_set_back_to_a_commit_of_this_store_shows_nothing_twice_and_takes_its_next_push() {
     let s = setup();
     let p = prov("a");
     let store = &s.env.store;
@@ -525,4 +531,148 @@ fn a_fetch_and_a_push_of_one_remote_never_read_each_others_half_written_records(
         assert!(finished.recv().unwrap() && finished.recv().unwrap());
     });
     assert_eq!(remote_head(&s.remote, "work"), Some(change.commit_id));
+}
+
+#[test]
+fn what_one_repository_was_sent_says_nothing_about_another() {
+    let (s, main, mine) = shared_branch();
+    let p = prov("a");
+    let store = &s.env.store;
+    // The same remote name now leads to a second repository, where a teammate made `work` at the commit both have.
+    let second = Repo::init_bare(&s.env.dir.path().join("second.git"));
+    s.teammate.git(&["push", "--quiet", &url(&second), &format!("{mine}:refs/heads/work")]);
+    store.authorize_local_remote(&second.path).unwrap();
+    let files: &[(&str, Option<&[u8]>)] = &[("w.txt", Some(b"2\n"))];
+    let rewrite = store.write_change(&Rev::Commit(&main), files, "work v2", &p).unwrap().commit_id;
+    let pushed = store.push("origin", &url(&second), "work", &Rev::Commit(&rewrite), &[], &p);
+    assert!(pushed.is_err(), "{pushed:?}");
+    assert_eq!(remote_head(&second, "work").as_deref(), Some(mine.as_str()), "their branch is as they left it");
+    // Where this store did push the branch, it still may.
+    store.push("origin", &url(&s.remote), "work", &Rev::Commit(&rewrite), &[], &p).unwrap();
+}
+
+#[test]
+fn branches_whose_names_differ_only_in_case_are_different_branches() {
+    let s = setup();
+    let p = prov("a");
+    let store = &s.env.store;
+    let root = store.root_commit_id();
+    let change = |text: &str| {
+        let files: &[(&str, Option<&[u8]>)] = &[("f", Some(text.as_bytes()))];
+        store.write_change(&Rev::Commit(&root), files, text, &p).unwrap().commit_id
+    };
+    let (first, second) = (change("first"), change("second"));
+    // Packed, the remote holds both names on any disk.
+    let pack = || s.remote.git(&["pack-refs", "--all"]);
+    store.push("origin", &url(&s.remote), "Topic", &Rev::Commit(&first), &[], &p).unwrap();
+    pack();
+    s.remote.git(&["update-ref", "refs/heads/topic", &first]);
+    pack();
+    let pushed = store.push("origin", &url(&s.remote), "topic", &Rev::Commit(&second), &[], &p);
+    assert!(pushed.is_err(), "{pushed:?}");
+    assert_eq!(remote_head(&s.remote, "topic").as_deref(), Some(first.as_str()));
+    let heads = store.fetch("origin", &url(&s.remote), &p).unwrap().updated;
+    assert!(heads.contains(&("topic".to_string(), first.clone())), "{heads:?}");
+}
+
+#[test]
+fn a_file_url_opens_the_repository_that_was_authorized_for_it() {
+    let s = setup();
+    let p = prov("a");
+    let root = s.env.store.root_commit_id();
+    let c = s.env.store.write_change(&Rev::Commit(&root), &[("x", Some(b"x"))], "x", &p).unwrap().commit_id;
+    let push = |url: &str, branch: &str| s.env.store.push("origin", url, branch, &Rev::Commit(&c), &[], &p);
+    let dir = s.env.dir.path();
+    // git reads `%20` in a URL as a space, so this URL names the clone, not the bare repository beside it.
+    let bare = Repo::init_bare(&dir.join("team%20repo"));
+    let clone = Repo::init(&dir.join("team repo"));
+    clone.commit(&[("a.txt", "a\n")], "first");
+    let before = clone.out(&["for-each-ref"]);
+    s.env.store.authorize_local_remote(&bare.path).unwrap();
+    let literal = format!("file://{}", bare.path.display());
+    assert!(push(&literal, "x").is_err());
+    assert_eq!(clone.out(&["for-each-ref"]), before, "the clone's .git is untouched");
+    push(&literal.replace('%', "%25"), "x").unwrap();
+    push(&url(&bare), "y").unwrap();
+    assert_eq!((remote_head(&bare, "x"), remote_head(&bare, "y")), (Some(c.clone()), Some(c.clone())));
+    // Given a bare repository that holds a `.git`, git opens the `.git`.
+    let inner = Repo::init(&dir.join("inner"));
+    std::fs::rename(inner.path.join(".git"), bare.path.join(".git")).unwrap();
+    assert!(push(&url(&bare), "z").is_err());
+    assert!(s.env.store.authorize_local_remote(&bare.path).is_err());
+    std::fs::remove_dir_all(bare.path.join(".git")).unwrap();
+    Repo::init_bare(&bare.path.join(".git"));
+    assert!(push(&url(&bare), "z").is_err(), "a bare one inside is another repository, not authorized");
+}
+
+#[test]
+fn a_url_with_credentials_is_refused_and_no_message_repeats_a_url() {
+    let s = setup();
+    let p = prov("a");
+    let root = s.env.store.root_commit_id();
+    let c = s.env.store.write_change(&Rev::Commit(&root), &[("x", Some(b"x"))], "x", &p).unwrap().commit_id;
+    let messages = |url: &str| {
+        let push = s.env.store.push("origin", url, "x", &Rev::Commit(&c), &[], &p).unwrap_err();
+        let fetch = s.env.store.fetch("origin", url, &p).unwrap_err();
+        [push.to_string(), fetch.to_string()]
+    };
+    // Nothing listens there.
+    for message in messages("https://user:s3cret@127.0.0.1:1/team/r.git") {
+        assert!(message.contains("credentials") && !message.contains("s3cret"), "{message}");
+    }
+    for message in messages("https://127.0.0.1:1/team/r.git") {
+        assert!(message.contains("origin") && !message.contains("team/r"), "{message}");
+    }
+    let gone = s.env.dir.path().join("gone.git");
+    for message in messages(&gone.display().to_string()) {
+        assert!(message.contains("not authorized") && !message.contains("gone"), "{message}");
+    }
+}
+
+#[test]
+fn a_branch_name_loom_vcs_cannot_represent_holds_up_no_other_branch() {
+    let s = setup();
+    let p = prov("a");
+    let main = s.teammate.out(&["rev-parse", "main"]);
+    let odd = s.teammate.commit(&[("o.txt", "o\n")], "odd");
+    s.teammate.git(&["push", "--quiet", "origin", "main:refs/heads/odd"]);
+    s.remote.git(&["pack-refs", "--all"]);
+    // Packed, because not every disk takes such a name.
+    let mut packed = b"# pack-refs with: peeled fully-peeled \n".to_vec();
+    for (id, name) in [(&odd, &b"caf\xe9"[..]), (&main, b"main"), (&odd, b"odd")] {
+        packed.extend([id.as_bytes(), b" refs/heads/", name, b"\n"].concat());
+    }
+    std::fs::write(s.remote.path.join("packed-refs"), packed).unwrap();
+    for (round, expected) in [(1, vec!["main", "odd"]), (2, vec![])] {
+        let report = s.env.store.fetch("origin", &url(&s.remote), &p).unwrap();
+        let mut branches: Vec<&str> = report.updated.iter().map(|(b, _)| b.as_str()).collect();
+        branches.sort();
+        assert_eq!(branches, expected, "fetch {round}");
+        assert_eq!(report.refused.len(), 1, "{report:?}");
+        assert!(report.refused[0].1.contains("not UTF-8"), "{report:?}");
+    }
+    // A name as long as git takes it, and one that is the directory of another.
+    let long = format!("{}/{}", "A".repeat(120), "B".repeat(120));
+    for name in [long.as_str(), "odd2/sub"] {
+        s.teammate.git(&["push", "--quiet", "origin", &format!("main:refs/heads/{name}")]);
+        let report = s.env.store.fetch("origin", &url(&s.remote), &p).unwrap();
+        assert_eq!(report.updated, vec![(name.to_string(), odd.clone())]);
+    }
+}
+
+#[test]
+fn a_branch_a_teammate_deleted_and_made_again_keeps_their_commits() {
+    let (s, main, mine) = shared_branch();
+    let p = prov("a");
+    let store = &s.env.store;
+    s.teammate.git(&["push", "--quiet", "origin", "--delete", "work"]);
+    let theirs = s.teammate.commit(&[("t.txt", "t\n")], "theirs, on the old head");
+    s.teammate.git(&["push", "--quiet", "origin", "work"]);
+    store.fetch("origin", &url(&s.remote), &p).unwrap();
+    for parent in [&main, &mine] {
+        let files: &[(&str, Option<&[u8]>)] = &[("w.txt", Some(b"2\n"))];
+        let rewrite = store.write_change(&Rev::Commit(parent), files, "work v2", &p).unwrap().commit_id;
+        assert!(store.push("origin", &url(&s.remote), "work", &Rev::Commit(&rewrite), &[], &p).is_err());
+    }
+    assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(theirs.as_str()));
 }

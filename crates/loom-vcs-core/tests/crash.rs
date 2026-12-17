@@ -12,6 +12,7 @@ mod common;
 use std::path::Path;
 use std::process::Command;
 
+use common::other::Other;
 use common::power::{UNFLUSHED, Unflushed, power_cut, tree_under};
 use common::{Env, file, prov};
 use loom_vcs_core::engine::{BackendKind, ChangeInfo, FsckDepth, Repo, Rev};
@@ -177,6 +178,9 @@ fn snapshot_crash(kind: BackendKind, point: &str, cut: Cut) {
     assert_eq!(file(&wc, "a.txt").unwrap(), "1\n", "{what}: file on disk");
     assert_eq!(store.read_file(&Rev::WorkingCopy("w"), "a.txt").unwrap().unwrap(), b"1\n", "{what}: saved");
     assert_eq!(store.snapshot("w", &wc, &prov("a")).unwrap().op_id, None, "{what}: settled");
+    for head in store.visible_heads().unwrap() {
+        assert!(!store.provenance(&Rev::Commit(&head)).unwrap().is_empty(), "{what}: who wrote {head}");
+    }
     assert_consistent(&store, &what);
 }
 
@@ -977,52 +981,56 @@ impl Remote {
 
 #[test]
 fn a_fetch_cut_after_it_publishes_keeps_every_object_it_brought() {
-    let r = Remote::new();
-    let tip = r.teammate.commit(&[("b.txt", "b\n")], "second");
-    r.teammate.git(&["push", "--quiet", "origin", "main"]);
-    let wc = r.env.wc_path("w");
+    each(UNFLUSHED, |&&left| {
+        let r = Remote::new();
+        let tip = r.teammate.commit(&[("b.txt", "b\n")], "second");
+        r.teammate.git(&["push", "--quiet", "origin", "main"]);
+        let wc = r.env.wc_path("w");
 
-    crash_child(
-        BackendKind::Git,
-        r.env.store.root(),
-        &wc,
-        "tx.publish.after",
-        Cut::Power,
-        &["fetch", "origin", &r.url()],
-    );
+        crash_child(
+            BackendKind::Git,
+            r.env.store.root(),
+            &wc,
+            "tx.publish.after",
+            Cut::Power(left),
+            &["fetch", "origin", &r.url()],
+        );
 
-    let store = r.env.reopen();
-    assert_consistent(&store, "fetch");
-    assert_eq!(store.read_file(&Rev::Commit(&tip), "b.txt").unwrap().unwrap(), b"b\n");
+        let store = r.env.reopen();
+        assert_consistent(&store, "fetch");
+        assert_eq!(store.read_file(&Rev::Commit(&tip), "b.txt").unwrap().unwrap(), b"b\n");
+    });
 }
 
 #[test]
 fn a_refused_tip_keeps_its_ref_through_a_power_cut() {
-    let r = Remote::new();
-    let blob = r.teammate.out(&["rev-parse", "HEAD:a.txt"]);
-    let mut raw = vec![];
-    for _ in 0..2 {
-        raw.extend_from_slice(b"100644 a.txt\0");
-        raw.extend((0..20).map(|i| u8::from_str_radix(&blob[i * 2..i * 2 + 2], 16).unwrap()));
-    }
-    let tree = r.teammate.git_stdin(&["hash-object", "-t", "tree", "-w", "--literally", "--stdin"], &raw);
-    let bad = r.teammate.out(&["commit-tree", &tree, "-p", "HEAD", "-m", "twice"]);
-    r.teammate.git(&["push", "--quiet", "origin", &format!("{bad}:refs/heads/odd")]);
-    let wc = r.env.wc_path("w");
+    each(UNFLUSHED, |&&left| {
+        let r = Remote::new();
+        let blob = r.teammate.out(&["rev-parse", "HEAD:a.txt"]);
+        let mut raw = vec![];
+        for _ in 0..2 {
+            raw.extend_from_slice(b"100644 a.txt\0");
+            raw.extend((0..20).map(|i| u8::from_str_radix(&blob[i * 2..i * 2 + 2], 16).unwrap()));
+        }
+        let tree = r.teammate.git_stdin(&["hash-object", "-t", "tree", "-w", "--literally", "--stdin"], &raw);
+        let bad = r.teammate.out(&["commit-tree", &tree, "-p", "HEAD", "-m", "twice"]);
+        r.teammate.git(&["push", "--quiet", "origin", &format!("{bad}:refs/heads/odd")]);
+        let wc = r.env.wc_path("w");
 
-    crash_child(
-        BackendKind::Git,
-        r.env.store.root(),
-        &wc,
-        "fetch.staged.dropped",
-        Cut::Power,
-        &["fetch", "origin", &r.url()],
-    );
+        crash_child(
+            BackendKind::Git,
+            r.env.store.root(),
+            &wc,
+            "fetch.named",
+            Cut::Power(left),
+            &["fetch", "origin", &r.url()],
+        );
 
-    let refused = format!("refs/loom/refused/remotes/origin/odd/{bad}");
-    assert_eq!(r.bridge_ref(&refused).as_deref(), Some(bad.as_str()), "the staging ref went; the refused ref stays");
-    let store = r.env.reopen();
-    assert_consistent(&store, "refused fetch");
+        let refused = format!("refs/loom/refused/remotes/origin/odd/{bad}");
+        assert_eq!(r.bridge_ref(&refused).as_deref(), Some(bad.as_str()), "kept, as the report says");
+        let store = r.env.reopen();
+        assert_consistent(&store, "refused fetch");
+    });
 }
 
 #[test]
@@ -1032,14 +1040,7 @@ fn a_fetch_killed_before_it_publishes_imports_the_same_tips_when_run_again() {
     r.teammate.git(&["push", "--quiet", "origin", "main"]);
     let wc = r.env.wc_path("w");
 
-    crash_child(
-        BackendKind::Git,
-        r.env.store.root(),
-        &wc,
-        "fetch.staged.dropped",
-        Cut::Kill,
-        &["fetch", "origin", &r.url()],
-    );
+    crash_child(BackendKind::Git, r.env.store.root(), &wc, "fetch.named", Cut::Kill, &["fetch", "origin", &r.url()]);
 
     let store = r.env.reopen();
     let report = store.fetch("origin", &r.url(), &prov("a")).unwrap();
@@ -1050,34 +1051,36 @@ fn a_fetch_killed_before_it_publishes_imports_the_same_tips_when_run_again() {
 
 #[test]
 fn a_push_cut_after_it_reaches_the_remote_kept_the_old_head_and_completes_on_retry() {
-    let r = Remote::new();
-    let p = prov("a");
-    r.env.store.fetch("origin", &r.url(), &p).unwrap();
-    let main = r.bridge_ref("refs/remotes/origin/main").unwrap();
-    let first = r.env.store.write_change(&Rev::Commit(&main), &[("w.txt", Some(b"1\n"))], "work", &p).unwrap();
-    r.env.store.push("origin", &r.url(), "work", &Rev::Commit(&first.commit_id), &[], &p).unwrap();
-    let second = r.env.store.write_change(&Rev::Commit(&main), &[("w.txt", Some(b"2\n"))], "work v2", &p).unwrap();
-    let wc = r.env.wc_path("w");
+    each(UNFLUSHED, |&&left| {
+        let r = Remote::new();
+        let p = prov("a");
+        r.env.store.fetch("origin", &r.url(), &p).unwrap();
+        let main = r.bridge_ref("refs/remotes/origin/main").unwrap();
+        let first = r.env.store.write_change(&Rev::Commit(&main), &[("w.txt", Some(b"1\n"))], "work", &p).unwrap();
+        r.env.store.push("origin", &r.url(), "work", &Rev::Commit(&first.commit_id), &[], &p).unwrap();
+        let second = r.env.store.write_change(&Rev::Commit(&main), &[("w.txt", Some(b"2\n"))], "work v2", &p).unwrap();
+        let wc = r.env.wc_path("w");
 
-    crash_child(
-        BackendKind::Git,
-        r.env.store.root(),
-        &wc,
-        "push.sent",
-        Cut::Power,
-        &["push", "origin", &r.url(), "work", &second.commit_id],
-    );
+        crash_child(
+            BackendKind::Git,
+            r.env.store.root(),
+            &wc,
+            "push.sent",
+            Cut::Power(left),
+            &["push", "origin", &r.url(), "work", &second.commit_id],
+        );
 
-    assert_eq!(
-        r.bridge_ref("refs/loom/keep/work/1").as_deref(),
-        Some(first.commit_id.as_str()),
-        "kept before the push"
-    );
-    let store = r.env.reopen();
-    let retried = store.push("origin", &r.url(), "work", &Rev::Commit(&second.commit_id), &[], &p).unwrap();
-    assert_eq!(retried.commit, second.commit_id);
-    assert_eq!(r.bridge_ref("refs/remotes/origin/work").as_deref(), Some(second.commit_id.as_str()));
-    assert_consistent(&store, "push retried");
+        assert_eq!(
+            r.bridge_ref(&format!("refs/loom/keep/work/{}", first.commit_id)).as_deref(),
+            Some(first.commit_id.as_str()),
+            "kept before the push"
+        );
+        let store = r.env.reopen();
+        let retried = store.push("origin", &r.url(), "work", &Rev::Commit(&second.commit_id), &[], &p).unwrap();
+        assert_eq!(retried.commit, second.commit_id);
+        assert_eq!(r.bridge_ref("refs/remotes/origin/work").as_deref(), Some(second.commit_id.as_str()));
+        assert_consistent(&store, "push retried");
+    });
 }
 
 /// A working copy `w` whose change is ready to push, on top of the remote's `main`.
@@ -1132,65 +1135,91 @@ fn a_push_killed_after_it_landed_never_blocks_the_next_push_of_the_changed_commi
 }
 
 #[test]
-fn a_push_killed_before_it_is_sent_claims_nothing() {
+fn a_push_killed_before_it_is_sent_gives_no_right_to_what_a_teammate_puts_there() {
     for teammate_takes_the_name in [false, true] {
         let r = Remote::new();
         let p = prov("a");
         let (_, change) = change_to_push(&r);
         push_killed(&r, "push.intended", Cut::Kill, &change.commit_id);
         assert_eq!(r.remote_branch("work"), None, "nothing was sent");
+        let theirs = r.teammate.commit(&[("t.txt", "t\n")], "theirs");
         if teammate_takes_the_name {
             r.teammate.git(&["push", "--quiet", "origin", "main:refs/heads/work"]);
         }
         let store = r.env.reopen();
+        store.fetch("origin", &r.url(), &p).unwrap();
         let next = store.describe("w", "work, edited since", &p).unwrap();
         let pushed = store.push("origin", &r.url(), "work", &Rev::Commit(&next.commit_id), &[], &p);
         if teammate_takes_the_name {
-            assert!(pushed.unwrap_err().to_string().contains("did not create"));
-            assert_ne!(r.remote_branch("work").as_deref(), Some(next.commit_id.as_str()));
+            assert!(pushed.unwrap_err().to_string().contains("did not write"));
+            assert_eq!(r.remote_branch("work"), Some(theirs));
         } else {
             pushed.unwrap();
-            assert_eq!(r.remote_branch("work").as_deref(), Some(next.commit_id.as_str()));
+            assert_eq!(r.remote_branch("work"), Some(next.commit_id));
         }
     }
 }
 
 #[test]
-fn a_teammates_commit_stays_protected_when_the_push_on_top_of_it_is_cut() {
-    let r = Remote::new();
-    let p = prov("a");
-    let (_, change) = change_to_push(&r);
-    r.env.store.push("origin", &r.url(), "work", &Rev::Commit(&change.commit_id), &[], &p).unwrap();
-    r.teammate.git(&["fetch", "--quiet", "origin"]);
-    r.teammate.git(&["checkout", "--quiet", "-b", "work", "origin/work"]);
-    let theirs = r.teammate.commit(&[("t.txt", "t\n")], "fixup");
-    r.teammate.git(&["push", "--quiet", "origin", "work"]);
-    r.env.store.fetch("origin", &r.url(), &p).unwrap();
-    let write = |parent: &str, text: &str| {
-        let files: &[(&str, Option<&[u8]>)] = &[("w.txt", Some(text.as_bytes()))];
-        r.env.store.write_change(&Rev::Commit(parent), files, text, &p).unwrap().commit_id
-    };
-    let (on_top, dropping) = (write(&theirs, "on top"), write(&change.commit_id, "dropping theirs"));
-    push_killed(&r, "push.sent", Cut::Power, &on_top);
+fn what_a_teammate_pushes_during_a_push_is_never_overwritten() {
+    for new_branch in [true, false] {
+        let r = Remote::new();
+        let p = prov("a");
+        let (_, mut change) = change_to_push(&r);
+        if !new_branch {
+            r.env.store.push("origin", &r.url(), "work", &Rev::Commit(&change.commit_id), &[], &p).unwrap();
+            change = r.env.store.describe("w", "work v2", &p).unwrap();
+        }
+        let action = ["push", "origin", &r.url(), "work", &change.commit_id];
+        let mut push = Other::paused(&r.env, "other", &r.env.wc_path("other"), &action, "push.intended", None);
+        let theirs = r.teammate.commit(&[("t.txt", "t\n")], "theirs");
+        r.teammate.git(&["push", "--quiet", "--force", "origin", "main:work"]);
+        push.go_on();
+        let (status, said) = push.end();
+        assert!(!status.success() && said.contains("moved on origin"), "{said}");
+        assert_eq!(r.remote_branch("work"), Some(theirs), "new branch {new_branch}");
+    }
+}
 
-    let store = r.env.reopen();
-    let err = store.push("origin", &r.url(), "work", &Rev::Commit(&dropping), &[], &p).unwrap_err().to_string();
-    assert!(err.contains(&theirs), "{err}");
-    assert_eq!(r.remote_branch("work").as_deref(), Some(on_top.as_str()));
+#[test]
+fn a_teammates_commit_stays_protected_when_the_push_on_top_of_it_is_cut() {
+    each(UNFLUSHED, |&&left| {
+        let r = Remote::new();
+        let p = prov("a");
+        let (_, change) = change_to_push(&r);
+        r.env.store.push("origin", &r.url(), "work", &Rev::Commit(&change.commit_id), &[], &p).unwrap();
+        r.teammate.git(&["fetch", "--quiet", "origin"]);
+        r.teammate.git(&["checkout", "--quiet", "-b", "work", "origin/work"]);
+        let theirs = r.teammate.commit(&[("t.txt", "t\n")], "fixup");
+        r.teammate.git(&["push", "--quiet", "origin", "work"]);
+        r.env.store.fetch("origin", &r.url(), &p).unwrap();
+        let write = |parent: &str, text: &str| {
+            let files: &[(&str, Option<&[u8]>)] = &[("w.txt", Some(text.as_bytes()))];
+            r.env.store.write_change(&Rev::Commit(parent), files, text, &p).unwrap().commit_id
+        };
+        let (on_top, dropping) = (write(&theirs, "on top"), write(&change.commit_id, "dropping theirs"));
+        push_killed(&r, "push.sent", Cut::Power(left), &on_top);
+
+        let store = r.env.reopen();
+        let err = store.push("origin", &r.url(), "work", &Rev::Commit(&dropping), &[], &p).unwrap_err().to_string();
+        assert!(err.contains(&theirs), "{err}");
+        assert_eq!(r.remote_branch("work").as_deref(), Some(on_top.as_str()));
+    });
 }
 
 #[test]
 fn a_fetch_redone_after_a_kill_keeps_every_object_once_it_publishes() {
-    let r = Remote::new();
-    let tip = r.teammate.commit(&[("b.txt", "b\n")], "second");
-    r.teammate.git(&["push", "--quiet", "origin", "main"]);
-    let url = r.url();
-    let fetch: &[&str] = &["fetch", "origin", &url];
-    let wc = r.env.wc_path("w");
-    crash_children(&r.env, &wc, &[("fetch.transferred", fetch), ("tx.publish.after", fetch)]);
-    let store = r.env.reopen();
-    assert_eq!(store.read_file(&Rev::Commit(&tip), "b.txt").unwrap().unwrap(), b"b\n");
-    assert_consistent(&store, "fetch redone");
+    each(cuts_at(&["fetch.transferred", "fetch.named"]), |(point, left)| {
+        let r = Remote::new();
+        let tip = r.teammate.commit(&[("b.txt", "b\n")], "second");
+        r.teammate.git(&["push", "--quiet", "origin", "main"]);
+        let url = r.url();
+        let fetch: &[&str] = &["fetch", "origin", &url];
+        crash_children(&r.env, &r.env.wc_path("w"), *left, &[(point, fetch), ("tx.publish.after", fetch)]);
+        let store = r.env.reopen();
+        assert_eq!(store.read_file(&Rev::Commit(&tip), "b.txt").unwrap().unwrap(), b"b\n");
+        assert_consistent(&store, "fetch redone");
+    });
 }
 
 #[test]
@@ -1212,4 +1241,55 @@ fn a_push_that_lands_after_its_process_died_is_still_recognised() {
     let next = store.describe("w", "work v3", &p).unwrap();
     store.push("origin", &r.url(), "work", &Rev::Commit(&next.commit_id), &[], &p).unwrap();
     assert_eq!(r.remote_branch("work").as_deref(), Some(next.commit_id.as_str()));
+}
+
+#[test]
+fn a_teammates_commit_this_store_once_meant_to_push_is_never_dropped() {
+    for fetch_between in [false, true] {
+        let r = Remote::new();
+        let p = prov("a");
+        let (_, change) = change_to_push(&r);
+        let push = |store: &Repo, id: &str| store.push("origin", &r.url(), "work", &Rev::Commit(id), &[], &p);
+        push(&r.env.store, &change.commit_id).unwrap();
+        r.teammate.git(&["fetch", "--quiet", "origin"]);
+        r.teammate.git(&["checkout", "--quiet", "-b", "theirs", "origin/work"]);
+        let theirs = r.teammate.commit(&[("t.txt", "t\n")], "theirs");
+        r.teammate.git(&["push", "--quiet", "origin", "theirs"]);
+        r.env.store.fetch("origin", &r.url(), &p).unwrap();
+        push_killed(&r, "push.intended", Cut::Kill, &theirs);
+        r.teammate.git(&["push", "--quiet", "origin", "theirs:work"]);
+
+        let store = r.env.reopen();
+        if fetch_between {
+            store.fetch("origin", &r.url(), &p).unwrap();
+        }
+        // The first one finds out how the killed push ended; the second goes by what the first made of it.
+        let files: &[(&str, Option<&[u8]>)] = &[("w.txt", Some(b"2\n"))];
+        for text in ["beside theirs", "beside theirs, again"] {
+            let beside = store.write_change(&Rev::Commit(&change.commit_id), files, text, &p).unwrap().commit_id;
+            let pushed = push(&store, &beside);
+            assert!(pushed.is_err(), "{pushed:?}");
+            assert_eq!(r.remote_branch("work").as_deref(), Some(theirs.as_str()), "fetch between: {fetch_between}");
+        }
+    }
+}
+
+#[test]
+fn a_branch_a_teammate_continued_after_a_killed_push_takes_a_commit_on_top() {
+    let r = Remote::new();
+    let p = prov("a");
+    let (_, change) = change_to_push(&r);
+    push_killed(&r, "push.sent", Cut::Kill, &change.commit_id);
+    r.teammate.git(&["fetch", "--quiet", "origin"]);
+    r.teammate.git(&["checkout", "--quiet", "-b", "work", "origin/work"]);
+    let theirs = r.teammate.commit(&[("t.txt", "t\n")], "theirs");
+    r.teammate.git(&["push", "--quiet", "origin", "work"]);
+
+    let store = r.env.reopen();
+    store.fetch("origin", &r.url(), &p).unwrap();
+    let files: &[(&str, Option<&[u8]>)] = &[("w.txt", Some(b"2\n"))];
+    let on_top = store.write_change(&Rev::Commit(&theirs), files, "on top", &p).unwrap().commit_id;
+    let pushed = store.push("origin", &r.url(), "work", &Rev::Commit(&on_top), &[], &p).unwrap();
+    assert_eq!(pushed.replaced.as_deref(), Some(theirs.as_str()));
+    assert_eq!(r.remote_branch("work").as_deref(), Some(on_top.as_str()));
 }

@@ -35,27 +35,22 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Refs whose history was not validated: refused tips and staging refs of transfers still being checked. Their
-/// trees are never taken as already checked.
-const UNCHECKED: &[&str] = &["refs/loom/refused/*", "refs/loom/incoming/*", "refs/loom/bundle-in/*"];
-
-fn unchecked() -> impl Iterator<Item = String> {
-    UNCHECKED.iter().map(|p| format!("--exclude={p}"))
-}
+/// Refs of refused tips: their trees are never taken as already checked.
+const UNCHECKED: &str = "--exclude=refs/loom/refused/*";
 
 /// Checks every tree reachable from `tip` that no validated ref already reaches.
 pub(crate) fn check_new_trees(git_dir: &Path, tip: &str) -> Result<Option<String>> {
-    first_bad_tree(git_dir, [tip.to_string(), "--not".into()].into_iter().chain(unchecked()).chain(["--all".into()]))
+    first_bad_tree(git_dir, &[tip, "--not", UNCHECKED, "--all"])
 }
 
-/// Checks every tree the engine can reach: those of every ref but the refused and staged ones.
+/// Checks every tree the engine can reach: those of every ref but the refused ones.
 pub(crate) fn check_all_trees(git_dir: &Path) -> Result<Option<String>> {
-    first_bad_tree(git_dir, unchecked().chain(["--all".into()]))
+    first_bad_tree(git_dir, &[UNCHECKED, "--all"])
 }
 
-fn first_bad_tree(git_dir: &Path, revisions: impl Iterator<Item = String>) -> Result<Option<String>> {
+fn first_bad_tree(git_dir: &Path, revisions: &[&str]) -> Result<Option<String>> {
     let list = ["rev-list", "--objects", "--no-object-names", "--filter=object:type=tree"];
-    let out = git_cmd::run(git_dir, list.into_iter().map(String::from).chain(revisions))?;
+    let out = git_cmd::run(git_dir, list.iter().chain(revisions))?;
     let repo = gix::open_opts(git_dir, gix::open::Options::isolated()).ctx("opening the bridge")?;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let id = gix::ObjectId::from_hex(line.trim().as_bytes())

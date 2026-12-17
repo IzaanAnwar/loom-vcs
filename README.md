@@ -31,7 +31,8 @@ Everything in this section is **planned, not built**:
 - **Conflicts are data.** Rebases always finish. A conflicted change is marked, and it can't be published until it is
   resolved.
 - **Plain git outside.** Adopting an existing git clone and detaching back to it, both without loss. Pushed commits are
-  real git commits, and force pushes are only ever `--force-with-lease`, on branches loom-vcs created.
+  real git commits. A force push only ever drops commits loom-vcs wrote, is leased on the remote head it read just
+  before, and keeps the old head.
 - **A `git` shim for agent tools.** Reads go to a read-only git view of the working copy, and writes become loom-vcs
   operations.
 

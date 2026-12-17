@@ -115,13 +115,12 @@ impl Repo {
                     .filter_map(|l| CommitId::try_from_hex(l.split_once(' ')?.0))
                     .collect();
                 store.check_history(&ids)?;
-                store.flush_object_names()?;
                 // The same check as any other import: a tip whose trees the engine cannot read never reaches it.
                 for id in &ids {
                     let hex = id.hex();
                     if let Some(problem) = import_check::check_new_trees(store.git_dir(), &hex)? {
                         let refused = format!("refs/loom/refused/bundle/{hex}");
-                        store.set_ref(&refused, &hex)?;
+                        store.set_refs(&[(refused.clone(), hex.clone())])?;
                         return Err(Error::Refused(format!(
                             "the bundle's commit {hex} cannot be imported: {problem}. Its objects are kept in the store \
                              under {refused}"
