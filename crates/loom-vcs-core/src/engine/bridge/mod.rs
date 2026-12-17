@@ -120,33 +120,15 @@ impl Repo {
             #[cfg(feature = "native-store")]
             StoreImpl::Native(native) => native.bundle_import(bundle_path)?,
             StoreImpl::Git(store) => {
-                let git_dir = store.git_dir();
-                // Kept as a pack, never unpacked into loose objects.
-                git_cmd::run(
-                    git_dir,
-                    ["-c", "fetch.unpackLimit=1", "-c", "transfer.unpackLimit=1", "fetch", "--quiet", "--no-tags"]
-                        .iter()
-                        .map(std::ffi::OsStr::new)
-                        .chain([
-                            bundle_path.as_os_str(),
-                            std::ffi::OsStr::new("+refs/loom/bundle/*:refs/loom/bundle-in/*"),
-                        ]),
-                )?;
-                let out = git_cmd::run(git_dir, ["bundle", "list-heads", &bundle_path.display().to_string()])?;
-                let heads: Vec<(CommitId, String)> = String::from_utf8_lossy(&out.stdout)
+                // Only the objects: refs to them are made once all of them are known to be there.
+                let bundle = bundle_path.display().to_string();
+                let out = git_cmd::run(store.git_dir(), ["bundle", "unbundle", &bundle])?;
+                let ids: Vec<CommitId> = String::from_utf8_lossy(&out.stdout)
                     .lines()
-                    .filter_map(|l| l.split_once(' '))
-                    .filter_map(|(id, name)| Some((CommitId::try_from_hex(id)?, name.to_string())))
+                    .filter_map(|l| CommitId::try_from_hex(l.split_once(' ')?.0))
                     .collect();
-                for (_, name) in &heads {
-                    if let Some(hex) = name.strip_prefix("refs/loom/bundle/") {
-                        store.wrote_ref(&format!("refs/loom/bundle-in/{hex}"));
-                    }
-                }
-                let ids: Vec<CommitId> = heads.into_iter().map(|(id, _)| id).collect();
-                let tips: Vec<String> = ids.iter().map(|id| id.hex()).collect();
-                store.adopt(&tips.iter().map(String::as_str).collect::<Vec<_>>())?;
-                store.git_backend().import_head_commits(ids.iter()).ctx("recording the bundle's commits")?;
+                store.check_history(&ids)?;
+                store.keep_imported(&ids)?;
                 ids
             }
         };

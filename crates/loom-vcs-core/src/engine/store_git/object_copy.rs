@@ -36,20 +36,23 @@ fn engine(context: &str, message: impl std::fmt::Display) -> Error {
     Error::Engine { context: context.into(), message: message.to_string() }
 }
 
-/// The objects reachable from `tip` in `source` that `bridge` lacks. A commit or tree the bridge already has is taken
-/// to bring everything under it, as every copy into the bridge is complete.
+/// The objects reachable from `tip` in `source` that `bridge` lacks. With `trust`, a commit or tree the bridge already
+/// has is taken to bring everything under it, as every copy into the bridge is complete; without it, everything is
+/// listed.
 fn missing_objects(
     source: &gix::Repository,
     bridge: &gix::Repository,
     tip: gix::ObjectId,
+    trust: bool,
 ) -> Result<Vec<(gix::ObjectId, Kind)>> {
     let hash = source.object_hash();
+    let has = |id| trust && bridge.has_object(id);
     let mut seen = HashSet::new();
     let mut out = vec![];
     let mut commits = vec![tip];
     let mut trees = vec![];
     while let Some(id) = commits.pop() {
-        if !seen.insert(id) || bridge.has_object(id) {
+        if !seen.insert(id) || has(id) {
             continue;
         }
         let object = source.find_object(id).ctx("reading a commit from the clone")?;
@@ -62,7 +65,7 @@ fn missing_objects(
         out.push((id, Kind::Commit));
     }
     while let Some(id) = trees.pop() {
-        if !seen.insert(id) || bridge.has_object(id) {
+        if !seen.insert(id) || has(id) {
             continue;
         }
         let object = source.find_object(id).ctx("reading a tree from the clone")?;
@@ -73,7 +76,7 @@ fn missing_objects(
                 trees.push(oid);
             } else if entry.mode.is_commit() {
                 // A submodule's commit lives in the submodule's own repository.
-            } else if seen.insert(oid) && !bridge.has_object(oid) {
+            } else if seen.insert(oid) && !has(oid) {
                 out.push((oid, Kind::Blob));
             }
         }
@@ -104,30 +107,29 @@ fn entry_header(kind: Kind, size: usize) -> Vec<u8> {
 }
 
 /// Copies every object reachable from `tip` in the clone `source` that the store's git repository at `git_dir`
-/// lacks, as one pack installed by `git index-pack` on the store's repository. `git_config` is passed to that git as
-/// `-c` settings. Returns how many objects were copied.
+/// lacks, as one pack installed by `git index-pack` on the store's repository (`trust` is `missing_objects`'s). Returns
+/// how many objects were copied.
 pub(crate) fn copy_reachable(
     source: &gix::Repository,
     git_dir: &Path,
     tip: gix::ObjectId,
-    git_config: &[&str],
+    trust: bool,
 ) -> Result<usize> {
     let bridge = gix::open_opts(git_dir, gix::open::Options::isolated()).ctx("opening the store's git repository")?;
-    let objects = missing_objects(source, &bridge, tip)?;
+    let objects = missing_objects(source, &bridge, tip, trust)?;
     if objects.is_empty() {
         return Ok(0);
     }
     let mut cmd = git_cmd::command(git_dir)?;
-    for setting in git_config {
-        cmd.arg("-c").arg(setting);
-    }
     cmd.args(["index-pack", "--stdin"]);
     cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn().map_err(Error::io("running git index-pack"))?;
-    let stdin = child.stdin.take().expect("piped stdin");
-    let written = write_pack(source, &objects, std::io::BufWriter::new(stdin));
-    let out = child.wait_with_output().map_err(Error::io("running git index-pack"))?;
-    written?;
+    let out = crate::fault::journal_git(git_dir, || {
+        let mut child = cmd.spawn().map_err(Error::io("running git index-pack"))?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let written = write_pack(source, &objects, std::io::BufWriter::new(stdin));
+        let out = child.wait_with_output().map_err(Error::io("running git index-pack"))?;
+        written.map(|()| out)
+    })?;
     if !out.status.success() {
         return Err(engine("installing the copied objects", String::from_utf8_lossy(&out.stderr).trim()));
     }
