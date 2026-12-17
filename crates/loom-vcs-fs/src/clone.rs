@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
-use crate::wc::manifest::{Lister, Manifest, Verification};
+use crate::manifest::{Lister, Manifest, Verification};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {

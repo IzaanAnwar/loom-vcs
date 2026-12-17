@@ -37,6 +37,7 @@ Early development. Spikes and the core library are being built; nothing here is 
 | `crates/loom-vcs-core` | The library: store, changes, operation log, working copies, git import and export, publishing |
 | `crates/loom-vcs` | The `loom-vcs` command line and the local daemon that owns each store |
 | `crates/loom-vcs-shim` | The `git` shim and the read-only git view |
+| `crates/loom-vcs-fs` | File-system primitives for working copies: clone ladders per platform, seed manifests that verify clones; no engine dependency |
 | `crates/loom-vcs-fixtures` | Test fixtures: scratch git repos and local bare remotes |
 | `crates/loom-vcs-fakehub` | A fake GitHub on loopback for automated tests: pull requests, landing styles, retargeting |
 

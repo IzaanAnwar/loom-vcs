@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/loom-vcs-core", "crates/loom-vcs", "crates/loom-vcs-shim", "crates/loom-vcs-fixtures", "crates/loom-vcs-fakehub"]
+members = ["crates/loom-vcs-core", "crates/loom-vcs", "crates/loom-vcs-shim", "crates/loom-vcs-fixtures", "crates/loom-vcs-fakehub", "crates/loom-vcs-fs"]
 
 [workspace.package]
 version = "0.1.0"

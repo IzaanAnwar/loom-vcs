@@ -162,14 +162,7 @@ fn list_portable(dir: &Path) -> Result<Vec<Entry>> {
             Kind::Symlink => link.as_ref().map_or(0, |l| l.len() as u64),
             _ => meta.len(),
         };
-        out.push(Entry {
-            name: os_bytes(&entry.file_name()),
-            kind,
-            size,
-            mode: mode_of(&meta),
-            link,
-            sample: None,
-        });
+        out.push(Entry { name: os_bytes(&entry.file_name()), kind, size, mode: mode_of(&meta), link, sample: None });
     }
     Ok(out)
 }
@@ -529,9 +522,8 @@ mod bulk {
         let mut out = vec![];
         loop {
             // SAFETY: `fd` is an open directory, `attrs` a valid attrlist and `buf` writable for its length.
-            let n = unsafe {
-                libc::getattrlistbulk(fd, (&raw mut attrs).cast(), buf.as_mut_ptr().cast(), buf.len(), 0)
-            };
+            let n =
+                unsafe { libc::getattrlistbulk(fd, (&raw mut attrs).cast(), buf.as_mut_ptr().cast(), buf.len(), 0) };
             if n < 0 {
                 return Err(Error::io(format!("getattrlistbulk {}", dir.display()))(std::io::Error::last_os_error()));
             }
