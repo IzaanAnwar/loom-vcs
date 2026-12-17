@@ -1,7 +1,8 @@
-//! Kill points for crash tests. With the `test-fault` feature, a process whose `LOOM_VCS_KILL_AT` names a point
-//! aborts there, as a power cut or `kill -9` would stop it, and one whose `LOOM_VCS_PAUSE_AT` names it waits there for
-//! a line on its standard input, so a test decides what another process does in between. Without the feature every
-//! point compiles to nothing.
+//! Kill points and the flush journal for crash tests. With the `test-fault` feature, a process whose
+//! `LOOM_VCS_KILL_AT` names a point aborts there, as a power cut or `kill -9` would stop it; one whose
+//! `LOOM_VCS_PAUSE_AT` names it waits there for a line on its standard input, so a test decides what another process
+//! does in between; and every flush the store makes is appended to the file `LOOM_VCS_FLUSH_LOG` names, so a test can
+//! drop whatever a power cut would lose. Without the feature every point and journal entry compiles to nothing.
 
 /// What a killed process prints just before it aborts, followed by the point's name, so a test can tell a kill at
 /// the named point from any other way of dying.
@@ -62,4 +63,35 @@ pub(crate) fn note_git_call(call: impl FnOnce() -> String) {
     });
     #[cfg(not(feature = "test-fault"))]
     let _ = call;
+}
+
+/// What a flush made durable, for the power-cut model of crash tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flushed {
+    /// A file's contents reached the device's queue.
+    File,
+    /// A directory's entries reached the device's queue.
+    Dir,
+    /// Everything queued before this point is on stable storage.
+    Barrier,
+}
+
+/// Appends one flush to the journal, when a crash test asked for one.
+#[inline]
+pub fn journal_flush(kind: Flushed, path: &std::path::Path) {
+    #[cfg(feature = "test-fault")]
+    if let Some(log) = std::env::var_os("LOOM_VCS_FLUSH_LOG") {
+        use std::io::Write as _;
+        let tag = match kind {
+            Flushed::File => "file",
+            Flushed::Dir => "dir",
+            Flushed::Barrier => "barrier",
+        };
+        let line = format!("{tag}\t{}\n", path.display());
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+    #[cfg(not(feature = "test-fault"))]
+    let _ = (kind, path);
 }
