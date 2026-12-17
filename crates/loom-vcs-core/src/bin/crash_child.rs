@@ -6,13 +6,16 @@
 //!   write-snapshot <f> <text> write a file into the working copy, then snapshot
 //!   describe <text>           describe the working copy's change
 //!   add                       make the working copy, on the root commit
+//!   init                      make the store (which must not exist yet) instead of opening it
 //!   fold                      fold the store's keep refs into its archive chain
+//!   maintain                  fold past the bound and pack loose objects
+//!   bundle-import <file>      import the changes of a bundle
 //!   import <git> <ref> <bm>   import a ref from a git repository as bookmark <bm>
 //!   rebase <change> <commit>  rebase a change (and its descendants) onto a commit
 
 use std::path::Path;
 
-use loom_vcs_core::engine::{Identity, Provenance, Repo, Rev, StoreOptions};
+use loom_vcs_core::engine::{BackendKind, Identity, Provenance, Repo, Rev, StoreOptions};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -26,6 +29,13 @@ fn main() {
         id_seed: None,
         keep: Default::default(),
     };
+    if action == "init" {
+        if let Err(e) = Repo::init(Path::new(store), BackendKind::Git, &opts) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let store = Repo::open(Path::new(store), &opts).expect("opening the store");
     let prov: Provenance = [("loom.via".to_string(), "crash-child".to_string())].into();
     let wc_path = Path::new(wc_path);
@@ -38,6 +48,8 @@ fn main() {
         ("describe", [text]) => store.describe(wc, text, &prov).map(|_| ()),
         ("add", []) => store.add_working_copy(wc, wc_path, None, &prov).map(|_| ()),
         ("fold", []) => store.fold_keep_refs().map(|_| ()),
+        ("maintain", []) => store.maintain().map(|_| ()),
+        ("bundle-import", [file]) => store.bundle_import(Path::new(file), &prov).map(|_| ()),
         ("import", [git, git_ref, bookmark]) => {
             store.import_git_ref(Path::new(git), git_ref, bookmark, &prov).map(|_| ())
         }

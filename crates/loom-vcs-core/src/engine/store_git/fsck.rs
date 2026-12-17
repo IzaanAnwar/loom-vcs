@@ -50,7 +50,6 @@ pub(crate) fn fsck(store: &GitStore, depth: FsckDepth) -> Result<FsckReport> {
     let mut seen: HashSet<OperationId> = HashSet::new();
     let mut queue: Vec<OperationId> = heads;
     let mut commits = BTreeSet::new();
-    let mut newest_view = None;
     while let Some(id) = queue.pop() {
         if seen.len() >= limit || !seen.insert(id.clone()) {
             continue;
@@ -67,11 +66,14 @@ pub(crate) fn fsck(store: &GitStore, depth: FsckDepth) -> Result<FsckReport> {
         };
         report.operations += 1;
         match block_on(op_store.read_view(&op.view_id)) {
-            Ok(view) => {
-                commits_of(&view, &mut commits);
-                newest_view.get_or_insert(view);
-            }
+            Ok(view) => commits_of(&view, &mut commits),
             Err(e) => report.problems.push(format!("the view of operation {} does not load: {e}", id.hex())),
+        }
+        // Commits only an operation's predecessor map names (rewritten twice within one transaction) are still
+        // needed to rebuild the index and walk a change's evolution.
+        for (new, old) in op.commit_predecessors.iter().flatten() {
+            commits.insert(new.clone());
+            commits.extend(old.iter().cloned());
         }
         queue.extend(op.parents.iter().cloned());
     }
@@ -97,7 +99,8 @@ pub(crate) fn fsck(store: &GitStore, depth: FsckDepth) -> Result<FsckReport> {
     }
     if depth != FsckDepth::Sample {
         let out = git_cmd::command(&store.git_dir)?
-            .args(["fsck", "--connectivity-only", "--no-dangling", "--no-progress"])
+            // Full verification reads every object, so a damaged blob whose file still exists is found too.
+            .args(["fsck", "--no-dangling", "--no-progress"])
             .output()
             .map_err(crate::Error::io("running git fsck"))?;
         if !out.status.success() {
@@ -105,9 +108,11 @@ pub(crate) fn fsck(store: &GitStore, depth: FsckDepth) -> Result<FsckReport> {
         }
         if let Ok(buf) = std::fs::read(store.provenance.path()) {
             let scanned = provenance::scan(&buf);
+            let recovered = store.provenance.recovered_ranges(&store.root.join(super::TORN_DIR));
             for range in scanned.torn {
-                // A torn tail is the expected trace of a crash mid-append; damage elsewhere is a problem.
-                if range.end != buf.len() {
+                // A torn tail is the expected trace of a crash mid-append, and a tail recovery already set aside stays
+                // the same bytes after later appends; damage anywhere else is a problem.
+                if range.end != buf.len() && !recovered.contains(&range) {
                     report.problems.push(format!("provenance.log bytes {}..{} are damaged", range.start, range.end));
                 }
             }

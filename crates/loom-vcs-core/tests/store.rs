@@ -271,3 +271,177 @@ fn a_lost_backend_metadata_table_is_rebuilt_from_the_commits() {
     store.snapshot("w", &wc, &p).unwrap();
     assert_eq!(store.read_file(&Rev::WorkingCopy("w"), "f.txt").unwrap().unwrap(), b"2\n");
 }
+
+/// The parent file a jj metadata table file names, if any (the header is a little-endian length, then the name).
+fn table_parent(file: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(file).unwrap();
+    let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    (len > 0).then(|| String::from_utf8(bytes[4..4 + len].to_vec()).unwrap())
+}
+
+#[test]
+fn a_metadata_table_whose_older_file_was_lost_is_rebuilt_from_the_commits() {
+    // A power cut can keep the newest table file of a chain and lose an older one it names.
+    let env = Env::new(BackendKind::Git);
+    let p = prov("a");
+    let extra = env.store.root().join("repo/store/extra");
+    let mut tip = env.store.root_commit_id();
+    let mut last = None;
+    let mut parent = None;
+    for i in 0..20 {
+        let c = env.store.write_change(&Rev::Commit(&tip), &[("f", Some(format!("{i}").as_bytes()))], "c", &p).unwrap();
+        tip = c.commit_id.clone();
+        last = Some(c);
+        let heads: Vec<_> = std::fs::read_dir(extra.join("heads")).unwrap().flatten().collect();
+        if let [head] = heads.as_slice() {
+            parent = table_parent(&extra.join(head.file_name()));
+        }
+        if parent.is_some() {
+            break;
+        }
+    }
+    let parent = parent.expect("a chain of two table files");
+    std::fs::remove_file(extra.join(&parent)).unwrap();
+
+    let store = env.reopen();
+    assert!(env.store.root().join("torn/extra-heads").read_dir().unwrap().count() > 0, "set aside, not deleted");
+    let last = last.unwrap();
+    assert_eq!(store.show(&Rev::Change(&last.change_id)).unwrap(), last);
+    assert_consistent(&store);
+}
+
+#[test]
+fn a_full_check_reads_every_object_and_finds_a_damaged_blob() {
+    let env = Env::new(BackendKind::Git);
+    let content = b"content that will be damaged\n";
+    env.store
+        .write_change(&Rev::Commit(&env.store.root_commit_id()), &[("f", Some(content))], "c", &prov("a"))
+        .unwrap();
+    assert_consistent(&env.store);
+    let out = std::process::Command::new("git")
+        .args(["hash-object", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            child.stdin.take().unwrap().write_all(content)?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    let blob = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let path = env.store.git_dir().join("objects").join(&blob[..2]).join(&blob[2..]);
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&path, perms).unwrap();
+    // Still a file at the object's path, so connectivity alone would pass.
+    std::fs::write(&path, b"not a zlib stream").unwrap();
+    let report = env.store.fsck(FsckDepth::Full).unwrap();
+    assert!(!report.problems.is_empty(), "the damaged blob is found");
+}
+
+#[test]
+fn reindexing_rebuilds_the_index_before_it_returns() {
+    let env = Env::new(BackendKind::Git);
+    env.store.write_change(&Rev::Commit(&env.store.root_commit_id()), &[("f", Some(b"x"))], "c", &prov("a")).unwrap();
+    let links = env.store.root().join("repo/index/op_links");
+    let count = || std::fs::read_dir(&links).unwrap().count();
+    assert!(count() > 0);
+    let report = env.store.fsck(FsckDepth::Reindex).unwrap();
+    assert!(report.problems.is_empty(), "{report:?}");
+    assert!(count() > 0, "rebuilt, not left for the next caller");
+}
+
+#[test]
+fn recovery_folds_a_store_past_its_bound_counting_packed_keep_refs() {
+    let env = env_with(KeepPolicy { max_keep_refs: 3, check_every: 1000 });
+    let p = prov("a");
+    let mut tip = env.store.root_commit_id();
+    for i in 0..5 {
+        tip = env
+            .store
+            .write_change(&Rev::Commit(&tip), &[("f", Some(format!("{i}").as_bytes()))], "c", &p)
+            .unwrap()
+            .commit_id;
+    }
+    let packed = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(env.store.git_dir())
+        .args(["pack-refs", "--all"])
+        .status()
+        .unwrap();
+    assert!(packed.success());
+    assert!(env.store.keep_ref_count().unwrap() > 3);
+    let opts = StoreOptions { keep: KeepPolicy { max_keep_refs: 3, check_every: 1000 }, ..opts(0) };
+    let store = Repo::open(env.store.root(), &opts).unwrap();
+    let report = store.recover().unwrap();
+    assert!(report.folded > 3, "{report:?}");
+    assert_eq!(store.keep_ref_count().unwrap(), 0);
+    assert_consistent(&store);
+}
+
+#[test]
+fn each_process_checks_the_bound_on_its_first_operation() {
+    // Short-lived callers never reach `check_every` operations; each one's first operation checks.
+    let policy = KeepPolicy { max_keep_refs: 3, check_every: 1000 };
+    let env = env_with(policy);
+    let p = prov("a");
+    let mut tip = env.store.root_commit_id();
+    for i in 0..5 {
+        tip = env
+            .store
+            .write_change(&Rev::Commit(&tip), &[("f", Some(format!("{i}").as_bytes()))], "c", &p)
+            .unwrap()
+            .commit_id;
+    }
+    assert!(env.store.keep_ref_count().unwrap() > 3);
+    let store = Repo::open(env.store.root(), &StoreOptions { keep: policy, ..opts(0) }).unwrap();
+    store.write_change(&Rev::Commit(&tip), &[("g", Some(b"y"))], "d", &p).unwrap();
+    assert_eq!(store.keep_ref_count().unwrap(), 0, "the next process's first operation folded");
+    assert_consistent(&store);
+}
+
+#[test]
+fn a_recovered_provenance_tail_stays_recognized_after_later_appends() {
+    let env = Env::new(BackendKind::Git);
+    let p = prov("a");
+    let c = env.store.write_change(&Rev::Commit(&env.store.root_commit_id()), &[("f", Some(b"x"))], "c", &p).unwrap();
+    let root = env.store.root().to_path_buf();
+    let log = root.join("provenance.log");
+    let start = std::fs::metadata(&log).unwrap().len();
+    let torn = b"LVP1\x40\x00\x00\x00torn";
+    {
+        use std::io::Write as _;
+        std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(torn).unwrap();
+    }
+    // An earlier recovery died part way through copying the tail.
+    let copy = root.join("torn").join(format!("provenance.log.{start}"));
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::write(&copy, &torn[..3]).unwrap();
+
+    let store = env.reopen();
+    store.recover().unwrap();
+    assert_eq!(std::fs::read(&copy).unwrap(), torn, "the copy holds the whole tail");
+    store.write_change(&Rev::Commit(&c.commit_id), &[("g", Some(b"y"))], "d", &p).unwrap();
+    assert_consistent(&store);
+}
+
+#[test]
+fn a_store_whose_engine_points_outside_its_own_git_repository_is_refused() {
+    let env = Env::new(BackendKind::Git);
+    let original = env.store.root().to_path_buf();
+    let copy = env.dir.path().join("copy");
+    let cp = std::process::Command::new("cp").arg("-R").arg(&original).arg(&copy).status().unwrap();
+    assert!(cp.success());
+    // A copy opens on its own git repository.
+    let copied = Repo::open(&copy, &opts(0)).unwrap();
+    copied.write_change(&Rev::Commit(&copied.root_commit_id()), &[("f", Some(b"x"))], "c", &prov("a")).unwrap();
+    assert!(!env.store.git_dir().join("refs/jj").exists(), "the original's git repository is untouched");
+    drop(copied);
+    // Redirected, it is refused before anything is written.
+    let target = copy.join("repo/store/git_target");
+    std::fs::write(&target, original.join("bridge").display().to_string()).unwrap();
+    let err = Repo::open(&copy, &opts(0)).err().expect("refused").to_string();
+    assert!(err.contains("not at its own git repository"), "{err}");
+}

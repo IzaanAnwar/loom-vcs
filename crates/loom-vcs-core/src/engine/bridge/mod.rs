@@ -153,19 +153,32 @@ impl Repo {
             StoreImpl::Native(native) => native.bundle_import(bundle_path)?,
             StoreImpl::Git(store) => {
                 let git_dir = store.git_dir();
+                let before = store.packs_before();
+                // Kept as a pack, never unpacked into loose objects, so the pack and its index are all there is to
+                // flush with the operation that makes these commits visible.
                 git_cmd::run(
                     git_dir,
-                    ["fetch", "--quiet", "--no-tags"].iter().map(std::ffi::OsStr::new).chain([
-                        bundle_path.as_os_str(),
-                        std::ffi::OsStr::new("+refs/loom/bundle/*:refs/loom/bundle-in/*"),
-                    ]),
+                    ["-c", "fetch.unpackLimit=1", "-c", "transfer.unpackLimit=1", "fetch", "--quiet", "--no-tags"]
+                        .iter()
+                        .map(std::ffi::OsStr::new)
+                        .chain([
+                            bundle_path.as_os_str(),
+                            std::ffi::OsStr::new("+refs/loom/bundle/*:refs/loom/bundle-in/*"),
+                        ]),
                 )?;
+                store.wrote_packs(&before);
                 let out = git_cmd::run(git_dir, ["bundle", "list-heads", &bundle_path.display().to_string()])?;
-                let ids: Vec<CommitId> = String::from_utf8_lossy(&out.stdout)
+                let heads: Vec<(CommitId, String)> = String::from_utf8_lossy(&out.stdout)
                     .lines()
-                    .filter_map(|l| l.split_whitespace().next())
-                    .filter_map(CommitId::try_from_hex)
+                    .filter_map(|l| l.split_once(' '))
+                    .filter_map(|(id, name)| Some((CommitId::try_from_hex(id)?, name.to_string())))
                     .collect();
+                for (_, name) in &heads {
+                    if let Some(hex) = name.strip_prefix("refs/loom/bundle/") {
+                        store.wrote_ref(&format!("refs/loom/bundle-in/{hex}"));
+                    }
+                }
+                let ids: Vec<CommitId> = heads.into_iter().map(|(id, _)| id).collect();
                 store.git_backend().import_head_commits(ids.iter()).ctx("recording the bundle's commits")?;
                 ids
             }
