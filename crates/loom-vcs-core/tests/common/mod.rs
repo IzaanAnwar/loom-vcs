@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+#[cfg(feature = "test-fault")]
+pub mod power;
+
 use std::path::{Path, PathBuf};
 
 use loom_vcs_core::engine::{BackendKind, Identity, Provenance, Repo, StoreOptions};
