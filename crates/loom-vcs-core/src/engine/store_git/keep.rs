@@ -11,11 +11,12 @@
 //! chain's ref moves (compare and swap) and is flushed; only then are the folded keep refs deleted. A crash between
 //! the last two steps leaves commits both in the chain and under keep refs, which the next fold folds again.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use gix::objs::Write as _;
 
-use super::durable::{self, Pending};
+use super::op_heads::Flush as _;
+use super::{GitStore, durable};
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
 use crate::git_cmd;
@@ -48,30 +49,16 @@ pub struct FoldReport {
     pub archive_commits: usize,
 }
 
-fn hardened(git_dir: &Path, args: &[&str]) -> Result<String> {
+fn hardened(git_dir: &Path, args: &[&str], stdin: &[u8]) -> Result<String> {
     let mut all = vec!["-c", "core.fsync=reference,loose-object", "-c", "core.fsyncMethod=fsync"];
     all.extend_from_slice(args);
-    let out = git_cmd::run(git_dir, all)?;
+    let out = git_cmd::run_with_input(git_dir, all, stdin)?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-fn hardened_stdin(git_dir: &Path, args: &[&str], stdin: &[u8]) -> Result<()> {
-    use std::io::Write as _;
-    let mut cmd = git_cmd::command(git_dir)?;
-    cmd.args(["-c", "core.fsync=reference,loose-object", "-c", "core.fsyncMethod=fsync"]).args(args);
-    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn().map_err(Error::io("running git"))?;
-    child.stdin.take().expect("piped stdin").write_all(stdin).map_err(Error::io("writing to git"))?;
-    let out = child.wait_with_output().map_err(Error::io("running git"))?;
-    if !out.status.success() {
-        return Err(Error::Engine { context: "git".into(), message: String::from_utf8_lossy(&out.stderr).into() });
-    }
-    Ok(())
 }
 
 /// Keep refs, as (commit id, ref name), loose and packed.
 pub(crate) fn keep_refs(git_dir: &Path) -> Result<Vec<(String, String)>> {
-    let out = hardened(git_dir, &["for-each-ref", "--format=%(objectname) %(refname)", KEEP_PREFIX])?;
+    let out = hardened(git_dir, &["for-each-ref", "--format=%(objectname) %(refname)", KEEP_PREFIX], b"")?;
     Ok(out.lines().filter_map(|l| l.split_once(' ')).map(|(id, name)| (id.to_string(), name.to_string())).collect())
 }
 
@@ -89,13 +76,10 @@ pub(crate) fn kept_head(git_dir: &Path) -> Result<Option<String>> {
     Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
 }
 
-fn loose_path(git_dir: &Path, hex: &str) -> PathBuf {
-    git_dir.join("objects").join(&hex[..2]).join(&hex[2..])
-}
-
 /// Folds every keep ref into the archive chain. `when` is the committer time of the archive commits (seconds since
 /// the epoch and offset in minutes), from the store's clock.
-pub(crate) fn fold(git_dir: &Path, when: (i64, i32)) -> Result<FoldReport> {
+pub(super) fn fold(store: &GitStore, when: (i64, i32)) -> Result<FoldReport> {
+    let git_dir = store.git_dir.as_path();
     let lock_path = git_dir.join("loom-fold.lock");
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -115,10 +99,10 @@ pub(crate) fn fold(git_dir: &Path, when: (i64, i32)) -> Result<FoldReport> {
     let old_head = kept_head(git_dir)?;
 
     let repo = gix::open_opts(git_dir, gix::open::Options::isolated()).ctx("opening the bridge")?;
-    let pending = Pending::default();
+    let pending = &store.pending;
     let empty = repo.write_buf(gix::objs::Kind::Tree, b"").ctx("writing the empty tree")?;
     debug_assert_eq!(empty.to_hex().to_string(), EMPTY_TREE);
-    pending.file(loose_path(git_dir, EMPTY_TREE));
+    pending.object(git_dir, EMPTY_TREE);
     let (secs, offset_minutes) = when;
     let sign = if offset_minutes < 0 { '-' } else { '+' };
     let tz = format!("{sign}{:02}{:02}", offset_minutes.abs() / 60, offset_minutes.abs() % 60);
@@ -139,20 +123,18 @@ pub(crate) fn fold(git_dir: &Path, when: (i64, i32)) -> Result<FoldReport> {
         ));
         let id = repo.write_buf(gix::objs::Kind::Commit, raw.as_bytes()).ctx("writing an archive commit")?;
         let hex = id.to_hex().to_string();
-        pending.file(loose_path(git_dir, &hex));
-        pending.dir(git_dir.join("objects"));
+        pending.object(git_dir, &hex);
         head = Some(hex);
         written += 1;
     }
     // A writer killed before its operation was published can leave keep refs whose objects were never flushed. An
-    // archive commit naming them would outlive them after a power cut, so every object is made durable first.
-    durable::sync_objects(git_dir)?;
-    pending.flush()?;
-    durable::barrier(git_dir)?;
+    // archive commit naming them would outlive them after a power cut, so they are made durable with it.
+    store.adopt(&ids)?;
+    store.durability.flush()?;
     kill_point("fold.objects.after");
 
     let new_head = head.expect("at least one archive commit");
-    hardened(git_dir, &["update-ref", KEPT_REF, &new_head, old_head.as_deref().unwrap_or(ZERO)])?;
+    hardened(git_dir, &["update-ref", KEPT_REF, &new_head, old_head.as_deref().unwrap_or(ZERO)], b"")?;
     // The first fold creates `refs/loom`, whose own entry in `refs` must be durable too.
     durable::sync_ref(git_dir, KEPT_REF)?;
     durable::barrier(git_dir)?;
@@ -162,10 +144,8 @@ pub(crate) fn fold(git_dir: &Path, when: (i64, i32)) -> Result<FoldReport> {
     for (id, name) in &refs {
         deletes.push_str(&format!("delete {name} {id}\n"));
     }
-    hardened_stdin(git_dir, &["update-ref", "--stdin"], deletes.as_bytes())?;
-    // git removes a ref directory once it is empty; then its parent holds the change.
-    let keep_dir = git_dir.join(KEEP_PREFIX);
-    durable::sync_dir(if keep_dir.is_dir() { &keep_dir } else { keep_dir.parent().unwrap_or(git_dir) })?;
+    hardened(git_dir, &["update-ref", "--stdin"], deletes.as_bytes())?;
+    durable::sync_dir(&git_dir.join(KEEP_PREFIX))?;
     if git_dir.join("packed-refs").exists() {
         durable::sync_file(&git_dir.join("packed-refs"))?;
         durable::sync_dir(git_dir)?;

@@ -445,3 +445,50 @@ fn a_store_whose_engine_points_outside_its_own_git_repository_is_refused() {
     let err = Repo::open(&copy, &opts(0)).err().expect("refused").to_string();
     assert!(err.contains("not at its own git repository"), "{err}");
 }
+
+#[test]
+fn a_change_whose_content_is_already_packed_publishes() {
+    // The store writes no loose object for it, so there may not even be a directory one would be in.
+    let env = Env::new(BackendKind::Git);
+    let source = loom_vcs_fixtures::git::Repo::init(&env.dir.path().join("clone"));
+    source.commit(&[("a.txt", "packed\n")], "first");
+    env.store.import_git_ref(&source.path, "refs/heads/main", "main", &prov("import")).unwrap();
+    let files: &[(&str, Option<&[u8]>)] = &[("b.txt", Some(b"packed\n"))];
+    let c = env.store.write_change(&Rev::Commit(&env.store.root_commit_id()), files, "c", &prov("a")).unwrap();
+    assert_eq!(env.reopen().read_file(&Rev::Commit(&c.commit_id), "b.txt").unwrap().unwrap(), b"packed\n");
+}
+
+#[test]
+fn history_that_breaks_gits_format_rules_is_not_reported_as_damage() {
+    let env = Env::new(BackendKind::Git);
+    let source = loom_vcs_fixtures::git::Repo::init(&env.dir.path().join("clone"));
+    source.commit(&[("a", "1\n")], "first");
+    let blob = source.out(&["rev-parse", "HEAD:a"]);
+    let raw_id: Vec<u8> = (0..20).map(|i| u8::from_str_radix(&blob[i * 2..i * 2 + 2], 16).unwrap()).collect();
+    let mut unsorted = vec![];
+    for name in ["z", "a"] {
+        unsorted.extend_from_slice(format!("100644 {name}\0").as_bytes());
+        unsorted.extend_from_slice(&raw_id);
+    }
+    let tree = source.git_stdin(&["hash-object", "-t", "tree", "-w", "--literally", "--stdin"], &unsorted);
+    let commit = format!(
+        "tree {tree}\nauthor A <a@example.com> 1700000000 +051800\ncommitter A <a@example.com> 1700000000 +0000\n\nold\n"
+    );
+    let commit = source.git_stdin(&["hash-object", "-t", "commit", "-w", "--literally", "--stdin"], commit.as_bytes());
+    source.git(&["update-ref", "refs/heads/old", &commit]);
+    env.store.import_git_ref(&source.path, "refs/heads/old", "old", &prov("import")).unwrap();
+    assert_eq!(env.store.read_file(&Rev::Bookmark("old"), "z").unwrap().unwrap(), b"1\n");
+    assert_consistent(&env.store);
+}
+
+#[test]
+fn only_the_owners_recovery_moves_a_lock_never_opening_the_store() {
+    let env = Env::new(BackendKind::Git);
+    let lock = env.store.git_dir().join("packed-refs.lock");
+    std::fs::write(&lock, "").unwrap();
+    std::fs::File::options().write(true).open(&lock).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+    let store = env.reopen();
+    assert!(lock.exists(), "it may belong to a git paused since before the machine slept");
+    assert_eq!(store.recover().unwrap().stale_locks, vec!["packed-refs.lock"]);
+    assert!(!lock.exists());
+}

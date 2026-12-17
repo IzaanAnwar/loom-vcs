@@ -47,21 +47,6 @@ impl LoomGitBackend {
         &self.inner
     }
 
-    fn loose_object(&self, hex: &str) -> PathBuf {
-        self.git_dir.join("objects").join(&hex[..2]).join(&hex[2..])
-    }
-
-    /// Records a written object for the next flush. An object that was already packed has no loose file; the flush
-    /// skips it.
-    fn wrote(&self, hex: &str) {
-        let path = self.loose_object(hex);
-        if let Some(fanout) = path.parent() {
-            // A new fan-out directory is itself an entry in objects/.
-            self.pending.dir(fanout.parent().unwrap_or(fanout).to_path_buf());
-        }
-        self.pending.file(path);
-    }
-
     /// The objects jj writes for a conflicted commit besides the commit: its synthetic root tree and what that tree
     /// holds directly (the README blob).
     fn wrote_conflict_objects(&self, id: &CommitId) -> BackendResult<()> {
@@ -69,11 +54,11 @@ impl LoomGitBackend {
         let oid = gix::ObjectId::try_from(id.as_bytes()).map_err(|e| other(e.to_string()))?;
         let commit = repo.find_commit(oid).map_err(|e| other(e.to_string()))?;
         let tree = commit.tree().map_err(|e| other(e.to_string()))?;
-        self.wrote(&tree.id.to_hex().to_string());
+        self.pending.object(&self.git_dir, &tree.id.to_hex().to_string());
         for entry in tree.iter() {
             let entry = entry.map_err(|e| other(e.to_string()))?;
             if entry.mode().is_blob() {
-                self.wrote(&entry.oid().to_hex().to_string());
+                self.pending.object(&self.git_dir, &entry.oid().to_hex().to_string());
             }
         }
         Ok(())
@@ -120,7 +105,7 @@ impl Backend for LoomGitBackend {
         contents: &mut (dyn AsyncRead + Send + Unpin),
     ) -> BackendResult<FileId> {
         let id = self.inner.write_file(path, contents).await?;
-        self.wrote(&id.hex());
+        self.pending.object(&self.git_dir, &id.hex());
         Ok(id)
     }
 
@@ -130,7 +115,7 @@ impl Backend for LoomGitBackend {
 
     async fn write_symlink(&self, path: &RepoPath, target: &str) -> BackendResult<SymlinkId> {
         let id = self.inner.write_symlink(path, target).await?;
-        self.wrote(&id.hex());
+        self.pending.object(&self.git_dir, &id.hex());
         Ok(id)
     }
 
@@ -152,7 +137,7 @@ impl Backend for LoomGitBackend {
 
     async fn write_tree(&self, path: &RepoPath, contents: &Tree) -> BackendResult<TreeId> {
         let id = self.inner.write_tree(path, contents).await?;
-        self.wrote(&id.hex());
+        self.pending.object(&self.git_dir, &id.hex());
         Ok(id)
     }
 
@@ -171,9 +156,9 @@ impl Backend for LoomGitBackend {
         let conflicted = !contents.root_tree.is_resolved();
         let empty_tree = contents.root_tree.iter().any(|id| id == self.inner.empty_tree_id());
         let (id, commit) = self.inner.write_commit(contents, sign_with).await?;
-        self.wrote(&id.hex());
+        self.pending.object(&self.git_dir, &id.hex());
         if empty_tree {
-            self.wrote(&self.inner.empty_tree_id().hex());
+            self.pending.object(&self.git_dir, &self.inner.empty_tree_id().hex());
         }
         if conflicted {
             self.wrote_conflict_objects(&id)?;
