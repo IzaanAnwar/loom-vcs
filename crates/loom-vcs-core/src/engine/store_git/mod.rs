@@ -398,6 +398,13 @@ impl GitStore {
         durable::track_new_packs(&self.git_dir, before, &self.pending);
     }
 
+    /// Flushes now what is waiting for the next operation's flush, for writes that must be durable before the
+    /// caller goes on, with or without an operation.
+    pub(crate) fn flush_pending(&self) -> Result<()> {
+        self.pending.flush()?;
+        durable::barrier(&self.git_dir)
+    }
+
     /// Records a ref the store set (its loose file, or `packed-refs`), with every directory up to `refs`, for the
     /// next operation's flush.
     pub(crate) fn wrote_ref(&self, name: &str) {
@@ -578,10 +585,12 @@ impl Store for GitStore {
             object_copy::copy_reachable(&repo, &self.git_dir, tip, &[])?;
             self.wrote_packs(&before);
             let tip_hex = tip.to_string();
-            let incoming = format!("refs/loom/incoming/{}", import.store_ref.trim_start_matches("refs/"));
-            if let Some(problem) = import_check::check_new_trees(&self.git_dir, &tip_hex, &incoming)? {
-                let refused = format!("refs/loom/refused/{}", import.store_ref.trim_start_matches("refs/"));
+            if let Some(problem) = import_check::check_new_trees(&self.git_dir, &tip_hex)? {
+                // One ref per refused commit, so a later refusal never leaves an earlier one unreachable.
+                let refused = format!("refs/loom/refused/{}/{tip_hex}", import.store_ref.trim_start_matches("refs/"));
                 git_cmd::run(&self.git_dir, ["update-ref", refused.as_str(), &tip_hex])?;
+                self.wrote_ref(&refused);
+                self.flush_pending()?;
                 return Err(Error::Refused(format!(
                     "{} (commit {tip_hex}) cannot be imported: {problem}. Its objects are kept in the store under {refused}",
                     import.source_ref

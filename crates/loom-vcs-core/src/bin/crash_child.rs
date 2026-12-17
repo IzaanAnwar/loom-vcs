@@ -10,6 +10,8 @@
 //!   fold                      fold the store's keep refs into its archive chain
 //!   maintain                  fold past the bound and pack loose objects
 //!   bundle-import <file>      import the changes of a bundle
+//!   fetch <remote> <url>      fetch every branch of a remote
+//!   push <remote> <url> <branch> <commit>  push a commit to a branch
 //!   import <git> <ref> <bm>   import a ref from a git repository as bookmark <bm>
 //!   rebase <change> <commit>  rebase a change (and its descendants) onto a commit
 
@@ -51,6 +53,10 @@ fn main() {
         ("fold", []) => store.fold_keep_refs().map(|_| ()),
         ("maintain", []) => store.maintain().map(|_| ()),
         ("bundle-import", [file]) => store.bundle_import(Path::new(file), &prov).map(|_| ()),
+        ("fetch", [remote, url]) => store.fetch(remote, url, &prov).map(|_| ()),
+        ("push", [remote, url, branch, commit]) => {
+            store.push(remote, url, branch, &Rev::Commit(commit), &[], &prov).map(|_| ())
+        }
         ("import", [git, git_ref, bookmark]) => {
             store.import_git_ref(Path::new(git), git_ref, bookmark, &prov).map(|_| ())
         }

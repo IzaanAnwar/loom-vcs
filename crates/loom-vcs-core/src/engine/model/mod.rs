@@ -146,6 +146,24 @@ pub(crate) fn block_on<F: std::future::Future>(f: F) -> F::Output {
     pollster::block_on(f)
 }
 
+/// Restacks the descendants of `roots` (commits this transaction rewrote) onto their new parents, each signed as
+/// `sign` decides from the commit it replaces.
+async fn restack(
+    mut_repo: &mut MutableRepo,
+    roots: Vec<CommitId>,
+    sign: impl Fn(&Commit) -> SignBehavior,
+) -> jj_lib::backend::BackendResult<()> {
+    mut_repo
+        .transform_descendants(roots, async |rewriter| {
+            if rewriter.parents_changed() {
+                let behavior = sign(rewriter.old_commit());
+                rewriter.rebase().await?.set_sign_behavior(behavior).write().await?;
+            }
+            Ok(())
+        })
+        .await
+}
+
 /// Writes a new commit and makes it visible, never reusing an existing commit id. A change rewritten back to an
 /// exact earlier state within the same second (agents revert edits fast) hashes to a commit that already exists,
 /// which jj refuses to record as new; the committer time moves forward a second at a time until the id is new.
@@ -204,7 +222,7 @@ impl Repo {
         let jj_store = jj_lib::store::Store::new(
             s.backend(),
             Signer::new(
-                opts.signer.clone().map(|f| Box::new(signing::LoomSigner(f)) as Box<dyn SigningBackend>),
+                opts.signer.clone().map(|f| Box::new(signing::LoomSigner::new(f)) as Box<dyn SigningBackend>),
                 vec![],
             ),
             settings.merge_options().ctx("reading merge options")?,
@@ -331,7 +349,15 @@ impl Repo {
     pub(in crate::engine) fn resolve(&self, repo: &ReadonlyRepo, rev: &Rev<'_>) -> Result<Commit> {
         let store = repo.store();
         let id = match rev {
-            Rev::Commit(hex) => CommitId::try_from_hex(hex).ok_or_else(|| Error::NotFound(format!("commit {hex}")))?,
+            Rev::Commit(hex) => {
+                let id = CommitId::try_from_hex(hex).ok_or_else(|| Error::NotFound(format!("commit {hex}")))?;
+                // The bridge also holds commits the engine never took in (a refused import keeps its objects); their
+                // trees may be ones jj cannot read, so only commits in the engine's history resolve.
+                if !block_on(repo.index().has_id(&id)).ctx("looking up a commit")? {
+                    return Err(Error::NotFound(format!("commit {hex} is not in this store's history")));
+                }
+                id
+            }
             Rev::Change(letters) => {
                 let change = ChangeId::try_from_reverse_hex(letters)
                     .ok_or_else(|| Error::NotFound(format!("change {letters}")))?;
@@ -668,6 +694,9 @@ impl Repo {
                 .set_sign_behavior(SignBehavior::Drop)
                 .detach();
             target = block_on(write_unique(t.repo_mut(), builder)).ctx("writing the snapshot")?;
+            // Descendants restacked onto a snapshot are not signed either: saving never waits on a signing key.
+            block_on(restack(t.repo_mut(), vec![current.id().clone()], |_| SignBehavior::Drop))
+                .ctx("restacking descendants")?;
         }
         if !nested.files.is_empty() {
             self.back_up_nested(&repo, &mut tx, name, &target, &nested)?;
@@ -834,9 +863,18 @@ impl Repo {
         }
         let repo = self.head()?;
         let commit = self.resolve(&repo, rev)?;
+        if commit.id() == repo.store().root_commit_id() {
+            return Err(Error::Refused("the root commit cannot be signed".into()));
+        }
         let mut tx = repo.start_transaction();
         let builder = block_on(tx.repo_mut().rewrite_commit(&commit)).set_sign_behavior(SignBehavior::Force).detach();
         let signed = block_on(write_unique(tx.repo_mut(), builder)).ctx("signing the commit")?;
+        // A descendant keeps exactly the signing it had, whoever wrote it: jj's own rule would re-sign only the
+        // person's commits and drop the signature of anyone else's.
+        let keep_signed = |c: &Commit| {
+            if c.store_commit().secure_sig.is_some() { SignBehavior::Force } else { SignBehavior::Drop }
+        };
+        block_on(restack(tx.repo_mut(), vec![commit.id().clone()], keep_signed)).ctx("restacking descendants")?;
         self.commit(tx, &format!("sign change {}", commit.change_id().reverse_hex()), provenance)?;
         self.info(&signed)
     }

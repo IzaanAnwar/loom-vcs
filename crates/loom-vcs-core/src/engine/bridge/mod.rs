@@ -162,6 +162,22 @@ impl Repo {
                         store.wrote_ref(&format!("refs/loom/bundle-in/{hex}"));
                     }
                 }
+                // The same check as any other import: a tip whose trees the engine cannot read never reaches it.
+                for (id, _) in &heads {
+                    let hex = id.hex();
+                    if let Some(problem) = crate::engine::store_git::import_check::check_new_trees(git_dir, &hex)? {
+                        let refused = format!("refs/loom/refused/bundle/{hex}");
+                        git_cmd::run(git_dir, ["update-ref", refused.as_str(), hex.as_str()])?;
+                        store.wrote_ref(&refused);
+                        store.flush_pending()?;
+                        let staged = format!("refs/loom/bundle-in/{hex}");
+                        git_cmd::run(git_dir, ["update-ref", "-d", staged.as_str(), hex.as_str()])?;
+                        return Err(Error::Refused(format!(
+                            "the bundle's commit {hex} cannot be imported: {problem}. Its objects are kept in the store \
+                             under {refused}"
+                        )));
+                    }
+                }
                 let ids: Vec<CommitId> = heads.into_iter().map(|(id, _)| id).collect();
                 store.git_backend().import_head_commits(ids.iter()).ctx("recording the bundle's commits")?;
                 ids
