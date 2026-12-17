@@ -17,6 +17,7 @@ use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::settings::SignBehavior;
 use jj_lib::transaction::UnpublishedOperation;
@@ -219,6 +220,30 @@ impl Repo {
             (None, Some(files)) => self.save_state(files, state),
             (None, None) => Ok(()),
         }
+    }
+
+    /// Refuses a change that is on no disk as it is now: the store put it together, and nobody could try it. Asked of
+    /// the copies that edit it or the change `new_change` started on it.
+    pub(in crate::engine) fn check_on_disk(&self, repo: &ReadonlyRepo, change: &Commit) -> Result<()> {
+        let mut behind = vec![];
+        for (name, id) in repo.view().wc_commit_ids() {
+            let edited = repo.store().get_commit(id).ctx("reading a working copy's change")?;
+            if id == change.id() || edited.parent_ids().contains(change.id()) {
+                let state = self.wc_state_path(name.as_str())?;
+                if self.files(&state, &state)?.current_tree().tree_ids() == edited.tree().tree_ids() {
+                    return Ok(());
+                }
+                behind.push(name.as_str());
+            }
+        }
+        if behind.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Refused(format!(
+            "The change has moved since the files of working copy {} were brought up to date, so nobody has tried it as \
+             it is now. Run `loom-vcs update` there, then push",
+            behind.join(", ")
+        )))
     }
 
     /// Makes the state durable, after the files it names and before anything that relies on it is removed. Nothing else

@@ -26,7 +26,7 @@ pub(crate) mod op_heads;
 mod op_store;
 pub(crate) mod provenance;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -350,8 +350,21 @@ impl GitStore {
         durable::barrier(&self.git_dir)
     }
 
-    pub(crate) fn has_ref(&self, name: &str) -> Result<bool> {
-        Ok(!git_cmd::run(&self.git_dir, ["for-each-ref", "--count=1", name])?.stdout.is_empty())
+    /// Removes a ref that only records something.
+    pub(crate) fn drop_ref(&self, name: &str) -> Result<()> {
+        git_cmd::run(&self.git_dir, ["update-ref", "-d", name])?;
+        durable::sync_dir(self.git_dir.join(name).parent().expect("a directory above"))?;
+        durable::barrier(&self.git_dir)
+    }
+
+    /// The commits of the refs under `prefix`, by the rest of their names.
+    pub(crate) fn refs(&self, prefix: &str) -> Result<BTreeMap<String, CommitId>> {
+        let out = git_cmd::run(&self.git_dir, ["for-each-ref", "--format=%(objectname) %(refname)", prefix])?;
+        let entry = |line: &str| {
+            let (id, name) = line.split_once(' ')?;
+            Some((name.strip_prefix(prefix)?.to_string(), CommitId::try_from_hex(id)?))
+        };
+        Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(entry).collect())
     }
 
     /// Whether this store wrote the commit: who wrote it is recorded then, and by nothing else. A rewrite another store

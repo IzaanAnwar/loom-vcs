@@ -1151,13 +1151,63 @@ fn a_push_killed_before_it_is_sent_gives_no_right_to_what_a_teammate_puts_there(
         let next = store.describe("w", "work, edited since", &p).unwrap();
         let pushed = store.push("origin", &r.url(), "work", &Rev::Commit(&next.commit_id), &[], &p);
         if teammate_takes_the_name {
-            assert!(pushed.unwrap_err().to_string().contains("did not write"));
+            assert!(pushed.unwrap_err().to_string().contains("someone else put there"));
             assert_eq!(r.remote_branch("work"), Some(theirs));
         } else {
             pushed.unwrap();
             assert_eq!(r.remote_branch("work"), Some(next.commit_id));
         }
     }
+}
+
+#[test]
+fn a_push_killed_before_it_is_sent_leaves_what_this_store_pushed_before_its_own() {
+    let r = Remote::new();
+    let p = prov("a");
+    let (_, change) = change_to_push(&r);
+    r.env.store.push("origin", &r.url(), "work", &Rev::Commit(&change.commit_id), &[], &p).unwrap();
+    let never = r.env.store.describe("w", "work v2", &p).unwrap();
+    push_killed(&r, "push.intended", Cut::Kill, &never.commit_id);
+    assert_eq!(r.remote_branch("work"), Some(change.commit_id));
+    let store = r.env.reopen();
+    let next = store.describe("w", "work v3", &p).unwrap();
+    store.push("origin", &r.url(), "work", &Rev::Commit(&next.commit_id), &[], &p).unwrap();
+    assert_eq!(r.remote_branch("work"), Some(next.commit_id));
+}
+
+#[test]
+fn a_push_killed_after_it_landed_is_still_this_stores_own_when_the_next_one_is_killed_too() {
+    let r = Remote::new();
+    let p = prov("a");
+    let (_, landed) = change_to_push(&r);
+    push_killed(&r, "push.sent", Cut::Kill, &landed.commit_id);
+    let never = r.env.store.describe("w", "work v2", &p).unwrap();
+    push_killed(&r, "push.intended", Cut::Kill, &never.commit_id);
+    assert_eq!(r.remote_branch("work"), Some(landed.commit_id));
+    let store = r.env.reopen();
+    let next = store.describe("w", "work v3", &p).unwrap();
+    store.push("origin", &r.url(), "work", &Rev::Commit(&next.commit_id), &[], &p).unwrap();
+    assert_eq!(r.remote_branch("work"), Some(next.commit_id));
+}
+
+#[test]
+fn a_commit_a_teammate_puts_on_the_branch_during_the_push_of_the_same_one_is_theirs() {
+    let r = Remote::new();
+    let p = prov("a");
+    let (_, change) = change_to_push(&r);
+    r.env.store.push("origin", &r.url(), "preview", &Rev::Commit(&change.commit_id), &[], &p).unwrap();
+    let action = ["push", "origin", &r.url(), "work", &change.commit_id];
+    let mut push = Other::paused(&r.env, "other", &r.env.wc_path("other"), &action, "push.intended", None);
+    r.teammate.git(&["fetch", "--quiet", "origin"]);
+    r.teammate.git(&["push", "--quiet", "origin", "origin/preview:refs/heads/work"]);
+    push.go_on();
+    let (status, said) = push.end();
+    assert!(status.success(), "it is there: {said}");
+    let store = r.env.reopen();
+    let next = store.describe("w", "work v2", &p).unwrap();
+    let pushed = store.push("origin", &r.url(), "work", &Rev::Commit(&next.commit_id), &[], &p);
+    assert!(pushed.unwrap_err().to_string().contains("someone else put there"));
+    assert_eq!(r.remote_branch("work"), Some(change.commit_id));
 }
 
 #[test]

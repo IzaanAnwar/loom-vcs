@@ -4,12 +4,15 @@
 //!
 //! 1. The branch is not there: it is created.
 //! 2. The commit contains the branch's head: it is sent, whoever made the branch.
-//! 3. Anything else drops commits from the branch. That is allowed only when this store wrote every one of them, and
-//!    has recorded that it pushes this branch of this remote. The old head is kept.
+//! 3. Anything else drops commits from the branch. That is allowed only when the head is the one this store last put
+//!    there, and this store wrote every commit that goes: whatever someone else pushed in between is never dropped. The
+//!    old head is kept.
 //!
-//! The record is made before anything is sent, so it may stand for a push that never left. It protects nobody's work;
-//! that a dropped commit is this store's own does. A branch that holds only this store's commits can therefore still be
-//! moved after someone deleted it and made it again, or after another repository took over the remote's address.
+//! For each branch of each remote address the store records, as refs under `refs/loom/pushes/<remote>/<branch>/`:
+//!
+//! - `sent`: the last head it knows it put there.
+//! - `sending`: what it was about to send. It is found to have landed, after a crash, by being the head.
+//! - `theirs`: the last head someone else put there and this store built on, which may be a commit this store wrote.
 //!
 //! Protected branches are refused before any network call, and a remote branch is never deleted. A fetch never drops a
 //! tracking ref, and a branch it cannot take in is kept under `refs/loom/refused/` and reported, without holding up the
@@ -73,9 +76,9 @@ impl Remote<'_> {
         format!("refs/remotes/{}/{branch}", self.name).into()
     }
 
-    /// The record that this store pushes `branch`.
+    /// What this store recorded of its pushes to `branch` is under this.
     fn pushes(&self, branch: &str) -> String {
-        format!("refs/loom/pushes/{}/{}", key(self.address.as_bytes()), key(branch.as_bytes()))
+        format!("refs/loom/pushes/{}/{}/", key(self.address.as_bytes()), key(branch.as_bytes()))
     }
 
     /// git repeats the address in its messages, which end up in logs and in front of people.
@@ -113,12 +116,14 @@ fn valid_branch(name: &str) -> Result<()> {
     if ok { Ok(()) } else { Err(Error::Refused(format!("{name:?} is not a branch name loom vcs pushes"))) }
 }
 
-/// Whether a URL holds what only its owner may know: anything but a plain user name of an ssh login.
+/// Whether a URL may hold what only its owner may know: a login other than a plain user name of ssh, a query or a
+/// fragment.
 fn carries_credentials(url: &str) -> bool {
     let (scheme, rest) = url.split_once("://").unwrap_or(("ssh", url));
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let login = authority.rsplit_once('@').map(|(login, _)| login);
-    login.is_some_and(|login| !scheme.contains("ssh") || login.contains(':')) || (scheme != "ssh" && rest.contains('?'))
+    login.is_some_and(|login| !scheme.contains("ssh") || login.contains(':'))
+        || (local_path(url).is_none() && rest.contains(['?', '#']))
 }
 
 /// The path of a remote on this disk, or `None` for a network URL (`scheme://...` or scp-like `host:path`).
@@ -187,8 +192,10 @@ fn push_args(remote: &Remote<'_>, branch: &str, expected: Option<&CommitId>, id:
 
 /// What a remote answered for the one branch of a push.
 enum Answer {
-    /// The branch is at the pushed commit.
+    /// This push put the branch at the pushed commit.
     Landed,
+    /// The branch was there when the push arrived: someone else put it there.
+    AlreadyThere,
     /// Refused, with the reason; the remote is unchanged.
     Refused(String),
     /// git did not say. The push may have landed, or may still land.
@@ -204,7 +211,8 @@ fn push_answer(report: &str, branch: &str) -> Answer {
         refs.ends_with(&to).then_some((flag, summary))
     });
     match line {
-        Some((" " | "+" | "*" | "=", _)) => Answer::Landed,
+        Some((" " | "+" | "*", _)) => Answer::Landed,
+        Some(("=", _)) => Answer::AlreadyThere,
         // `[remote failure]` is the one summary that leaves the outcome open.
         Some(("!", why)) if why.starts_with("[rejected]") || why.starts_with("[remote rejected]") => {
             Answer::Refused(why.to_string())
@@ -244,7 +252,8 @@ impl Repo {
         }
         if carries_credentials(url) {
             return Err(Error::Refused(format!(
-                "the URL of {name} carries credentials, which git would show to every process; take them out of it"
+                "the URL of {name} carries credentials, or a query or fragment that may hold some. git would show them to \
+                 every process; take them out of it"
             )));
         }
         let address = match local_path(url) {
@@ -375,25 +384,32 @@ impl Repo {
                 "{branch}: commit {bad} is conflicted and would reach the remote with this push; resolve it first"
             )));
         }
+        self.check_on_disk(&repo, &commit)?;
         let remote = self.remote(remote, url)?;
         let store = self.git_store();
         let id = commit.id();
         let _lock = store.lock(&lock_name(&remote))?;
         let heads = self.remote_branches(&remote, branch)?;
         let head = heads.into_iter().find(|(name, _)| name == branch.as_bytes()).map(|(_, head)| head);
+        let pushes = remote.pushes(branch);
+        let record = store.refs(&pushes)?;
+        let mut ours = [record.get("sent"), record.get("sending")].contains(&head.as_ref());
         if head.as_ref() != Some(id) {
-            let mut refs = vec![(remote.pushes(branch), id.hex())];
-            if let Some(old) = &head
-                && self.drops_own_commits(&remote, branch, old, id)?
-            {
-                refs.push((format!("refs/loom/keep/{}/{}", key(branch.as_bytes()), old.hex()), old.hex()));
+            let mut refs = vec![(format!("{pushes}sending"), id.hex())];
+            if let Some(old) = &head {
+                if self.drops_own_commits(&remote, branch, old, id, ours, record.get("theirs"))? {
+                    refs.push((format!("refs/loom/keep/{}/{}", key(branch.as_bytes()), old.hex()), old.hex()));
+                }
+                refs.push((format!("{pushes}{}", if ours { "sent" } else { "theirs" }), old.hex()));
             }
             store.set_refs(&refs)?;
             kill_point("push.intended");
-            self.send(&remote, branch, head.as_ref(), id)?;
+            ours = self.send(&remote, branch, head.as_ref(), id)?;
             kill_point("push.sent");
         }
-        store.set_refs(&[(remote.tracking(branch.as_bytes()), id.hex())])?;
+        let mut refs = vec![(remote.tracking(branch.as_bytes()), id.hex())];
+        refs.extend(ours.then(|| (format!("{pushes}sent"), id.hex())));
+        store.set_refs(&refs)?;
         let (writer, tracking) = (self.write(provenance)?, remote.view_name(branch));
         if writer.head.view().get_git_ref(&tracking).as_normal() != Some(id) {
             let mut tx = writer.head.start_transaction();
@@ -405,54 +421,66 @@ impl Repo {
     }
 
     /// Whether replacing `old` with `new` on a remote branch takes commits off it. An error when any of them may be
-    /// someone else's.
-    fn drops_own_commits(&self, remote: &Remote<'_>, branch: &str, old: &CommitId, new: &CommitId) -> Result<bool> {
+    /// someone else's: `ours` says whether this store put `old` there, `theirs` is the last head someone else put there.
+    fn drops_own_commits(
+        &self,
+        remote: &Remote<'_>,
+        branch: &str,
+        old: &CommitId,
+        new: &CommitId,
+        ours: bool,
+        theirs: Option<&CommitId>,
+    ) -> Result<bool> {
         let store = self.git_store();
         let refuse = |why: String| {
-            let name = remote.name;
-            Err(Error::Refused(format!("{branch} on {name} {why}. Put the change on top of it, then push")))
+            Err(Error::Refused(format!(
+                "{branch} on {} {why}; nothing was pushed. Fetch, then put the change on top of it",
+                remote.name
+            )))
         };
         let Ok(out) = git_cmd::run(store.git_dir(), ["rev-list", &old.hex(), "--not", &new.hex()]) else {
-            return refuse(format!("is at {old}, which this store does not have; nothing was pushed. Fetch first"));
+            return refuse(format!("is at {old}, which this store does not have"));
         };
-        let (mut dropped, mut theirs) = (0, vec![]);
-        for id in String::from_utf8_lossy(&out.stdout).lines().filter_map(CommitId::try_from_hex) {
-            dropped += 1;
-            if !store.wrote(&id)? {
-                theirs.push(id.hex());
-            }
-        }
-        if dropped == 0 {
+        let dropped: Vec<_> = String::from_utf8_lossy(&out.stdout).lines().filter_map(CommitId::try_from_hex).collect();
+        if dropped.is_empty() {
             return Ok(false);
         }
-        if !theirs.is_empty() {
-            let more = theirs.len().saturating_sub(5);
-            theirs.truncate(5);
-            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-            return refuse(format!(
-                "holds commits this store did not write, which {new} does not contain: {}{more}; nothing was pushed",
-                theirs.join(", ")
-            ));
+        if !ours {
+            return refuse(format!("is at {old}, which someone else put there and {new} does not contain"));
         }
-        if !store.has_ref(&remote.pushes(branch))? {
-            return refuse(format!(
-                "is at {old}, which {new} does not contain, and this store has not pushed that branch there; nothing \
-                 was pushed"
-            ));
+        let mut foreign = vec![];
+        for id in dropped {
+            if theirs == Some(&id) || !store.wrote(&id)? {
+                foreign.push(id.hex());
+            }
         }
-        Ok(true)
+        if foreign.is_empty() {
+            return Ok(true);
+        }
+        let more = foreign.len().saturating_sub(5);
+        foreign.truncate(5);
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        refuse(format!("holds commits of someone else, which {new} does not contain: {}{more}", foreign.join(", ")))
     }
 
-    fn send(&self, remote: &Remote<'_>, branch: &str, expected: Option<&CommitId>, id: &CommitId) -> Result<()> {
-        let out = git_cmd::attempt(self.git_store().git_dir(), push_args(remote, branch, expected, id), b"")?;
+    /// Sends `id` to `branch`. Returns whether this put it there.
+    fn send(&self, remote: &Remote<'_>, branch: &str, expected: Option<&CommitId>, id: &CommitId) -> Result<bool> {
+        let store = self.git_store();
+        let out = git_cmd::attempt(store.git_dir(), push_args(remote, branch, expected, id), b"")?;
         let name = remote.name;
-        match push_answer(&String::from_utf8_lossy(&out.stdout), branch) {
-            Answer::Landed => Ok(()),
+        let answer = push_answer(&String::from_utf8_lossy(&out.stdout), branch);
+        if let Answer::AlreadyThere | Answer::Refused(_) = answer {
+            // Finding the commit there later would prove nothing.
+            store.drop_ref(&format!("{}sending", remote.pushes(branch)))?;
+        }
+        match answer {
+            Answer::Landed => Ok(true),
+            Answer::AlreadyThere => Ok(false),
             Answer::Refused(why) if why.contains("stale info") => Err(Error::Refused(format!(
                 "{branch} moved on {name} during the push; nothing was pushed. Fetch, then push again"
             ))),
             Answer::Refused(why) => Err(Error::Refused(format!("{name} refused {branch}: {why}; nothing was pushed"))),
-            // The next push reads the branch again, so nothing has to remember this one.
+            // It may have landed or still land. The next push finds out by asking for the branch.
             Answer::Unknown => Err(remote.failed(format!("pushing {branch} to {name}"), &out.stderr)),
         }
     }
@@ -482,14 +510,12 @@ mod tests {
     #[test]
     fn only_a_definite_answer_about_this_branch_settles_a_push() {
         let answer = |line: &str| push_answer(&format!("To /srv/r.git\n{line}\nDone\n"), "topic");
-        for landed in [
-            "*\tab:refs/heads/topic\t[new branch]",
-            " \tab:refs/heads/topic\t1..2",
-            "+\tab:refs/heads/topic\t1...2",
-            "=\tab:refs/heads/topic\t[up to date]",
-        ] {
+        for landed in
+            ["*\tab:refs/heads/topic\t[new branch]", " \tab:refs/heads/topic\t1..2", "+\tab:refs/heads/topic\t1...2"]
+        {
             assert!(matches!(answer(landed), Answer::Landed), "{landed}");
         }
+        assert!(matches!(answer("=\tab:refs/heads/topic\t[up to date]"), Answer::AlreadyThere));
         for refused in ["[rejected] (stale info)", "[remote rejected] (pre-receive hook declined)"] {
             assert!(matches!(answer(&format!("!\tab:refs/heads/topic\t{refused}")), Answer::Refused(_)), "{refused}");
         }
@@ -523,6 +549,10 @@ mod tests {
             "ssh://user:word@example.com/r.git",
             "user:word@example.com:r.git",
             "https://example.com/r.git?token=x",
+            "https://example.com/r.git#token=x",
+            "ssh://git@example.com/r.git?token=x",
+            "ssh://git@example.com/r.git#x",
+            "git@example.com:org/r.git?token=x",
         ] {
             assert!(carries_credentials(secret), "{secret}");
         }
@@ -532,6 +562,7 @@ mod tests {
             "ssh://git@example.com/r.git",
             "git@example.com:org/r.git",
             "/srv/a@b/r.git",
+            "/srv/a?b#c/r.git",
             "file:///srv/a@b/r.git",
         ] {
             assert!(!carries_credentials(plain), "{plain}");
