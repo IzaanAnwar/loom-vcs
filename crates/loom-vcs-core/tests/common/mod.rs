@@ -53,9 +53,9 @@ pub fn file(root: &Path, rel: &str) -> Option<String> {
     std::fs::read_to_string(root.join(rel)).ok()
 }
 
-/// Runs `$body` once for the git backend and, with the `native-store` feature, once for the frozen native store.
+/// Runs `$body` as a test on the git-backend store; a new commit store would add its own test here.
 #[macro_export]
-macro_rules! both_backends {
+macro_rules! store_test {
     ($name:ident, |$kind:ident| $body:block) => {
         mod $name {
             use super::*;
@@ -63,11 +63,6 @@ macro_rules! both_backends {
             #[test]
             fn git() {
                 run(loom_vcs_core::engine::BackendKind::Git)
-            }
-            #[cfg(feature = "native-store")]
-            #[test]
-            fn native() {
-                run(loom_vcs_core::engine::BackendKind::Native)
             }
         }
     };
