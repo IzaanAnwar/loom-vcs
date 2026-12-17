@@ -99,7 +99,11 @@ pub(crate) fn fsck(store: &GitStore, depth: FsckDepth) -> Result<FsckReport> {
     }
     if depth != FsckDepth::Sample {
         let out = git_cmd::command(&store.git_dir)?
-            // Full verification reads every object, so a damaged blob whose file still exists is found too.
+            // Full verification reads every object, so a damaged blob whose file still exists is found too. Tree
+            // entries git itself frowns on are exactly what imports refuse and keep under `refs/loom/refused/`;
+            // they never reach the engine, so they are not damage.
+            .args(["-c", "fsck.duplicateEntries=ignore", "-c", "fsck.hasDot=ignore", "-c", "fsck.hasDotdot=ignore"])
+            .args(["-c", "fsck.emptyName=ignore", "-c", "fsck.fullPathname=ignore"])
             .args(["fsck", "--no-dangling", "--no-progress"])
             .output()
             .map_err(crate::Error::io("running git fsck"))?;

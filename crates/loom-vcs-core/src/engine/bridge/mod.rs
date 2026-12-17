@@ -17,6 +17,7 @@ use jj_lib::revset::{RevsetExpression, RevsetFilterPredicate};
 
 use super::model::{ChangeInfo, Provenance, Repo, Rev, StoreImpl, block_on};
 use super::store::{GitObjectSource, ImportRef, Store as _};
+use super::store_git::import_check;
 use crate::error::{EngineContext as _, Error, Result};
 use crate::git_cmd;
 
@@ -114,6 +115,19 @@ impl Repo {
                     .filter_map(|l| CommitId::try_from_hex(l.split_once(' ')?.0))
                     .collect();
                 store.check_history(&ids)?;
+                store.flush_object_names()?;
+                // The same check as any other import: a tip whose trees the engine cannot read never reaches it.
+                for id in &ids {
+                    let hex = id.hex();
+                    if let Some(problem) = import_check::check_new_trees(store.git_dir(), &hex)? {
+                        let refused = format!("refs/loom/refused/bundle/{hex}");
+                        store.set_ref(&refused, &hex)?;
+                        return Err(Error::Refused(format!(
+                            "the bundle's commit {hex} cannot be imported: {problem}. Its objects are kept in the store \
+                             under {refused}"
+                        )));
+                    }
+                }
                 store.keep_imported(&ids)?;
                 ids
             }
