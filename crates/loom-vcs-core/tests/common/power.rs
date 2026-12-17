@@ -6,7 +6,7 @@
 //! name, so a file flushed under one name and then renamed keeps its content.
 //!
 //! What another program flushes before it gives a file its name is not in the journal: jj's operations, metadata
-//! tables, index and working-copy states, and git's packs.
+//! tables, index and working-copy states.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -79,6 +79,8 @@ fn durable(journal: &Path) -> Durable {
                 let entry = |e: String| e.rsplit_once('=').map(|(name, key)| (name.to_string(), key.to_string()));
                 entries.push((dir, fields.filter_map(entry).collect()));
             }
+            // Content that reaches the disk before anything later is there wherever a later name is.
+            "order" => out.contents.extend(contents.drain(..)),
             "barrier" => {
                 out.contents.extend(contents.drain(..));
                 out.entries.extend(entries.drain(..));
@@ -92,7 +94,7 @@ fn durable(journal: &Path) -> Durable {
 /// Whether another program flushes the content of `path` before it gives the file that name.
 fn flushed_by_others(path: &Path) -> bool {
     // Looked for from the store's own directory, which the cut may hold further down.
-    ["repo/op_store", "repo/index", "repo/store/extra", "wc", "bridge/objects/pack"].iter().any(|d| {
+    ["repo/op_store", "repo/index", "repo/store/extra", "wc"].iter().any(|d| {
         path.starts_with(d) || path.components().next().is_some_and(|top| path.starts_with(Path::new(&top).join(d)))
     })
 }

@@ -91,6 +91,15 @@ pub(crate) struct Scan {
     pub(crate) torn: Vec<std::ops::Range<usize>>,
 }
 
+/// Whether `bytes`, found where a record should be, are what a crash leaves of one: its first part, or the file's new
+/// length without its content, which reads as zeros.
+pub(crate) fn cut_short(bytes: &[u8]) -> bool {
+    let written = bytes.iter().rposition(|b| *b != 0).map_or(&bytes[..0], |last| &bytes[..=last]);
+    let started = written.iter().zip(MAGIC).all(|(a, b)| a == b);
+    let whole = |len: &[u8; 4]| HEADER.saturating_add(u32::from_le_bytes(*len) as usize);
+    started && bytes.get(4..8).and_then(|len| len.try_into().ok()).is_none_or(|len| whole(len) > written.len())
+}
+
 pub(crate) fn scan(buf: &[u8]) -> Scan {
     let mut out = Scan::default();
     let mut at = 0;
@@ -186,26 +195,11 @@ impl ProvenanceLog {
         let Some(tail) = found.torn.last().filter(|r| r.end == buf.len()) else { return Ok(0) };
         std::fs::create_dir_all(torn_dir).map_err(Error::io(torn_dir.display()))?;
         let out = torn_dir.join(format!("{}.{}", Self::FILE, tail.start));
-        // Written whole or not at all, and rewritten when an earlier attempt died part way: the copy records exactly
-        // which bytes were set aside, which fsck relies on once later appends follow the tail.
+        // Written whole or not at all, and rewritten when an earlier attempt died part way.
         if std::fs::read(&out).ok().as_deref() != Some(&buf[tail.clone()]) {
             super::durable::write_atomic(&out, &buf[tail.clone()])?;
         }
         Ok(tail.len())
-    }
-
-    /// The byte ranges of the log that recovery set aside into `torn_dir`.
-    pub(crate) fn recovered_ranges(&self, torn_dir: &Path) -> Vec<std::ops::Range<usize>> {
-        let prefix = format!("{}.", Self::FILE);
-        let Ok(entries) = std::fs::read_dir(torn_dir) else { return vec![] };
-        entries
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let start = e.file_name().to_str()?.strip_prefix(&prefix)?.parse::<usize>().ok()?;
-                let len = usize::try_from(e.metadata().ok()?.len()).ok()?;
-                Some(start..start + len)
-            })
-            .collect()
     }
 }
 
@@ -267,5 +261,21 @@ mod tests {
         let scanned = scan(&buf);
         assert_eq!(scanned.records, vec![(b"c2".to_vec(), attrs("b"))]);
         assert_eq!(scanned.torn, vec![0..second.len()]);
+    }
+
+    #[test]
+    fn an_append_cut_short_is_told_from_damage() {
+        let record = encode(&[7; 20], &attrs("a"));
+        for cut in 0..record.len() {
+            assert!(cut_short(&record[..cut]), "{cut} bytes");
+            let mut zeros = record[..cut].to_vec();
+            zeros.resize(record.len(), 0);
+            assert!(cut_short(&zeros) || zeros == record, "{cut} bytes, then zeros");
+        }
+        for byte in [0, 9, 30] {
+            let mut damaged = record.clone();
+            damaged[byte] ^= 1;
+            assert!(!cut_short(&damaged), "byte {byte}");
+        }
     }
 }

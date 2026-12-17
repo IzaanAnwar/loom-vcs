@@ -72,6 +72,8 @@ pub enum Flushed {
     File,
     /// A directory's entries reached the device's queue.
     Dir,
+    /// Everything queued before this point reaches stable storage before anything after it.
+    Order,
     /// Everything queued before this point is on stable storage.
     Barrier,
 }
@@ -129,6 +131,7 @@ pub fn journal_flush(kind: Flushed, path: &std::path::Path) {
         let mut line = match kind {
             Flushed::File => format!("file\t{}", path.display()),
             Flushed::Dir => format!("dir\t{}", path.display()),
+            Flushed::Order => format!("order\t{}", path.display()),
             Flushed::Barrier => format!("barrier\t{}", path.display()),
         };
         if let Ok(key) = if kind == Flushed::File { content_key(path) } else { file_key(path) } {
@@ -148,7 +151,7 @@ pub fn journal_flush(kind: Flushed, path: &std::path::Path) {
     let _ = (kind, path);
 }
 
-/// Runs `git`, which flushes refs and loose objects before it names them, and journals the ones it made.
+/// Runs `git`, which flushes what it writes before it names it (`git_cmd`), and journals the refs and objects it made.
 #[inline]
 pub(crate) fn journal_git<T>(git_dir: &std::path::Path, git: impl FnOnce() -> T) -> T {
     #[cfg(feature = "test-fault")]
@@ -176,6 +179,7 @@ pub(crate) fn journal_git<T>(git_dir: &std::path::Path, git: impl FnOnce() -> T)
         list().iter().filter(|(path, key)| before.get(*path) != Some(key)).for_each(|(path, _)| {
             journal_flush(Flushed::File, path);
         });
+        journal_flush(Flushed::Order, git_dir);
         return done;
     }
     #[cfg(not(feature = "test-fault"))]

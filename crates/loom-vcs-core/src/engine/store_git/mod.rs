@@ -5,25 +5,28 @@
 //! <store>/bridge/          bare git repository: every commit, tree and blob; never colocated, never a work tree
 //! <store>/repo/            jj's stores: backend metadata (store/), operations, operation heads, index
 //! <store>/provenance.log   who wrote each commit (never stored in the commit itself)
-//! <store>/torn/            torn tails and stale locks set aside by recovery; never deleted
+//! <store>/incoming/<n>/    what one open store wrote and has not published (`incoming`)
+//! <store>/torn/            torn tails, stale locks, damaged files and unpublished writes set aside; never deleted
 //! <store>/wc/<wc>/         working-copy state
 //! ```
 //!
-//! Durability: every object, operation, view, metadata file and provenance record a transaction writes is flushed
-//! before its operation head exists (`op_heads`). Keep refs are folded into an archive chain once there are more
+//! Durability: every object, operation, view, metadata file and provenance record a transaction writes is in the store
+//! and flushed before its operation head exists (`durable`, `op_heads`). Keep refs are folded into an archive chain once there are more
 //! than a bound (`keep`), so fetch stays fast. Nothing is ever pruned: the engine cannot garbage-collect, and repacking
 //! keeps unreachable objects.
 
 pub(crate) mod backend;
+mod damaged;
 pub(crate) mod durable;
 mod fsck;
+mod incoming;
 pub(crate) mod keep;
 pub(crate) mod object_copy;
 pub(crate) mod op_heads;
 mod op_store;
 pub(crate) mod provenance;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,7 +48,8 @@ use jj_lib::submodule_store::SubmoduleStore;
 use jj_lib::workspace_store::WorkspaceStore;
 
 use self::backend::LoomGitBackend;
-use self::durable::{Durability, Pending};
+use self::durable::Durability;
+use self::incoming::Incoming;
 pub use self::keep::{FoldReport, KeepPolicy};
 use self::op_heads::{Flush, LoomOpHeadsStore};
 use self::op_store::LoomOpStore;
@@ -64,8 +68,9 @@ pub(crate) const REPO_DIR: &str = "repo";
 pub(crate) const BRIDGE_DIR: &str = "bridge";
 pub(crate) const TORN_DIR: &str = "torn";
 const LAYOUT_FILE: &str = "store.toml";
-/// The store format this build writes and reads.
-pub(crate) const FORMAT: u32 = 1;
+/// The store format this build writes. Format 1 could name a file whose content was never flushed; opening such a store
+/// sets those aside (`damaged`) and makes it format 2.
+pub(crate) const FORMAT: u32 = 2;
 /// Locks older than this were left by a process that died; live git commands hold ref locks for milliseconds.
 const STALE_LOCK_SECS: u64 = 600;
 
@@ -91,8 +96,8 @@ pub(crate) fn write_layout(root: &Path, backend: &str) -> Result<()> {
     durable::write_atomic(&root.join(LAYOUT_FILE), text.as_bytes())
 }
 
-/// Refuses a store this build cannot read: no `store.toml`, or one that needs a newer reader.
-pub(crate) fn check_layout(root: &Path) -> Result<()> {
+/// The store's format. Refuses one this build cannot read: no `store.toml`, or one that needs a newer reader.
+pub(crate) fn check_layout(root: &Path) -> Result<u32> {
     let path = root.join(LAYOUT_FILE);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
@@ -123,7 +128,7 @@ pub(crate) fn check_layout(root: &Path) -> Result<()> {
             root.display()
         )));
     }
-    Ok(())
+    Ok(format)
 }
 
 /// Creates jj's stores under `<root>/repo` around a commit backend: the operation store, the operation heads, the
@@ -162,23 +167,12 @@ impl std::fmt::Debug for JjStores {
 }
 
 impl JjStores {
-    /// With `durability`, operation and view files are tracked for flushing and publishing flushes before it adds
-    /// the new head.
-    pub(crate) fn load(
-        root: &Path,
-        root_commit_id: &CommitId,
-        durability: Option<(Arc<Pending>, Arc<dyn Flush>)>,
-    ) -> Result<Self> {
+    /// With `flush`, publishing flushes before it adds the new head.
+    pub(crate) fn load(root: &Path, root_commit_id: &CommitId, flush: Option<Arc<dyn Flush>>) -> Result<Self> {
         let repo_dir = root.join(REPO_DIR);
-        let op_dir = repo_dir.join("op_store");
         let root_data = RootOperationData { root_commit_id: root_commit_id.clone() };
-        let simple = SimpleOpStore::load(&op_dir, root_data);
-        let (op_store, flush): (Arc<dyn OpStore>, _) = match durability {
-            Some((pending, flush)) => (Arc::new(LoomOpStore::new(simple, &op_dir, pending)), Some(flush)),
-            None => (Arc::new(simple), None),
-        };
         Ok(Self {
-            op_store,
+            op_store: Arc::new(LoomOpStore(SimpleOpStore::load(&repo_dir.join("op_store"), root_data))),
             op_heads: Arc::new(LoomOpHeadsStore::load(&repo_dir.join("op_heads"), flush)),
             index: Arc::new(DefaultIndexStore::load(&repo_dir.join("index"))),
             workspace: Arc::new(
@@ -249,8 +243,6 @@ pub(crate) struct GitStore {
     backend: Arc<LoomGitBackend>,
     stores: JjStores,
     provenance: Arc<ProvenanceLog>,
-    /// Files written and not flushed yet.
-    pending: Arc<Pending>,
     durability: Arc<Durability>,
     keep_policy: KeepPolicy,
     published: AtomicU64,
@@ -272,38 +264,40 @@ impl GitStore {
                     .map_err(|e| BackendInitError(e))?,
             ))
         })?;
-        // `store.toml` certifies the layout, so everything it certifies is durable first, and so is the way to it.
+        // `store.toml` certifies the layout, so everything it certifies is durable first.
         durable::sync_tree(root)?;
-        durable::sync_parents(root)?;
         durable::barrier(root)?;
         write_layout(root, "git")
     }
 
     pub(crate) fn open(root: &Path, settings: &UserSettings, keep_policy: KeepPolicy) -> Result<Self> {
-        check_layout(root)?;
+        let format = check_layout(root)?;
         let git_dir = root.join(BRIDGE_DIR);
-        let store_path = root.join(REPO_DIR).join("store");
-        check_git_target(&store_path, &git_dir)?;
         set_aside_dangling_extras_heads(root)?;
-        let git = GitBackend::load(&git_backend_settings(settings), &store_path).ctx("loading the git backend")?;
-        let pending = Arc::new(Pending::default());
+        let incoming = Incoming::take(root)?;
+        let git = GitBackend::load(&git_backend_settings(settings), incoming.store_dir());
+        let durability = Arc::new(Durability::new(root, &git_dir, incoming));
         let provenance = Arc::new(ProvenanceLog::new(root));
-        let backend = Arc::new(LoomGitBackend::new(git, &git_dir, pending.clone(), provenance.clone()));
-        let durability = Arc::new(Durability::new(root, &git_dir, store_path.join("extra"), pending.clone()));
-        let stores = JjStores::load(root, backend.root_commit_id(), Some((pending.clone(), durability.clone())))?;
-        Ok(Self {
+        let git = git.ctx("loading the git backend")?;
+        let backend = Arc::new(LoomGitBackend::new(git, durability.clone(), provenance.clone()));
+        let stores = JjStores::load(root, backend.root_commit_id(), Some(durability.clone()))?;
+        let store = Self {
             root: root.to_path_buf(),
             git_dir,
             settings: settings.clone(),
             backend,
             stores,
             provenance,
-            pending,
             durability,
             keep_policy,
             published: AtomicU64::new(0),
             maintenance_error: Mutex::new(None),
-        })
+        };
+        if format < FORMAT {
+            damaged::set_aside(&store)?;
+            write_layout(root, "git")?;
+        }
+        Ok(store)
     }
 
     pub(crate) fn git_backend(&self) -> &GitBackend {
@@ -326,12 +320,12 @@ impl GitStore {
         }
         // Counted in full here, packed refs included: the periodic check after operations counts loose refs only.
         if self.keep_ref_count()? > self.keep_policy.max_keep_refs {
-            report.folded = self.fold_keep_refs()?.folded;
+            report.folded = self.try_fold();
         }
         Ok(report)
     }
 
-    /// The commits that published operations name now. Whoever published them made everything they reach durable.
+    /// The commits that published operations name now.
     fn published_commits(&self) -> Result<BTreeSet<CommitId>> {
         let mut commits = BTreeSet::new();
         for head in block_on(self.stores.op_heads.get_op_heads()).ctx("reading operation heads")? {
@@ -343,39 +337,26 @@ impl GitStore {
         Ok(commits)
     }
 
-    /// Takes responsibility for history this process did not write: records, for the next flush, every loose object
-    /// the commits `tips` reach that no published operation already vouches for (packs need no record). Fails when
-    /// an object of that history is missing.
-    pub(crate) fn adopt(&self, tips: &[&str]) -> Result<()> {
-        let loose: HashSet<_> = durable::loose_objects(&self.git_dir).into_iter().map(|(id, _)| id).collect();
-        if loose.is_empty() {
-            return Ok(());
-        }
-        let mut revisions: String = tips.iter().map(|tip| format!("{tip}\n")).collect();
-        let published = self.published_commits()?.into_iter().map(|id| id.hex());
-        // Everything in the archive chain was flushed before the chain's ref moved to it.
-        for known in published.chain(keep::kept_head(&self.git_dir)?) {
-            revisions.push_str(&format!("^{known}\n"));
-        }
-        let args = ["rev-list", "--objects", "--no-object-names", "--stdin"];
-        let listed = git_cmd::run_with_input(&self.git_dir, args, revisions.as_bytes())?;
-        for line in String::from_utf8_lossy(&listed.stdout).lines() {
-            if gix::ObjectId::from_hex(line.as_bytes()).is_ok_and(|id| loose.contains(&id)) {
-                self.pending.object(&self.git_dir, line);
-            }
-        }
+    /// Fails when anything the commits `tips` reach is missing, as far as no ref vouches for it: a ref is made only
+    /// once everything under it is in the store.
+    pub(crate) fn check_history(&self, tips: &[CommitId]) -> Result<()> {
+        let tips: String = tips.iter().map(|tip| format!("{}\n", tip.hex())).collect();
+        let args = ["rev-list", "--objects", "--quiet", "--stdin", "--not", "--all"];
+        git_cmd::run_with_input(&self.git_dir, args, tips.as_bytes()).map(drop)
+    }
+
+    /// Takes in commits that `git` put into the store, which need a keep ref like those jj writes.
+    pub(crate) fn keep_imported(&self, tips: &[CommitId]) -> Result<()> {
+        self.backend.git().import_head_commits(tips).ctx("recording the imported commits")?;
+        tips.iter().for_each(|tip| self.durability.keep_ref(&tip.hex()));
         Ok(())
     }
 
-    /// Records a ref the store set (its loose file, or `packed-refs`), with every directory up to `refs`, for the
-    /// next operation's flush.
-    pub(crate) fn wrote_ref(&self, name: &str) {
-        let loose = self.git_dir.join(name);
-        if loose.is_file() {
-            self.pending.file_in_tree(loose, &self.git_dir.join("refs"));
-        } else {
-            self.pending.file(self.git_dir.join("packed-refs"));
-        }
+    /// Points the ref `name` at `id`, which must be in the store with everything under it.
+    pub(crate) fn set_ref(&self, name: &str, id: &str) -> Result<()> {
+        // Some may have been put there by a writer killed before it made sure of their names.
+        self.durability.flush_object_names()?;
+        git_cmd::run(&self.git_dir, ["update-ref", name, id]).map(drop)
     }
 
     /// The archive-commit time: the store's clock, which tests fix.
@@ -393,8 +374,18 @@ impl GitStore {
         Ok(keep::keep_refs(&self.git_dir)?.len())
     }
 
-    /// Runs after each published operation. Folding never fails the operation that triggered it: an error is kept
-    /// for `maintenance_error` and the next check tries again.
+    /// Folds, for a caller whose own work a failed fold must not fail: the error is kept for `maintenance_error` and
+    /// the next check tries again. Returns how many keep refs were folded.
+    fn try_fold(&self) -> usize {
+        let (folded, error) = match self.fold_keep_refs() {
+            Ok(report) => (report.folded, None),
+            Err(e) => (0, Some(e.to_string())),
+        };
+        *self.maintenance_error.lock().unwrap_or_else(|e| e.into_inner()) = error;
+        folded
+    }
+
+    /// Runs after each published operation.
     pub(crate) fn after_publish(&self) {
         let n = self.published.fetch_add(1, Ordering::Relaxed) + 1;
         // The first operation of each process checks too, so short-lived callers cannot keep a store past the bound.
@@ -404,8 +395,7 @@ impl GitStore {
         if keep::loose_keep_ref_count(&self.git_dir) <= self.keep_policy.max_keep_refs {
             return;
         }
-        let result = self.fold_keep_refs();
-        *self.maintenance_error.lock().unwrap_or_else(|e| e.into_inner()) = result.err().map(|e| e.to_string());
+        self.try_fold();
     }
 
     pub(crate) fn maintenance_error(&self) -> Option<String> {
@@ -419,12 +409,13 @@ impl GitStore {
         } else {
             FoldReport::default()
         };
-        // Packs reachable loose objects into a new pack. The loose copies are removed only once the packs that hold
-        // them are durable, so a power cut can never lose both; unreachable loose objects stay as they are.
+        // Packs reachable loose objects into a new pack. The loose copies are removed only once the pack's name is as
+        // durable as its content, so a power cut can never lose both; unreachable loose objects stay as they are.
+        // Packs are never merged: every call, and every import, adds one for later reads to look through.
         git_cmd::run(&self.git_dir, ["repack", "-q"])?;
         self.durability.flush()?;
         kill_point("maintain.packed");
-        self.durability.prune_packed()?;
+        git_cmd::run(&self.git_dir, ["prune-packed", "--quiet"])?;
         kill_point("maintain.pruned");
         Ok(report)
     }
@@ -433,25 +424,6 @@ impl GitStore {
 /// The store's clock in seconds since the epoch (fixed in tests, so nothing reads the wall clock there).
 fn clock_secs(settings: &UserSettings) -> i64 {
     settings.signature().timestamp.timestamp.0.div_euclid(1000)
-}
-
-/// Refuses a store whose engine would follow its git path somewhere other than the store's own bridge: a copied
-/// store recorded with an absolute path, or a path redirected by hand, perhaps into a clone's `.git`.
-fn check_git_target(store_path: &Path, git_dir: &Path) -> Result<()> {
-    let target_file = store_path.join("git_target");
-    let target = std::fs::read(&target_file).map_err(Error::io(target_file.display()))?;
-    let target = std::str::from_utf8(&target)
-        .map_err(|_| Error::Refused(format!("{} is not a UTF-8 path", target_file.display())))?;
-    let resolved = store_path.join(target).canonicalize().map_err(Error::io(target))?;
-    let own = git_dir.canonicalize().map_err(Error::io(git_dir.display()))?;
-    if resolved != own {
-        return Err(Error::Refused(format!(
-            "this store's engine points at {}, not at its own git repository {}",
-            resolved.display(),
-            own.display()
-        )));
-    }
-    Ok(())
 }
 
 fn collect_locks(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -475,17 +447,32 @@ fn set_aside_stale_lock(root: &Path, lock: &Path, now_secs: i64) -> Result<bool>
     if !age.is_some_and(|a| a >= STALE_LOCK_SECS as i64) {
         return Ok(false);
     }
-    let dest_dir = root.join(TORN_DIR).join("locks");
-    std::fs::create_dir_all(&dest_dir).map_err(Error::io(dest_dir.display()))?;
-    let name = lock.strip_prefix(root).unwrap_or(lock).to_string_lossy().replace('/', "%");
-    let mut dest = dest_dir.join(&name);
-    let mut n = 1;
-    while dest.exists() {
-        dest = dest_dir.join(format!("{name}.{n}"));
-        n += 1;
-    }
-    std::fs::rename(lock, &dest).map_err(Error::io(lock.display()))?;
+    set_aside(root, lock, "locks")?;
     Ok(true)
+}
+
+/// Moves a file of the store into `torn/<what>/`, named after the path it had.
+fn set_aside(root: &Path, file: &Path, what: &str) -> Result<()> {
+    let dir = root.join(TORN_DIR).join(what);
+    std::fs::create_dir_all(&dir).map_err(Error::io(dir.display()))?;
+    let name = file.strip_prefix(root).unwrap_or(file).to_string_lossy().replace(['/', '\\'], "%");
+    std::fs::rename(file, free_name(&dir.join(name))).map_err(Error::io(file.display()))
+}
+
+/// `path`, or the first of `path.1`, `path.2`, ... when something has that name.
+fn free_name(path: &Path) -> PathBuf {
+    let mut name = path.to_path_buf();
+    for n in 1.. {
+        if name.symlink_metadata().is_err() {
+            break;
+        }
+        name = PathBuf::from(format!("{}.{n}", path.display()));
+    }
+    name
+}
+
+fn unavailable(what: &str) -> Error {
+    Error::Unavailable(format!("{what} is not available on this store yet"))
 }
 
 impl Store for GitStore {
@@ -534,15 +521,19 @@ impl Store for GitStore {
                 .id;
             // jj's git backend reads commits from the store's own repository, so the objects are copied there, read
             // through gix: git itself never runs on the clone.
-            object_copy::copy_reachable(&repo, &self.git_dir, tip, &[])?;
-            self.adopt(&[&tip.to_string()])?;
-            git_cmd::run(&self.git_dir, ["update-ref", import.store_ref.as_str(), &tip.to_string()])?;
-            self.wrote_ref(&import.store_ref);
-            report.refs.push((import.clone(), CommitId::from_bytes(tip.as_bytes())));
+            let id = CommitId::from_bytes(tip.as_bytes());
+            object_copy::copy_reachable(&repo, &self.git_dir, tip, true)?;
+            if self.check_history(std::slice::from_ref(&id)).is_err() {
+                // A commit the store already had lacks something under it, which the clone has.
+                object_copy::copy_reachable(&repo, &self.git_dir, tip, false)?;
+                self.check_history(std::slice::from_ref(&id))?;
+            }
+            self.set_ref(&import.store_ref, &id.hex())?;
+            report.refs.push((import.clone(), id));
         }
         kill_point("import.fetched");
-        let ids: Vec<&CommitId> = report.refs.iter().map(|(_, id)| id).collect();
-        self.backend.git().import_head_commits(ids).ctx("recording the imported commits")?;
+        let tips: Vec<CommitId> = report.refs.iter().map(|(_, id)| id.clone()).collect();
+        self.keep_imported(&tips)?;
         Ok(report)
     }
 
@@ -673,38 +664,48 @@ mod tests {
     }
 
     #[test]
-    fn a_fold_by_another_handle_does_not_fail_a_write_still_waiting_to_publish() {
+    fn a_fold_that_removed_the_directory_of_keep_refs_does_not_fail_the_next_publish() {
         let (_dir, store) = store();
         let _context = context();
         let root = store.backend.root_commit_id().clone();
         let tree = tree_with(&store, "f", b"x\n");
-        let (id, _) = block_on(store.backend.write_commit(commit_on(root, tree, 3), None)).unwrap();
+        let write = |change| block_on(store.backend.write_commit(commit_on(root.clone(), tree.clone(), change), None));
+        write(3).unwrap();
+        store.durability.flush().unwrap();
+        let (id, _) = write(4).unwrap();
 
         let other = GitStore::open(store.root(), &store.settings, KeepPolicy::default()).unwrap();
         assert_eq!(other.fold_keep_refs().unwrap().folded, 1);
         assert!(!store.git_dir.join("refs/jj/keep").exists(), "git removed the emptied directory");
 
         store.durability.flush().unwrap();
-        assert!(block_on(store.backend.read_commit(&id)).is_ok());
+        assert!(store.git_dir.join("refs/jj/keep").join(id.hex()).exists());
+        assert!(block_on(other.backend.read_commit(&id)).is_ok());
     }
 
     #[test]
-    fn a_loose_object_stays_until_this_process_flushed_the_pack_that_holds_it() {
+    fn what_was_never_published_is_set_aside_and_stays_out_of_the_store() {
         let (_dir, store) = store();
         let _context = context();
         let root = store.backend.root_commit_id().clone();
-        let tree = tree_with(&store, "f", b"x\n");
-        block_on(store.backend.write_commit(commit_on(root, tree, 4), None)).unwrap();
-        store.durability.flush().unwrap();
-        let loose = || durable::loose_objects(&store.git_dir).len();
-        let before = loose();
-        // As another process's pack would appear after this one's last flush.
-        git_cmd::run(&store.git_dir, ["repack", "-q"]).unwrap();
-        store.durability.prune_packed().unwrap();
-        assert_eq!(loose(), before, "nobody vouched for that pack yet");
-        store.durability.flush().unwrap();
-        store.durability.prune_packed().unwrap();
-        assert_eq!(loose(), 0);
+        let tree = tree_with(&store, "f", b"never published\n");
+        let (id, _) = block_on(store.backend.write_commit(commit_on(root, tree, 5), None)).unwrap();
+        // Another process leaves what this one is still writing alone.
+        let other = GitStore::open(store.root(), &store.settings, KeepPolicy::default()).unwrap();
+        assert!(block_on(other.backend.read_commit(&id)).is_err());
+        drop(other);
+        let (dir, settings) = (store.root.clone(), store.settings.clone());
+        assert!(block_on(store.backend.read_commit(&id)).is_ok());
+        drop(store);
+
+        let next = GitStore::open(&dir, &settings, KeepPolicy::default()).unwrap();
+        assert!(block_on(next.backend.read_commit(&id)).is_err());
+        let hex = id.hex();
+        let object = Path::new("objects").join(&hex[..2]).join(&hex[2..]);
+        // A process another test is just starting shares the lock for a moment, and then the next one to open the store
+        // finds the leftovers.
+        let places = [dir.join(TORN_DIR).join("incoming"), dir.join("incoming/0/git")];
+        assert!(places.iter().any(|place| place.join(&object).exists()), "kept for whoever looks for it");
     }
 
     #[test]
@@ -730,10 +731,10 @@ mod tests {
         drop(store);
         let layout = root.join(LAYOUT_FILE);
         let text = std::fs::read_to_string(&layout).unwrap();
-        assert!(text.contains("format = 1\nmin_readers = 1\n"), "{text}");
-        std::fs::write(&layout, text.replace("min_readers = 1", "min_readers = 2")).unwrap();
+        assert!(text.contains("format = 2\nmin_readers = 2\n"), "{text}");
+        std::fs::write(&layout, text.replace("min_readers = 2", "min_readers = 3")).unwrap();
         let err = check_layout(&root).unwrap_err().to_string();
-        assert!(err.contains("format 2") && err.contains("format 1"), "{err}");
+        assert!(err.contains("format 3") && err.contains("format 2"), "{err}");
         std::fs::remove_file(&layout).unwrap();
         assert!(check_layout(&root).unwrap_err().to_string().contains("not a loom-vcs store"));
         drop(dir);
@@ -746,8 +747,8 @@ mod tests {
         drop(store);
         let layout = root.join(LAYOUT_FILE);
         let text = std::fs::read_to_string(&layout).unwrap();
-        std::fs::write(&layout, text.replace("format = 1\n", "format = 2\n")).unwrap();
+        std::fs::write(&layout, text.replace("format = 2\n", "format = 3\n")).unwrap();
         let err = check_layout(&root).unwrap_err().to_string();
-        assert!(err.contains("store format 2") && err.contains("cannot change it safely"), "{err}");
+        assert!(err.contains("store format 3") && err.contains("cannot change it safely"), "{err}");
     }
 }

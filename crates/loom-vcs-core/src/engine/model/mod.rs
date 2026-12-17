@@ -238,13 +238,22 @@ impl Repo {
         if root.exists() {
             return Err(Error::Refused(format!("{} already exists", root.display())));
         }
-        std::fs::create_dir_all(root.join("wc")).map_err(Error::io(root.display()))?;
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent).map_err(Error::io(parent.display()))?;
+        }
+        // Made beside `root` and moved there whole, so one cut short is nobody's store and blocks no other attempt.
+        let stage = place::stage(root, "init")?;
+        std::fs::create_dir(stage.join("wc")).map_err(Error::io(stage.display()))?;
         let settings = settings::user_settings(opts)?;
         match kind {
-            BackendKind::Git => GitStore::init(root, &settings)?,
+            BackendKind::Git => GitStore::init(&stage, &settings)?,
             #[cfg(feature = "native-store")]
-            BackendKind::Native => NativeStore::init(root, &settings)?,
+            BackendKind::Native => NativeStore::init(&stage, &settings)?,
         }
+        kill_point("store.init.before");
+        std::fs::rename(&stage, root).map_err(Error::io(root.display()))?;
+        durable::sync_parents(root)?;
+        durable::barrier(root)?;
         kill_point("store.init.after");
         Self::open(root, opts)
     }
@@ -412,6 +421,10 @@ impl Repo {
                 .cloned()
                 .ok_or_else(|| Error::NotFound(format!("bookmark {name}")))?,
         };
+        // Whoever wrote a commit that no operation names may have been killed first, and what it lacks is not known.
+        if matches!(rev, Rev::Commit(_)) && !block_on(repo.index().has_id(&id)).ctx("looking up a commit")? {
+            return Err(Error::NotFound(format!("commit {}", id.hex())));
+        }
         store.get_commit(&id).ctx("reading a commit")
     }
 
@@ -655,6 +668,7 @@ impl Repo {
         let operation = writer.write_operation(tx, description)?;
         durable::write_atomic(&state.join(WC_OP_FILE), operation.operation().id().hex().as_bytes())?;
         durable::sync_dir(&self.root.join("wc"))?;
+        durable::order(&stage)?;
         // Only a rename on Unix replaces an empty directory; neither way replaces one that holds anything. The directory
         // is gone already when an interrupted copy's files were set aside with it.
         #[cfg(windows)]
@@ -665,7 +679,6 @@ impl Repo {
         }
         std::fs::rename(&stage, &target).map_err(Error::io(target.display()))?;
         target.parent().map_or(Ok(()), durable::sync_dir)?;
-        durable::barrier(&target)?;
         writer.publish(operation)?;
         self.info(&commit)
     }
@@ -1062,9 +1075,18 @@ impl Repo {
         Ok(out)
     }
 
+    /// A published operation: one the operation log holds. A killed writer leaves others in the store.
     fn load_op(&self, hex: &str) -> Result<Operation> {
         let id = OperationId::try_from_hex(hex).ok_or_else(|| Error::NotFound(format!("operation {hex}")))?;
-        block_on(self.loader.load_operation(&id)).map_err(|_| Error::NotFound(format!("operation {hex}")))
+        let head = self.head()?;
+        let mut log = Box::pin(jj_lib::op_walk::walk_ancestors(std::slice::from_ref(head.operation())));
+        while let Some(operation) = block_on(log.next()) {
+            let operation = operation.ctx("reading the operation log")?;
+            if *operation.id() == id {
+                return Ok(operation);
+            }
+        }
+        Err(Error::NotFound(format!("operation {hex}")))
     }
 
     /// Reverts one operation, keeping every operation after it. The files of the working copies follow with their next

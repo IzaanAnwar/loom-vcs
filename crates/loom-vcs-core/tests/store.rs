@@ -428,22 +428,18 @@ fn a_recovered_provenance_tail_stays_recognized_after_later_appends() {
 }
 
 #[test]
-fn a_store_whose_engine_points_outside_its_own_git_repository_is_refused() {
+fn a_copied_store_uses_its_own_git_repository_whatever_the_original_recorded() {
     let env = Env::new(BackendKind::Git);
     let original = env.store.root().to_path_buf();
     let copy = env.dir.path().join("copy");
     let cp = std::process::Command::new("cp").arg("-R").arg(&original).arg(&copy).status().unwrap();
     assert!(cp.success());
-    // A copy opens on its own git repository.
+    std::fs::write(copy.join("repo/store/git_target"), original.join("bridge").display().to_string()).unwrap();
     let copied = Repo::open(&copy, &opts(0)).unwrap();
-    copied.write_change(&Rev::Commit(&copied.root_commit_id()), &[("f", Some(b"x"))], "c", &prov("a")).unwrap();
+    let c = copied.write_change(&Rev::Commit(&copied.root_commit_id()), &[("f", Some(b"x"))], "c", &prov("a")).unwrap();
     assert!(!env.store.git_dir().join("refs/jj").exists(), "the original's git repository is untouched");
-    drop(copied);
-    // Redirected, it is refused before anything is written.
-    let target = copy.join("repo/store/git_target");
-    std::fs::write(&target, original.join("bridge").display().to_string()).unwrap();
-    let err = Repo::open(&copy, &opts(0)).err().expect("refused").to_string();
-    assert!(err.contains("not at its own git repository"), "{err}");
+    assert!(copied.git_dir().join("refs/jj/keep").join(&c.commit_id).exists());
+    assert_consistent(&copied);
 }
 
 #[test]
@@ -491,4 +487,149 @@ fn only_the_owners_recovery_moves_a_lock_never_opening_the_store() {
     assert!(lock.exists(), "it may belong to a git paused since before the machine slept");
     assert_eq!(store.recover().unwrap().stale_locks, vec!["packed-refs.lock"]);
     assert!(!lock.exists());
+}
+
+#[test]
+fn a_ref_lock_a_dead_fold_left_neither_stops_folding_nor_grows_the_chain() {
+    let env = Env::new(BackendKind::Git);
+    let p = prov("a");
+    let mut tip = env.store.root_commit_id();
+    let mut first = None;
+    for i in 0..5 {
+        let files: &[(&str, Option<&[u8]>)] = &[("f", Some(&[b'0' + i]))];
+        tip = env.store.write_change(&Rev::Commit(&tip), files, "c", &p).unwrap().commit_id;
+        first.get_or_insert(tip.clone());
+    }
+    let lock = env.store.git_dir().join("refs/jj/keep").join(format!("{}.lock", first.unwrap()));
+    std::fs::write(&lock, "").unwrap();
+    let chain = || {
+        let mut git = std::process::Command::new("git");
+        let out = git.arg("--git-dir").arg(env.store.git_dir()).args(["rev-list", "--first-parent", "refs/loom/kept"]);
+        String::from_utf8(out.output().unwrap().stdout).unwrap().lines().count()
+    };
+    env.store.fold_keep_refs().unwrap();
+    assert_eq!(env.store.keep_ref_count().unwrap(), 0);
+    let grown = chain();
+    env.store.fold_keep_refs().unwrap();
+    assert_eq!(chain(), grown);
+    assert_consistent(&env.store);
+}
+
+#[test]
+fn a_fold_that_cannot_delete_refs_archives_nothing_twice_and_recovery_still_succeeds() {
+    let policy = KeepPolicy { max_keep_refs: 3, check_every: 1000 };
+    let env = env_with(policy);
+    let p = prov("a");
+    let mut tip = env.store.root_commit_id();
+    for i in 0..5 {
+        let files: &[(&str, Option<&[u8]>)] = &[("f", Some(&[b'0' + i]))];
+        tip = env.store.write_change(&Rev::Commit(&tip), files, "c", &p).unwrap().commit_id;
+    }
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("--git-dir").arg(env.store.git_dir()).args(args).output();
+        String::from_utf8(out.unwrap().stdout).unwrap()
+    };
+    // git rewrites `packed-refs` to delete a packed ref, and cannot while another git holds its lock.
+    git(&["pack-refs", "--all"]);
+    let lock = env.store.git_dir().join("packed-refs.lock");
+    std::fs::write(&lock, "").unwrap();
+    let mut chain = vec![];
+    for _ in 0..3 {
+        assert!(env.store.fold_keep_refs().is_err());
+        chain.push(git(&["rev-parse", "refs/loom/kept"]));
+    }
+    assert!(chain.iter().all(|head| *head == chain[0]), "{chain:?}");
+    let store = Repo::open(env.store.root(), &StoreOptions { keep: policy, ..opts(0) }).unwrap();
+    store.recover().expect("the rest of recovery is done");
+    assert!(store.maintenance_error().is_some(), "and the failed fold is reported");
+    std::fs::remove_file(&lock).unwrap();
+    store.recover().unwrap();
+    assert_eq!((store.keep_ref_count().unwrap(), store.maintenance_error()), (0, None));
+    assert_consistent(&store);
+}
+
+#[test]
+fn fsck_reports_a_missing_published_commit_with_everything_else_it_finds() {
+    let env = Env::new(BackendKind::Git);
+    let root = env.store.root_commit_id();
+    let write = |name: &str| {
+        env.store.write_change(&Rev::Commit(&root), &[(name, Some(b"x"))], name, &prov("a")).unwrap().commit_id
+    };
+    let (gone, loose_end) = (write("f"), write("g"));
+    let git_dir = env.store.git_dir();
+    std::fs::remove_file(git_dir.join("objects").join(&gone[..2]).join(&gone[2..])).unwrap();
+    std::fs::remove_file(git_dir.join("refs/jj/keep").join(&loose_end)).unwrap();
+    for depth in [FsckDepth::Sample, FsckDepth::Full] {
+        let problems = env.store.fsck(depth).expect("a report, not an error").problems;
+        assert!(problems.iter().any(|p| p.contains(&gone)), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains(&loose_end)), "{problems:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_import_fails_when_it_cannot_make_sure_of_what_the_store_holds() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = Env::new(BackendKind::Git);
+    let source = loom_vcs_fixtures::git::Repo::init(&env.dir.path().join("clone"));
+    source.commit(&[("a.txt", "a\n")], "first");
+    let objects = env.store.git_dir().join("objects");
+    let held = (0..=0xff).map(|n| objects.join(format!("{n:02x}"))).find(|dir| !dir.exists()).unwrap();
+    std::fs::create_dir(&held).unwrap();
+    // As listing it fails in a process that has too many files open.
+    let mode = |mode| std::fs::set_permissions(&held, std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o000);
+    let imported = env.store.import_git_ref(&source.path, "refs/heads/main", "t", &prov("import"));
+    mode(0o755);
+    assert!(imported.is_err(), "objects another process left may be in there");
+    env.store.import_git_ref(&source.path, "refs/heads/main", "t", &prov("import")).unwrap();
+    assert_consistent(&env.store);
+}
+
+#[test]
+fn files_a_power_cut_damaged_in_an_older_store_are_set_aside_and_block_nothing() {
+    for half in [false, true] {
+        let env = Env::new(BackendKind::Git);
+        let p = prov("a");
+        let source = loom_vcs_fixtures::git::Repo::init(&env.dir.path().join("clone"));
+        source.commit(&[("dir/a.txt", "a\n"), ("b.txt", "b\n")], "first");
+        env.store.import_git_ref(&source.path, "refs/heads/main", "t", &p).unwrap();
+        let root = env.store.root_commit_id();
+        let kept =
+            env.store.write_change(&Rev::Commit(&root), &[("f", Some(b"kept\n"))], "kept", &p).unwrap().commit_id;
+        let git_dir = env.store.git_dir();
+        let cut = |path: &std::path::Path| {
+            let bytes = std::fs::read(path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            std::fs::write(path, if half { &bytes[..bytes.len() / 2] } else { b"" }).unwrap();
+        };
+        // A published commit whose keep ref was cut.
+        cut(&git_dir.join("refs/jj/keep").join(&kept));
+        // What a writer left that published nothing: a commit, its blob cut, and its keep ref, both whole.
+        let next = source.commit(&[("dir/a.txt", "changed\n")], "second");
+        for id in source.out(&["rev-list", "--objects", "--no-object-names", &next, "^HEAD^"]).lines() {
+            let path = git_dir.join("objects").join(&id[..2]).join(&id[2..]);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::copy(source.path.join(".git/objects").join(&id[..2]).join(&id[2..]), &path).unwrap();
+        }
+        let blob = source.out(&["rev-parse", "HEAD:dir/a.txt"]);
+        cut(&git_dir.join("objects").join(&blob[..2]).join(&blob[2..]));
+        std::fs::write(git_dir.join("refs/jj/keep").join(&next), format!("{next}\n")).unwrap();
+        let layout = env.store.root().join("store.toml");
+        let text = std::fs::read_to_string(&layout).unwrap();
+        std::fs::write(&layout, text.replace("format = 2", "format = 1").replace("min_readers = 2", "min_readers = 1"))
+            .unwrap();
+
+        let store = env.reopen();
+        let torn = env.store.root().join("torn");
+        assert_eq!(torn.join("objects").read_dir().unwrap().count(), 1, "half {half}: the blob");
+        assert_eq!(torn.join("refs").read_dir().unwrap().count(), 2, "half {half}: both refs");
+        assert_consistent(&store);
+        store.maintain().unwrap();
+        let imported = store.import_git_ref(&source.path, "refs/heads/main", "t", &p).unwrap();
+        assert_eq!(imported.commit_id, next);
+        assert_eq!(store.read_file(&Rev::Bookmark("t"), "dir/a.txt").unwrap().unwrap(), b"changed\n", "half {half}");
+        assert_consistent(&store);
+        assert!(std::fs::read_to_string(&layout).unwrap().contains("format = 2"), "looked at once");
+    }
 }
