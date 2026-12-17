@@ -289,3 +289,26 @@ both_backends!(a_stack_rebased_away_and_back_within_one_second_gets_new_commits,
     assert_eq!(file(&wc, "g.txt").unwrap(), "two\n");
     assert_eq!(file(&wc, "x.txt"), None);
 });
+
+both_backends!(ancestors_are_counted_and_the_log_reads_newest_first, |kind| {
+    let env = Env::new(kind);
+    let p = prov("a");
+    let mut tip = env.store.root_commit_id();
+    let mut ids = vec![];
+    for i in 0..5 {
+        let c = env
+            .store
+            .write_change(&Rev::Commit(&tip), &[("f.txt", Some(format!("{i}\n").as_bytes()))], &format!("c{i}"), &p)
+            .unwrap();
+        tip = c.commit_id.clone();
+        ids.push(c);
+    }
+    // A sibling that is not part of the tip's history.
+    env.store.write_change(&Rev::Commit(&ids[1].commit_id), &[("g.txt", Some(b"g\n"))], "side", &p).unwrap();
+    assert_eq!(env.store.ancestor_count(&Rev::Commit(&tip)).unwrap(), 6, "five commits and the root");
+    let log = env.store.log(&Rev::Commit(&tip), 3).unwrap();
+    let got: Vec<&str> = log.iter().map(|c| c.description.as_str()).collect();
+    assert_eq!(got, vec!["c4", "c3", "c2"]);
+    assert_eq!(log[0].commit_id, tip);
+    assert_eq!(env.store.log(&Rev::Commit(&tip), 100).unwrap().len(), 6);
+});
