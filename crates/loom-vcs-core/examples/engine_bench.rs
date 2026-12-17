@@ -366,10 +366,11 @@ fn add_keep_refs(git_dir: &Path, base: &str, n: usize) {
 
 fn timed_fetch(store_git: &Path, remote: &Path, negotiation_tips: bool) -> f64 {
     // A new commit on the remote, so every fetch has something to bring.
-    let head = git_text(remote, &["rev-parse", "refs/heads/main"]);
-    let tree = git_text(remote, &["rev-parse", "refs/heads/main^{tree}"]);
+    let branch = git_text(remote, &["symbolic-ref", "HEAD"]);
+    let head = git_text(remote, &["rev-parse", &branch]);
+    let tree = git_text(remote, &["rev-parse", &format!("{branch}^{{tree}}")]);
     let new = git_text(remote, &["commit-tree", &tree, "-p", &head, "-m", "remote work"]);
-    git_in(remote, &["update-ref", "refs/heads/main", &new]);
+    git_in(remote, &["update-ref", &branch, &new]);
     let mut args = vec!["-c", "protocol.file.allow=always", "fetch", "--quiet", "--no-tags"];
     if negotiation_tips {
         args.push("--negotiation-tip=refs/remotes/origin/*");
