@@ -19,6 +19,8 @@ pub struct StoreOptions {
     pub fixed_time: Option<String>,
     /// A seed for change ids, so tests get the same ids on every run.
     pub id_seed: Option<u64>,
+    /// When keep refs are folded into the archive chain.
+    pub keep: crate::engine::store_git::KeepPolicy,
 }
 
 pub(crate) fn user_settings(opts: &StoreOptions) -> Result<UserSettings> {

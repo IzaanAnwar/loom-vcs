@@ -9,6 +9,9 @@
 //!   describe <text>           describe the working copy's change
 //!   add [parent]              make the working copy, on a commit (the root commit when none is given)
 //!   edit <commit>             make the working copy, editing an existing change
+//!   fold                      fold the store's keep refs into its archive chain
+//!   import <git> <ref> <bm>   import a ref from a git repository as bookmark <bm>
+//!   rebase <change> <commit>  rebase a change (and its descendants) onto a commit
 
 use std::path::Path;
 
@@ -24,6 +27,7 @@ fn main() {
         identity: Identity { name: "Crash Child".into(), email: "child@example.com".into() },
         fixed_time: Some("2026-01-02T03:04:05Z".into()),
         id_seed: None,
+        keep: Default::default(),
     };
     let store = Repo::open(Path::new(store), &opts).expect("opening the store");
     let prov: Provenance = [("loom.via".to_string(), "crash-child".to_string())].into();
@@ -40,6 +44,11 @@ fn main() {
         ("add", []) => store.add_working_copy(wc, wc_path, None, &prov).map(|_| ()),
         ("add", [parent]) => store.add_working_copy(wc, wc_path, Some(&Rev::Commit(parent)), &prov).map(|_| ()),
         ("edit", [commit]) => store.edit_working_copy(wc, wc_path, &Rev::Commit(commit), &prov).map(|_| ()),
+        ("fold", []) => store.fold_keep_refs().map(|_| ()),
+        ("import", [git, git_ref, bookmark]) => {
+            store.import_git_ref(Path::new(git), git_ref, bookmark, &prov).map(|_| ())
+        }
+        ("rebase", [change, onto]) => store.rebase(&Rev::Change(change), &Rev::Commit(onto), &prov).map(|_| ()),
         _ => {
             eprintln!("unknown action {action} {rest:?}");
             std::process::exit(2);
