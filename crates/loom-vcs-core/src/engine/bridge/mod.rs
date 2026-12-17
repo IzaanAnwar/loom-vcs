@@ -77,20 +77,6 @@ impl Repo {
         Ok(first.transpose().ctx("finding the commit's conflicted ancestors")?.map(|id| id.hex()))
     }
 
-    /// Exports into any git repository (used to prove that export does not depend on the target).
-    pub fn export_git_to(&self, rev: &Rev<'_>, git_dir: &Path) -> Result<String> {
-        let repo = self.head()?;
-        let commit = self.resolve(&repo, rev)?;
-        match self.store_impl() {
-            StoreImpl::Git(_) => {
-                let _ = (commit, git_dir);
-                Err(Error::Refused("the git backend's commits already are git commits".into()))
-            }
-            #[cfg(feature = "native-store")]
-            StoreImpl::Native(native) => native.export_to(commit.id(), git_dir),
-        }
-    }
-
     /// Writes a bundle of `rev` and its ancestors that are not ancestors of `have`, to send to another store.
     pub fn bundle_export(&self, rev: &Rev<'_>, have: &[Rev<'_>], out: &Path) -> Result<()> {
         let repo = self.head()?;
@@ -98,8 +84,6 @@ impl Repo {
         let have: Vec<CommitId> =
             have.iter().map(|r| self.resolve(&repo, r).map(|c| c.id().clone())).collect::<Result<_>>()?;
         match self.store_impl() {
-            #[cfg(feature = "native-store")]
-            StoreImpl::Native(native) => native.bundle_export(tip.id(), &have, out),
             StoreImpl::Git(store) => {
                 let git_dir = store.git_dir();
                 let tip_ref = format!("refs/loom/bundle/{}", tip.id().hex());
@@ -117,8 +101,6 @@ impl Repo {
     /// as one change with two commits (divergent), never as an overwrite.
     pub fn bundle_import(&self, bundle_path: &Path, provenance: &Provenance) -> Result<Vec<ChangeInfo>> {
         let ids: Vec<CommitId> = match self.store_impl() {
-            #[cfg(feature = "native-store")]
-            StoreImpl::Native(native) => native.bundle_import(bundle_path)?,
             StoreImpl::Git(store) => {
                 // Only the objects: refs to them are made once all of them are known to be there.
                 let bundle = bundle_path.display().to_string();
