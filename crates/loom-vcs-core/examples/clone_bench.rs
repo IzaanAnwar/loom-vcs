@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use loom_vcs_core::clone::{self, Method};
+use loom_vcs_core::wc::clone::{self, Method};
 
 fn count(dir: &Path) -> (u64, u64) {
     let (mut files, mut bytes) = (0, 0);

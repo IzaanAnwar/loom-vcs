@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use loom_vcs_core::engine::{BackendKind, Identity, Provenance, Store, StoreOptions};
+use loom_vcs_core::engine::{BackendKind, Identity, Provenance, Repo, StoreOptions};
 
 pub const TIME: &str = "2026-01-02T03:04:05Z";
 
@@ -21,7 +21,7 @@ pub fn prov(agent: &str) -> Provenance {
 /// A store plus one working-copy directory in a scratch directory.
 pub struct Env {
     pub dir: tempfile::TempDir,
-    pub store: Store,
+    pub store: Repo,
 }
 
 impl Env {
@@ -31,7 +31,7 @@ impl Env {
 
     pub fn with_seed(kind: BackendKind, seed: u64) -> Self {
         let dir = loom_vcs_fixtures::scratch();
-        let store = Store::init(&dir.path().join("store"), kind, &opts(seed)).expect("init store");
+        let store = Repo::init(&dir.path().join("store"), kind, &opts(seed)).expect("init store");
         Self { dir, store }
     }
 
@@ -43,8 +43,8 @@ impl Env {
 
     /// Opens the store again, as another process would. Its change ids come from fresh randomness, so they never
     /// repeat ids the first handle generated.
-    pub fn reopen(&self) -> Store {
-        Store::open(self.store.root(), &StoreOptions { id_seed: None, ..opts(0) }).expect("reopen")
+    pub fn reopen(&self) -> Repo {
+        Repo::open(self.store.root(), &StoreOptions { id_seed: None, ..opts(0) }).expect("reopen")
     }
 }
 
@@ -52,7 +52,7 @@ pub fn file(root: &Path, rel: &str) -> Option<String> {
     std::fs::read_to_string(root.join(rel)).ok()
 }
 
-/// Runs `$body` once for the git backend and once for the native store, as two tests.
+/// Runs `$body` once for the git backend and, with the `native-store` feature, once for the frozen native store.
 #[macro_export]
 macro_rules! both_backends {
     ($name:ident, |$kind:ident| $body:block) => {
@@ -63,6 +63,7 @@ macro_rules! both_backends {
             fn git() {
                 run(loom_vcs_core::engine::BackendKind::Git)
             }
+            #[cfg(feature = "native-store")]
             #[test]
             fn native() {
                 run(loom_vcs_core::engine::BackendKind::Native)

@@ -399,6 +399,160 @@ impl Backend for NativeBackend {
     }
 }
 
+/// The native store behind the store contract. Frozen: kept only until the git-backend store's fetch passes its gate.
+#[derive(Debug)]
+pub(crate) struct NativeStore {
+    root: PathBuf,
+    git_dir: PathBuf,
+    backend: std::sync::Arc<NativeBackend>,
+    stores: crate::engine::store_git::JjStores,
+}
+
+impl NativeStore {
+    pub(crate) fn init(root: &Path, settings: &jj_lib::settings::UserSettings) -> crate::Result<()> {
+        use crate::error::EngineContext as _;
+        gix::init_bare(root.join(crate::engine::store_git::GIT_DIR)).ctx("creating the store's git repository")?;
+        crate::engine::store_git::init_jj_stores(root, settings, &|_, path| Ok(Box::new(NativeBackend::init(path)?)))
+    }
+
+    pub(crate) fn open(root: &Path) -> crate::Result<Self> {
+        use crate::error::EngineContext as _;
+        let path = root.join(crate::engine::store_git::REPO_DIR).join("store");
+        let backend = std::sync::Arc::new(NativeBackend::load(&path).ctx("loading the native store")?);
+        let stores = crate::engine::store_git::JjStores::load(root, backend.root_commit_id())?;
+        Ok(Self { root: root.to_path_buf(), git_dir: root.join(crate::engine::store_git::GIT_DIR), backend, stores })
+    }
+
+    pub(crate) fn native(&self) -> &NativeBackend {
+        &self.backend
+    }
+
+    /// Exports into any git repository; into the store's own one, the export is recorded in the git map.
+    pub(crate) fn export_to(&self, id: &CommitId, git_dir: &Path) -> crate::Result<String> {
+        use crate::error::EngineContext as _;
+        let target = crate::engine::bridge::open_git_readonly(git_dir)?;
+        let native = self.native();
+        if git_dir != self.git_dir {
+            let git = bridge::Bridge::fresh(native, &target).export_commit(id).ctx("exporting to git")?;
+            return Ok(git.to_string());
+        }
+        let git = native.batch(|| bridge::Bridge::new(native, &target).export_commit(id)).ctx("exporting to git")?;
+        Ok(git.to_string())
+    }
+
+    pub(crate) fn bundle_export(&self, tip: &CommitId, have: &[CommitId], out: &Path) -> crate::Result<()> {
+        use crate::error::EngineContext as _;
+        let bytes = bundle::export(self.native(), std::slice::from_ref(tip), have).ctx("writing a bundle")?;
+        std::fs::write(out, bytes).map_err(crate::Error::io(out.display()))
+    }
+
+    pub(crate) fn bundle_import(&self, path: &Path) -> crate::Result<Vec<CommitId>> {
+        use crate::error::EngineContext as _;
+        let bytes = std::fs::read(path).map_err(crate::Error::io(path.display()))?;
+        bundle::import(self.native(), &bytes).ctx("reading a bundle")
+    }
+}
+
+impl crate::engine::store::Store for NativeStore {
+    fn kind(&self) -> crate::engine::store::BackendKind {
+        crate::engine::store::BackendKind::Native
+    }
+
+    fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn backend(&self) -> Box<dyn Backend> {
+        Box::new(crate::engine::store::Shared(self.backend.clone()))
+    }
+
+    fn op_store(&self) -> std::sync::Arc<dyn jj_lib::op_store::OpStore> {
+        self.stores.op_store.clone()
+    }
+
+    fn op_heads_store(&self) -> std::sync::Arc<dyn jj_lib::op_heads_store::OpHeadsStore> {
+        self.stores.op_heads.clone()
+    }
+
+    fn index_store(&self) -> std::sync::Arc<dyn jj_lib::index_store::IndexStore> {
+        self.stores.index.clone()
+    }
+
+    fn workspace_store(&self) -> std::sync::Arc<dyn jj_lib::workspace_store::WorkspaceStore> {
+        self.stores.workspace.clone()
+    }
+
+    fn submodule_store(&self) -> std::sync::Arc<dyn jj_lib::submodule_store::SubmoduleStore> {
+        self.stores.submodule.clone()
+    }
+
+    fn import_git(
+        &self,
+        source: &crate::engine::store::GitObjectSource,
+        refs: &[crate::engine::store::ImportRef],
+    ) -> crate::Result<crate::engine::store::ImportReport> {
+        use crate::error::EngineContext as _;
+        let crate::engine::store::GitObjectSource::Repository(path) = source;
+        let repo = crate::engine::bridge::open_git_readonly(path)?;
+        let mut report = crate::engine::store::ImportReport::default();
+        for import in refs {
+            let tip = repo
+                .find_reference(import.source_ref.as_str())
+                .ctx("finding the git ref")?
+                .peel_to_commit()
+                .ctx("peeling the git ref to a commit")?
+                .id;
+            let native = self.native();
+            let id =
+                native.batch(|| bridge::Bridge::new(native, &repo).import_commit(tip)).ctx("importing from git")?;
+            report.refs.push((import.clone(), id));
+        }
+        Ok(report)
+    }
+
+    fn export_git(&self, commit: &CommitId) -> crate::Result<crate::engine::store::GitId> {
+        self.export_to(commit, &self.git_dir).map(crate::engine::store::GitId)
+    }
+
+    fn git_dir(&self) -> &Path {
+        &self.git_dir
+    }
+
+    fn mark_left(&self, _commit: &CommitId, _how: crate::engine::store::LeftHow) -> crate::Result<()> {
+        Err(crate::Error::Unavailable("the native store is frozen".into()))
+    }
+
+    fn ensure_present(
+        &self,
+        _ids: &[crate::engine::store::GitId],
+        _from: &crate::engine::store::FetchSource,
+    ) -> crate::Result<()> {
+        Err(crate::Error::Unavailable("the native store is frozen".into()))
+    }
+
+    fn provenance(&self, _commit: &CommitId) -> crate::Result<std::collections::BTreeMap<String, String>> {
+        Err(crate::Error::Unavailable("the native store is frozen".into()))
+    }
+
+    fn records_since(
+        &self,
+        _cursor: &crate::engine::store::StoreCursor,
+    ) -> crate::Result<crate::engine::store::RecordStream> {
+        Err(crate::Error::Unavailable("the native store is frozen".into()))
+    }
+
+    fn apply_records(
+        &self,
+        _records: crate::engine::store::RecordStream,
+    ) -> crate::Result<crate::engine::store::StoreCursor> {
+        Err(crate::Error::Unavailable("the native store is frozen".into()))
+    }
+
+    fn fsck(&self, _depth: crate::engine::store::FsckDepth) -> crate::Result<crate::engine::store::FsckReport> {
+        Err(crate::Error::Unavailable("the native store is frozen".into()))
+    }
+}
+
 /// Bundles carry native objects between stores unchanged, so a change keeps its commit ids on every device.
 pub(crate) mod bundle {
     use std::collections::{HashSet, VecDeque};

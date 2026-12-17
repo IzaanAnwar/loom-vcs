@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use loom_vcs_core::engine::{BackendKind, Identity, Provenance, Rev, Store, StoreOptions};
+use loom_vcs_core::engine::{BackendKind, Identity, Provenance, Repo as Store, Rev, StoreOptions};
 
 fn opts() -> StoreOptions {
     StoreOptions {
@@ -42,9 +42,14 @@ fn prov(who: &str) -> Provenance {
 fn kind(arg: &str) -> BackendKind {
     match arg {
         "git" => BackendKind::Git,
+        #[cfg(feature = "native-store")]
         "native" => BackendKind::Native,
         other => panic!("unknown backend {other}"),
     }
+}
+
+fn is_native(k: BackendKind) -> bool {
+    k != BackendKind::Git
 }
 
 fn ms(d: Duration) -> f64 {
@@ -266,12 +271,14 @@ fn history(kind_arg: &str, source: &Path, work: &Path) {
     let target = work.join("export.git");
     Command::new("git").args(["init", "--quiet", "--bare"]).arg(&target).status().unwrap();
     let t = Instant::now();
-    let tip = match k {
-        BackendKind::Native => store.export_git_to(&Rev::Bookmark("trunk"), &target).unwrap(),
-        BackendKind::Git => store.export_git(&Rev::Bookmark("trunk")).unwrap(),
+    let native = is_native(k);
+    let tip = if native {
+        store.export_git_to(&Rev::Bookmark("trunk"), &target).unwrap()
+    } else {
+        store.export_git(&Rev::Bookmark("trunk")).unwrap()
     };
     let export = t.elapsed();
-    let check_repo = if k == BackendKind::Native { target.clone() } else { store.git_dir() };
+    let check_repo = if native { target.clone() } else { store.git_dir() };
     let out = Command::new("git").arg("--git-dir").arg(&check_repo).args(["rev-list", &tip]).output().unwrap();
     let back: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(str::to_string).collect();
     println!(
@@ -279,7 +286,7 @@ fn history(kind_arg: &str, source: &Path, work: &Path) {
         ids.len(),
         import.as_secs_f64(),
         export.as_secs_f64(),
-        tip == imported.commit_id || k == BackendKind::Native && tip == ids[0],
+        tip == imported.commit_id || native && tip == ids[0],
         back == ids
     );
 }
