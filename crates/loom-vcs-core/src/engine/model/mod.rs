@@ -262,7 +262,8 @@ impl Repo {
         Self::open(root, opts)
     }
 
-    /// Opens an existing store.
+    /// Opens an existing store. A copy of a store's directory replaces the original: both are the same writer to a
+    /// remote, so either may drop what the other pushed.
     pub fn open(root: &Path, opts: &StoreOptions) -> Result<Self> {
         let settings = settings::user_settings(opts)?;
         let store = match store_git::recorded_backend(root)?.as_str() {
