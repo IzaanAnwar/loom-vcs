@@ -233,7 +233,8 @@ fn carry_edits(current: &MergedTree, base: MergedTree, disk: &MergedTree) -> Res
 pub(super) fn save_state(files: &mut TreeState, state: &Path) -> Result<()> {
     kill_point("wc.finish.before");
     files.save().ctx("saving the working copy's state")?;
-    durable::sync_dir(state)
+    durable::sync_dir(state)?;
+    durable::order(state)
 }
 
 /// Reads what is on disk into `files`. Returns whether anything is to be saved.

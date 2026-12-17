@@ -1,31 +1,29 @@
 //! Making writes survive a power cut.
 //!
-//! The rule: a file found on disk proves nothing. Another process may have written it and been killed before it
-//! flushed anything, so it can still be lost with the power. A process publishes an operation, archives a commit or
-//! removes a second copy only on the strength of what it flushed itself, or of what an already published operation
-//! names (its own publisher flushed that first). `Durability` is the one place this holds:
+//! The rule: a file gets its name in the store only after its content is flushed, so a name found there means the
+//! content is there too, whoever wrote it. jj and gix flush neither objects nor refs, so they write both into a
+//! private git directory (`incoming`). `Durability::flush` moves them into the store, each under its own name: content
+//! first, then the objects, then the refs that name them. `git` flushes what it writes before naming it once it is
+//! told to (`git_cmd`), and jj does the same for its operations, metadata tables and index.
 //!
-//! - every file this process writes is recorded in `Pending`, even when it already existed;
-//! - every pack is flushed once by each process that relies on the store, whoever wrote it, because any object a
-//!   write finds already stored may sit in it;
-//! - history that this process did not write (an import, commits being archived) is adopted first
-//!   (`GitStore::adopt`), which records the loose objects it reaches;
-//! - a loose object is removed only for a pack this process flushed.
+//! A name is an entry of its directory, and stays only once that is flushed. A process flushes the directory of every
+//! object it relies on, also of one it found there: whoever named it may have been killed before doing so.
 //!
-//! jj and gix write objects, operation files and metadata without flushing directory entries, and gix does not
-//! flush object contents at all, so directories are recorded and flushed along with files.
-//!
-//! On Apple storage `fsync` only hands data to the drive, which may still lose it; `F_FULLFSYNC` empties the drive's
-//! cache for the whole device. So each file and directory gets a plain `fsync`, and one barrier (`F_FULLFSYNC`)
-//! then makes all of them durable at once. On Linux `fsync` already reaches stable storage and the barrier is free.
+//! On Apple storage `fsync` only hands data to the drive, which may still lose or reorder it. `order` makes everything
+//! before it reach the disk before anything after it, and one `barrier` (`F_FULLFSYNC`) makes all of it durable. On
+//! Linux `fsync` already reaches stable storage and both are free.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Mutex, MutexGuard};
 
+use super::REPO_DIR;
+use super::incoming::Incoming;
+use super::keep::KEEP_PREFIX;
 use super::op_heads::Flush;
+use super::provenance::ProvenanceLog;
 use crate::error::{Error, Result};
 use crate::fault::{Flushed, journal_flush, kill_point};
 
@@ -62,12 +60,11 @@ pub(crate) fn sync_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Flushes one file's contents, unless it is gone: files in the store are only ever removed once something durable
-/// holds the same content (a pack for a loose object, the archive chain for a keep ref).
-fn sync_file_if_present(path: &Path) -> Result<()> {
-    match sync_file(path) {
+/// Whether `done` worked; a file that is not there counts as nothing to do.
+fn if_present<T>(done: Result<T>) -> Result<()> {
+    match done {
         Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => Ok(()),
-        done => done,
+        done => done.map(drop),
     }
 }
 
@@ -92,201 +89,147 @@ pub(crate) fn sync_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Tells the drive to write everything flushed so far, with the Apple command `command`.
+#[cfg(target_vendor = "apple")]
+fn drain(any_path_on_volume: &Path, command: libc::c_int) -> Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let file = File::open(any_path_on_volume).map_err(Error::io(any_path_on_volume.display()))?;
+    if unsafe { libc::fcntl(file.as_raw_fd(), command) } == 0 {
+        return Ok(());
+    }
+    Err(Error::io(any_path_on_volume.display())(std::io::Error::last_os_error()))
+}
+
+/// Makes everything flushed so far reach the disk before anything written later.
+pub(crate) fn order(any_path_on_volume: &Path) -> Result<()> {
+    // Not every file system there knows the cheaper command.
+    #[cfg(target_vendor = "apple")]
+    drain(any_path_on_volume, libc::F_BARRIERFSYNC).or_else(|_| drain(any_path_on_volume, libc::F_FULLFSYNC))?;
+    journal_flush(Flushed::Order, any_path_on_volume);
+    Ok(())
+}
+
 /// Makes everything flushed so far durable.
 pub(crate) fn barrier(any_path_on_volume: &Path) -> Result<()> {
     #[cfg(target_vendor = "apple")]
-    {
-        use std::os::fd::AsRawFd as _;
-        let file = File::open(any_path_on_volume).map_err(Error::io(any_path_on_volume.display()))?;
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } != 0 {
-            return Err(Error::io(any_path_on_volume.display())(std::io::Error::last_os_error()));
-        }
-    }
+    drain(any_path_on_volume, libc::F_FULLFSYNC)?;
     journal_flush(Flushed::Barrier, any_path_on_volume);
     Ok(())
 }
 
-/// Paths written since the last flush. Shared by everything in the store that writes on a transaction's behalf.
+/// What was written into `incoming` and is not in the store yet, as paths in a git directory.
 #[derive(Debug, Default)]
-pub(crate) struct Pending {
-    inner: Mutex<PendingSet>,
+struct Written {
+    /// In the order they were written, which puts an object after those it names.
+    objects: Vec<PathBuf>,
+    refs: Vec<PathBuf>,
 }
 
-#[derive(Debug, Default)]
-struct PendingSet {
-    files: BTreeSet<PathBuf>,
-    dirs: BTreeSet<PathBuf>,
-}
-
-impl Pending {
-    /// Records a file that was created or rewritten; its directory is flushed too.
-    pub(crate) fn file(&self, path: PathBuf) {
-        let mut set = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dir) = path.parent() {
-            set.dirs.insert(dir.to_path_buf());
-        }
-        set.files.insert(path);
-    }
-
-    /// Records a loose object of `git_dir`. Its two-letter directory may be as new as the object, whoever made it, so
-    /// `objects/` is flushed as well. An object that is already packed has no loose file; the flush skips it.
-    pub(crate) fn object(&self, git_dir: &Path, hex: &str) {
-        let objects = git_dir.join("objects");
-        self.file_in_tree(objects.join(&hex[..2]).join(&hex[2..]), &objects);
-    }
-
-    /// Records a file that may sit in directories created along with it: its directory and every directory up to
-    /// and including `top` are flushed too, so a new directory's own entry in its parent is never lost.
-    pub(crate) fn file_in_tree(&self, path: PathBuf, top: &Path) {
-        let mut set = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut dir = path.parent();
-        while let Some(d) = dir {
-            set.dirs.insert(d.to_path_buf());
-            if d == top || !d.starts_with(top) {
-                break;
-            }
-            dir = d.parent();
-        }
-        set.files.insert(path);
-    }
-
-    /// Flushes every recorded file, then every recorded directory, and leaves them unrecorded; on an error they stay
-    /// recorded. Issues no barrier.
-    fn flush(&self) -> Result<()> {
-        let set = std::mem::take(&mut *self.inner.lock().unwrap_or_else(|e| e.into_inner()));
-        let done = set.files.iter().try_for_each(|file| sync_file_if_present(file));
-        let done = done.and_then(|()| set.dirs.iter().try_for_each(|dir| sync_dir(dir)));
-        if done.is_err() {
-            self.restore(set);
-        }
-        done
-    }
-
-    fn restore(&self, set: PendingSet) {
-        let mut now = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        now.files.extend(set.files);
-        now.dirs.extend(set.dirs);
-    }
-}
-
-/// The gate in front of everything that relies on the store's files: see the rule at the top of this module.
+/// The gate every published operation passes: see the rule at the top of this module.
 #[derive(Debug)]
 pub(crate) struct Durability {
     root: PathBuf,
     git_dir: PathBuf,
-    /// jj's table of commit metadata.
-    extras: PathBuf,
-    pending: Arc<Pending>,
-    /// Packs and metadata tables this process made durable, by path: each is named by its content and never
-    /// rewritten. Held for a whole flush, so a flush never returns while another is still flushing files it took
-    /// from `pending`.
-    durable: Mutex<HashSet<PathBuf>>,
+    incoming: Incoming,
+    written: Mutex<Written>,
+    /// Held for a whole flush, so a flush never returns while another is still moving files it took from `written`.
+    flushing: Mutex<()>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Durability {
-    pub(crate) fn new(root: &Path, git_dir: &Path, extras: PathBuf, pending: Arc<Pending>) -> Self {
+    pub(crate) fn new(root: &Path, git_dir: &Path, incoming: Incoming) -> Self {
         Self {
             root: root.to_path_buf(),
             git_dir: git_dir.to_path_buf(),
-            extras,
-            pending,
-            durable: Mutex::new(HashSet::new()),
+            incoming,
+            written: Mutex::default(),
+            flushing: Mutex::default(),
         }
     }
 
-    /// Flushes the packs this process has not made durable yet.
-    fn flush_packs(&self, durable: &HashSet<PathBuf>, flushed: &mut Vec<PathBuf>) -> Result<()> {
-        let dir = self.git_dir.join("objects/pack");
-        let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(()) };
-        let before = flushed.len();
-        for path in entries.filter_map(|e| e.ok()).map(|e| e.path()) {
-            // git builds packs under temporary names and renames them.
-            let is_pack = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("pack-"));
-            if is_pack && !durable.contains(&path) {
-                sync_file_if_present(&path)?;
-                flushed.push(path);
-            }
-        }
-        if flushed.len() > before {
-            sync_dir(&dir)?;
-            sync_dir(&self.git_dir.join("objects"))?;
-        }
-        Ok(())
+    /// Records an object jj wrote, or found in the store and relies on.
+    pub(crate) fn object(&self, hex: &str) {
+        lock(&self.written).objects.push(Path::new("objects").join(&hex[..2]).join(&hex[2..]));
     }
 
-    /// Flushes jj's metadata table: each head marker and the chain of table files under it. A marker whose chain
-    /// lost a file makes every commit unreadable.
-    fn flush_extras(&self, durable: &HashSet<PathBuf>, flushed: &mut Vec<PathBuf>) -> Result<()> {
-        let heads = self.extras.join("heads");
-        let Ok(entries) = std::fs::read_dir(&heads) else { return Ok(()) };
-        for head in entries.filter_map(|e| e.ok()) {
-            let mut next = Some(self.extras.join(head.file_name()));
-            while let Some(table) = next.take_if(|t| !durable.contains(t) && !flushed.contains(t)) {
-                // A damaged chain is set aside when the store is next opened.
-                let Ok(parent) = table_parent(&table) else { break };
-                sync_file(&table)?;
-                flushed.push(table);
-                next = parent.map(|name| self.extras.join(name));
-            }
-        }
-        sync_dir(&self.extras)?;
-        sync_dir(&heads)
+    /// Records the ref jj made so that git's garbage collection never removes a commit.
+    pub(crate) fn keep_ref(&self, hex: &str) {
+        lock(&self.written).refs.push(Path::new(KEEP_PREFIX).join(hex));
     }
 
-    /// Removes loose objects that a pack made durable by this process also holds. A pack another process is still
-    /// installing does not count, however complete it looks.
-    pub(crate) fn prune_packed(&self) -> Result<()> {
-        let durable = self.durable.lock().unwrap_or_else(|e| e.into_inner());
-        let mut indexes = vec![];
-        for index in durable.iter().filter(|p| p.extension().is_some_and(|e| e == "idx")) {
-            if durable.contains(&index.with_extension("pack")) {
-                let opened = gix::odb::pack::index::File::at(index, gix::hash::Kind::Sha1);
-                indexes.push(opened.map_err(|e| Error::Engine {
-                    context: format!("reading {}", index.display()),
-                    message: e.to_string(),
-                })?);
+    /// Makes sure of the names of every object in the store, for history this process relies on and did not write.
+    pub(crate) fn flush_object_names(&self) -> Result<()> {
+        let objects = self.git_dir.join("objects");
+        for entry in std::fs::read_dir(&objects).map_err(Error::io(objects.display()))? {
+            let entry = entry.map_err(Error::io(objects.display()))?;
+            if entry.file_type().map_err(Error::io(entry.path().display()))?.is_dir() {
+                sync_dir(&entry.path())?;
             }
         }
-        for (id, path) in loose_objects(&self.git_dir) {
-            if indexes.iter().any(|index| index.lookup(id).is_some()) {
-                match std::fs::remove_file(&path) {
-                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(Error::io(path.display())(e)),
-                    _ => {}
+        sync_dir(&objects)?;
+        order(&objects)
+    }
+
+    /// Moves `paths`, whose content is flushed, into the store and flushes the directories they are in.
+    fn place(&self, paths: &[PathBuf]) -> Result<()> {
+        let mut dirs = BTreeSet::new();
+        for path in paths {
+            let (from, to) = (self.incoming.git_dir().join(path), self.git_dir.join(path));
+            dirs.extend(to.ancestors().skip(1).take_while(|dir| *dir != self.git_dir).map(Path::to_path_buf));
+            loop {
+                // Both are named by what they hold, so one that is there already is the same.
+                let moved = if to.exists() { std::fs::remove_file(&from) } else { std::fs::rename(&from, &to) };
+                match moved {
+                    Err(e) if e.kind() == ErrorKind::NotFound && from.exists() => {
+                        // git removes a directory of refs with its last one, at any moment.
+                        let dir = to.parent().expect("a directory above");
+                        std::fs::create_dir_all(dir).map_err(Error::io(dir.display()))?;
+                    }
+                    done => break if_present(done.map_err(Error::io(to.display())))?,
                 }
             }
         }
-        Ok(())
+        kill_point("flush.moved");
+        dirs.iter().try_for_each(|dir| sync_dir(dir))?;
+        order(&self.git_dir)
+    }
+
+    fn flush_written(&self, written: &Written) -> Result<()> {
+        for path in written.objects.iter().chain(&written.refs) {
+            if_present(sync_file(&self.incoming.git_dir().join(path)))?;
+        }
+        if_present(sync_file(&self.root.join(ProvenanceLog::FILE)))?;
+        order(&self.root)?;
+        kill_point("flush.contents.after");
+        // An object jj found in the store may be in a pack that a killed import left.
+        sync_dir(&self.git_dir.join("objects/pack"))?;
+        self.place(&written.objects)?;
+        kill_point("flush.objects.after");
+        self.place(&written.refs)?;
+        let jj = self.root.join(REPO_DIR);
+        for dir in ["op_store/operations", "op_store/views", "store/extra", "store/extra/heads"] {
+            sync_dir(&jj.join(dir))?;
+        }
+        barrier(&self.root)
     }
 }
 
 impl Flush for Durability {
     fn flush(&self) -> Result<()> {
-        let mut durable = self.durable.lock().unwrap_or_else(|e| e.into_inner());
-        let mut flushed = vec![];
-        self.pending.flush()?;
-        self.flush_packs(&durable, &mut flushed)?;
-        self.flush_extras(&durable, &mut flushed)?;
-        barrier(&self.root)?;
-        durable.extend(flushed);
-        Ok(())
-    }
-}
-
-/// The loose objects of `git_dir`, each with its file.
-pub(crate) fn loose_objects(git_dir: &Path) -> Vec<(gix::ObjectId, PathBuf)> {
-    let list = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| e.ok());
-    let mut out = vec![];
-    for fanout in list(&git_dir.join("objects")) {
-        let prefix = fanout.file_name();
-        let Some(prefix) = prefix.to_str().filter(|p| p.len() == 2) else { continue };
-        for object in list(&fanout.path()) {
-            let hex = format!("{prefix}{}", object.file_name().to_string_lossy());
-            if let Ok(id) = gix::ObjectId::from_hex(hex.as_bytes()) {
-                out.push((id, object.path()));
-            }
+        let _one = lock(&self.flushing);
+        let written = std::mem::take(&mut *lock(&self.written));
+        let done = self.flush_written(&written);
+        if done.is_err() {
+            let mut now = lock(&self.written);
+            now.objects.splice(0..0, written.objects);
+            now.refs.splice(0..0, written.refs);
         }
+        done
     }
-    out
 }
 
 /// The parent file a file of jj's metadata table names, if any. Reads only the header: a length, the parent's name
@@ -321,24 +264,12 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         f.write_all(bytes).map_err(Error::io(tmp.display()))?;
     }
     sync_file(&tmp)?;
+    order(&tmp)?;
     kill_point("write_atomic.rename.before");
     std::fs::rename(&tmp, path).map_err(Error::io(path.display()))?;
-    // The data flushed above now lives under its final name.
-    journal_flush(Flushed::File, path);
+    kill_point("write_atomic.renamed");
     sync_dir(dir)?;
     barrier(dir)
-}
-
-/// Flushes a git ref of `git_dir` (its loose file, or `packed-refs` once packed) and every directory from the ref's
-/// own up to `git_dir`, so a ref whose directories were created with it survives a power cut. Issues no barrier.
-pub(crate) fn sync_ref(git_dir: &Path, name: &str) -> Result<()> {
-    let loose = git_dir.join(name);
-    if loose.is_file() {
-        sync_file(&loose)?;
-    } else if git_dir.join("packed-refs").is_file() {
-        sync_file(&git_dir.join("packed-refs"))?;
-    }
-    loose.ancestors().skip(1).take_while(|dir| dir.starts_with(git_dir)).try_for_each(sync_dir)
 }
 
 /// Flushes every file and directory under `root`. Issues no barrier.
@@ -373,31 +304,33 @@ pub(crate) fn sync_parents(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn durability(root: &Path) -> (Arc<Pending>, Durability) {
-        let pending = Arc::new(Pending::default());
-        let git_dir = root.join("bridge");
-        std::fs::create_dir_all(git_dir.join("objects/pack")).unwrap();
-        (pending.clone(), Durability::new(root, &git_dir, root.join("extra"), pending))
+    fn durability(root: &Path) -> Durability {
+        for dir in ["bridge/objects/pack", "repo/op_store/operations", "repo/op_store/views", "repo/store/extra/heads"]
+        {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        Durability::new(root, &root.join("bridge"), Incoming::take(root).unwrap())
     }
 
     /// A flush that returned while another one still held files taken from the shared record would let its operation
     /// become visible before those files are durable.
     #[cfg(unix)]
     #[test]
-    fn a_flush_waits_for_one_already_flushing_recorded_files() {
+    fn a_flush_waits_for_one_already_moving_recorded_files() {
         use std::sync::mpsc;
         use std::time::Duration;
         let dir = tempfile::tempdir().unwrap();
-        let (pending, durability) = durability(dir.path());
+        let durability = durability(dir.path());
         // Opening a pipe for reading waits for a writer, which holds the first flush inside its first file.
-        let pipe = dir.path().join("pipe");
+        durability.keep_ref("pipe");
+        let pipe = durability.incoming.git_dir().join(KEEP_PREFIX).join("pipe");
+        std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
         let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        pending.file(pipe.clone());
         let (done, finished) = mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| durability.flush());
-            while !pending.inner.lock().unwrap().files.is_empty() {
+            while !lock(&durability.written).refs.is_empty() {
                 std::thread::yield_now();
             }
             scope.spawn(|| {
@@ -412,11 +345,26 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_that_is_gone_is_flushed_in_the_one_above_it() {
+    fn a_flush_that_failed_leaves_its_files_to_the_next_one() {
         let dir = tempfile::tempdir().unwrap();
-        let (pending, durability) = durability(dir.path());
-        pending.file(dir.path().join("bridge/refs/jj/keep/1234"));
+        let durability = durability(dir.path());
+        let (object, keep) = (Path::new("objects/ab/cd"), Path::new(KEEP_PREFIX).join("c"));
+        for file in [object, &keep] {
+            let file = durability.incoming.git_dir().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "x").unwrap();
+        }
+        durability.object("abcd");
+        durability.keep_ref("c");
+        // A file where the directory of the object has to be.
+        let blocked = dir.path().join("bridge/objects/ab");
+        std::fs::write(&blocked, "").unwrap();
+        assert!(durability.flush().is_err());
+        std::fs::remove_file(&blocked).unwrap();
         durability.flush().unwrap();
+        for file in [object, &keep] {
+            assert!(dir.path().join("bridge").join(file).is_file(), "{}", file.display());
+        }
     }
 
     /// The check runs each time a store is opened, so it must not read whole files.

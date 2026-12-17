@@ -80,23 +80,22 @@ pub(crate) fn fsck(store: &GitStore, depth: FsckDepth) -> Result<FsckReport> {
     }
     let root = store.backend.root_commit_id().clone();
     commits.remove(&root);
+    let mut readable = vec![];
     for id in &commits {
         report.commits += 1;
-        if let Err(e) = block_on(store.backend.read_commit(id)) {
-            report.problems.push(format!("commit {} does not read: {e}", id.hex()));
+        match block_on(store.backend.read_commit(id)) {
+            Ok(_) => readable.push(id.hex()),
+            Err(e) => report.problems.push(format!("commit {} does not read: {e}", id.hex())),
         }
     }
     // Commits a view names must be reachable from a git ref; otherwise a `git gc` could delete them.
-    if !commits.is_empty() {
-        let mut stdin = String::new();
-        for id in &commits {
-            stdin.push_str(&id.hex());
-            stdin.push('\n');
-        }
-        let unsafe_ids = rev_list_not_all(store, &stdin)?;
-        for id in unsafe_ids {
-            report.problems.push(format!("commit {id} is not reachable from any git ref; git gc could remove it"));
-        }
+    match unreachable(store, &readable) {
+        Ok(unsafe_ids) => report.problems.extend(
+            unsafe_ids
+                .iter()
+                .map(|id| format!("commit {id} is not reachable from any git ref; git gc could remove it")),
+        ),
+        Err(e) => report.problems.push(format!("what git refs reach could not be listed: {e}")),
     }
     if depth != FsckDepth::Sample {
         let out = git_cmd::command(&store.git_dir)?
@@ -107,11 +106,9 @@ pub(crate) fn fsck(store: &GitStore, depth: FsckDepth) -> Result<FsckReport> {
         report.problems.extend(damage(&out).map(|d| format!("git fsck: {d}")));
         if let Ok(buf) = std::fs::read(store.provenance.path()) {
             let scanned = provenance::scan(&buf);
-            let recovered = store.provenance.recovered_ranges(&store.root.join(super::TORN_DIR));
             for range in scanned.torn {
-                // A torn tail is the expected trace of a crash mid-append, and a tail recovery already set aside stays
-                // the same bytes after later appends; damage anywhere else is a problem.
-                if range.end != buf.len() && !recovered.contains(&range) {
+                // An append cut short is the expected trace of a crash, also once later ones follow it.
+                if !provenance::cut_short(&buf[range.clone()]) {
                     report.problems.push(format!("provenance.log bytes {}..{} are damaged", range.start, range.end));
                 }
             }
@@ -123,8 +120,18 @@ pub(crate) fn fsck(store: &GitStore, depth: FsckDepth) -> Result<FsckReport> {
     Ok(report)
 }
 
-fn rev_list_not_all(store: &GitStore, stdin: &str) -> Result<Vec<String>> {
-    let out = git_cmd::run_with_input(&store.git_dir, ["rev-list", "--stdin", "--not", "--all"], stdin.as_bytes())?;
+/// The commits that `commits` reach and no git ref does. A ref that leads nowhere protects nothing, and git would list
+/// nothing at all because of it, so it is left out.
+fn unreachable(store: &GitStore, commits: &[String]) -> Result<Vec<String>> {
+    let refs = git_cmd::run(&store.git_dir, ["for-each-ref", "--format=%(objectname)"])?;
+    let repo = store.backend.git().git_repo();
+    let mut asked: String = commits.iter().map(|id| format!("{id}\n")).collect();
+    for id in String::from_utf8_lossy(&refs.stdout).lines() {
+        if gix::ObjectId::from_hex(id.as_bytes()).is_ok_and(|id| repo.has_object(id)) {
+            asked.push_str(&format!("^{id}\n"));
+        }
+    }
+    let out = git_cmd::run_with_input(&store.git_dir, ["rev-list", "--stdin"], asked.as_bytes())?;
     Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect())
 }
 

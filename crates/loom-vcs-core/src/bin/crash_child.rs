@@ -14,6 +14,7 @@
 //!   maintain                  fold past the bound and pack loose objects
 //!   bundle-import <file>      import the changes of a bundle
 //!   import <git> <ref> <bm>   import a ref from a git repository as bookmark <bm>
+//!   write <parent> <f> <text> write a file on a commit, as a change of its own
 //!   rebase <change> <commit>  rebase a change (and its descendants) onto a commit
 
 use std::path::Path;
@@ -59,6 +60,9 @@ fn main() {
         ("bundle-import", [file]) => store.bundle_import(Path::new(file), &prov).map(|_| ()),
         ("import", [git, git_ref, bookmark]) => {
             store.import_git_ref(Path::new(git), git_ref, bookmark, &prov).map(|_| ())
+        }
+        ("write", [parent, file, text]) => {
+            store.write_change(&Rev::Commit(parent), &[(file, Some(text.as_bytes()))], "child", &prov).map(|_| ())
         }
         ("rebase", [change, onto]) => store.rebase(&Rev::Change(change), &Rev::Commit(onto), &prov).map(|_| ()),
         _ => {

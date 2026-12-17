@@ -22,6 +22,11 @@ const HARDENING: &[&str] = &[
     "protocol.ext.allow=never",
     "gc.auto=0",
     "maintenance.auto=false",
+    // Everything git writes is flushed before it gets its name.
+    "core.fsync=all",
+    "core.fsyncMethod=fsync",
+    // What it receives is kept as a pack, never unpacked into loose objects.
+    "transfer.unpackLimit=1",
 ];
 
 /// Settings that run a program or pull in more configuration; a store whose own config names any is refused.
@@ -62,6 +67,14 @@ where
 
 /// Like `run`, with `input` on the command's standard input.
 pub fn run_with_input<I, S>(git_dir: &Path, args: I, input: &[u8]) -> Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    crate::fault::journal_git(git_dir, || output(git_dir, args, input))
+}
+
+fn output<I, S>(git_dir: &Path, args: I, input: &[u8]) -> Result<Output>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,

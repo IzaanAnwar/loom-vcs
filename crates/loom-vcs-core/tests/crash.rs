@@ -24,6 +24,10 @@ const SNAPSHOT_POINTS: &[&str] = &[
     "tx.write.before",
     "tx.publish.before",
     "op_heads.flush.before",
+    "flush.contents.after",
+    "flush.moved",
+    "flush.moved#2",
+    "flush.objects.after",
     "op_heads.add.before",
     "op_heads.remove_old.before",
     "op_heads.remove_old.after",
@@ -39,6 +43,10 @@ const TRANSACTION_POINTS: &[&str] = &[
     "tx.write.before",
     "tx.publish.before",
     "op_heads.flush.before",
+    "flush.contents.after",
+    "flush.moved",
+    "flush.moved#2",
+    "flush.objects.after",
     "op_heads.add.before",
     "op_heads.remove_old.before",
     "op_heads.remove_old.after",
@@ -171,6 +179,9 @@ fn snapshot_crash(kind: BackendKind, point: &str, cut: Cut) {
     assert_eq!(store.read_file(&Rev::WorkingCopy("w"), "a.txt").unwrap().unwrap(), b"1\n", "{what}: saved");
     assert_eq!(store.snapshot("w", &wc, &prov("a")).unwrap().op_id, None, "{what}: settled");
     if kind == BackendKind::Git {
+        for head in store.visible_heads().unwrap() {
+            assert!(!store.provenance(&Rev::Commit(&head)).unwrap().is_empty(), "{what}: who wrote {head}");
+        }
         assert_consistent(&store, &what);
     }
 }
@@ -283,7 +294,8 @@ fn fold_crash(point: &str, cut: Cut) {
 both_backends!(a_crash_at_any_point_of_a_snapshot_loses_nothing, |kind| {
     let points = SNAPSHOT_POINTS.iter().flat_map(|point| CUTS.iter().map(move |cut| (*point, *cut)));
     // The frozen native store keeps its own durability; only process kills apply to it.
-    each(points.filter(|(_, cut)| kind == BackendKind::Git || *cut == Cut::Kill), |(point, cut)| {
+    let passed = |point: &str, cut: Cut| cut == Cut::Kill && !point.starts_with("flush.");
+    each(points.filter(|(point, cut)| kind == BackendKind::Git || passed(point, *cut)), |(point, cut)| {
         snapshot_crash(kind, point, *cut)
     });
 });
@@ -471,9 +483,9 @@ fn a_change_whose_content_only_an_unfinished_import_brought_keeps_it_once_it_pub
 
 #[test]
 fn an_import_keeps_objects_a_killed_snapshot_had_already_written() {
-    each(UNFLUSHED, |&&left| {
-        // The killed snapshot left the import's blob and tree as loose files nobody flushed; the import finds them in
-        // the store and does not copy them.
+    each(cuts_at(&["op_heads.flush.before", "flush.moved"]), |(point, left)| {
+        // The killed snapshot left the import's blob and tree as loose files whose names nobody flushed; the import
+        // finds them in the store and does not copy them.
         let env = Env::new(BackendKind::Git);
         let wc = env.wc_path("w");
         env.store.add_working_copy("w", &wc, None, &prov("a")).unwrap();
@@ -485,9 +497,9 @@ fn an_import_keeps_objects_a_killed_snapshot_had_already_written() {
         crash_children(
             &env,
             &wc,
-            left,
+            *left,
             &[
-                ("op_heads.flush.before", &["write-snapshot", "dir/b.txt", "b\n"]),
+                (point, &["write-snapshot", "dir/b.txt", "b\n"]),
                 ("tx.publish.after", &["import", &src, "refs/heads/main", "t"]),
             ],
         );
@@ -502,14 +514,14 @@ fn an_import_keeps_objects_a_killed_snapshot_had_already_written() {
 #[test]
 fn a_bundle_import_keeps_commits_a_killed_writer_had_already_written() {
     each(UNFLUSHED, |&&left| {
-        // The killed writer left the bundle's very commit as loose files nobody flushed, so git fetches nothing.
+        // The killed writer left the bundle's very commit in the store, where nobody made sure of its names.
         let env = Env::new(BackendKind::Git);
         let root = env.store.root();
         let wc = env.wc_path("w");
         env.store.add_working_copy("w", &wc, None, &prov("a")).unwrap();
         let before = tree_under(root);
         let journal = root.with_extension("flush-journal");
-        run_killed(BackendKind::Git, root, &wc, "op_heads.flush.before", &["write-snapshot", "a.txt", "a\n"], &journal);
+        run_killed(BackendKind::Git, root, &wc, "op_heads.add.before", &["write-snapshot", "a.txt", "a\n"], &journal);
 
         let bridge = env.store.git_dir();
         let git = |args: &[&str]| {
@@ -790,4 +802,125 @@ fn the_power_cut_model_undoes_what_was_not_made_durable() {
     std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(d.join("grown")).unwrap(), b"new.")
         .unwrap();
     file("late");
+}
+
+/// The commits that only the keep refs of a killed child name: what someone recovering its work would find.
+fn left_unpublished(env: &Env) -> Vec<String> {
+    let keep = env.store.git_dir().join("refs/jj/keep");
+    let left = keep.read_dir().into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+    let heads = env.store.visible_heads().unwrap();
+    left.filter(|id| !heads.contains(id)).collect()
+}
+
+#[test]
+fn what_a_power_cut_left_of_imports_blocks_no_later_import_packing_or_check() {
+    each(UNFLUSHED, |&&left| {
+        let (_other, change, bundle) = bundle_of(&[("theirs.txt", "theirs\n")]);
+        let env = Env::new(BackendKind::Git);
+        let source = loom_vcs_fixtures::git::Repo::init(&env.dir.path().join("clone"));
+        source.commit(&[("a.txt", "a\n")], "first");
+        let src = source.path.display().to_string();
+        let root = env.store.root_commit_id();
+
+        crash_children(
+            &env,
+            &env.wc_path("w"),
+            left,
+            &[
+                ("tx.publish.after", &["import", &src, "refs/heads/main", "t"]),
+                ("tx.publish.after", &["write", &root, "mine.txt", "mine\n"]),
+            ],
+        );
+
+        let store = env.reopen();
+        store.bundle_import(Path::new(&bundle), &prov("b")).unwrap();
+        assert_eq!(store.read_file(&Rev::Commit(&change.commit_id), "theirs.txt").unwrap().unwrap(), b"theirs\n");
+        store.maintain().unwrap();
+        assert_consistent(&store, "after imports cut short");
+    });
+}
+
+#[test]
+fn a_commit_an_earlier_import_brought_stays_reachable_when_its_branch_is_rewritten() {
+    each(UNFLUSHED, |&&left| {
+        let env = Env::new(BackendKind::Git);
+        let source = loom_vcs_fixtures::git::Repo::init(&env.dir.path().join("clone"));
+        let base = source.commit(&[("a.txt", "a\n")], "base");
+        source.commit(&[("b.txt", "first\n")], "first");
+        let src = source.path.display().to_string();
+        let import: &[&str] = &["import", &src, "refs/heads/main", "t"];
+        let root = env.store.root();
+        let before = tree_under(root);
+        let journal = root.with_extension("flush-journal");
+        run_killed(BackendKind::Git, root, &env.wc_path("w"), "tx.publish.after", import, &journal);
+        source.git(&["reset", "--quiet", "--hard", &base]);
+        source.commit(&[("b.txt", "second\n")], "second");
+        run_killed(BackendKind::Git, root, &env.wc_path("w"), "tx.publish.after", import, &journal);
+        power_cut(root, &before, &journal, left);
+        assert_consistent(&env.reopen(), "an import of a rewritten branch");
+    });
+}
+
+#[test]
+fn a_commit_no_operation_published_is_not_built_on() {
+    for point in ["tx.publish.before", "flush.objects.after", "op_heads.add.before"] {
+        let env = Env::new(BackendKind::Git);
+        let root = env.store.root_commit_id();
+        let wc = env.wc_path("w");
+        crash_child(BackendKind::Git, env.store.root(), &wc, point, Cut::Kill, &["write", &root, "x.txt", "x\n"]);
+        for left in left_unpublished(&env) {
+            let store = env.reopen();
+            let built = store.write_change(&Rev::Commit(&left), &[("y.txt", Some(b"y\n"))], "on it", &prov("a"));
+            assert!(built.is_err(), "{point}: its own parent may not outlive a power cut");
+            assert!(store.add_working_copy("w2", &env.wc_path("w2"), Some(&Rev::Commit(&left)), &prov("a")).is_err());
+        }
+        assert_consistent(&env.reopen(), point);
+    }
+}
+
+#[test]
+fn an_operation_that_was_never_published_is_neither_undone_nor_restored() {
+    let env = Env::new(BackendKind::Git);
+    let root = env.store.root_commit_id();
+    let operations = || -> Vec<String> {
+        let dir = env.store.root().join("repo/op_store/operations");
+        dir.read_dir().unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()
+    };
+    let before = operations();
+    let wc = env.wc_path("w");
+    let child: &[&str] = &["write", &root, "x.txt", "x\n"];
+    crash_child(BackendKind::Git, env.store.root(), &wc, "op_heads.add.before", Cut::Kill, child);
+    let left = operations().into_iter().find(|id| !before.contains(id)).expect("the killed child's operation");
+    let store = env.reopen();
+    let heads = store.visible_heads().unwrap();
+    for (what, done) in [("restore", store.restore(&left, &prov("a"))), ("undo", store.undo(&left, &prov("a")))] {
+        assert!(done.is_err(), "{what} took an operation nobody published");
+    }
+    assert_eq!(store.visible_heads().unwrap(), heads);
+}
+
+#[test]
+fn a_store_cut_while_it_moves_to_a_newer_format_still_opens() {
+    each(cuts_at(&["write_atomic.rename.before", "write_atomic.renamed"]), |(point, left)| {
+        let env = Env::new(BackendKind::Git);
+        let layout = env.store.root().join("store.toml");
+        let text = std::fs::read_to_string(&layout).unwrap();
+        let older = text.replace("format = 2", "format = 1").replace("min_readers = 2", "min_readers = 1");
+        std::fs::write(&layout, older).unwrap();
+        crash_child(BackendKind::Git, env.store.root(), &env.wc_path("w"), point, Cut::Power(*left), &["snapshot"]);
+        assert_consistent(&env.reopen(), point);
+        assert!(std::fs::read_to_string(&layout).unwrap().contains("format = 2"));
+    });
+}
+
+#[test]
+fn a_store_cut_while_it_is_made_does_not_block_making_it_again() {
+    for point in ["write_atomic.rename.before", "store.init.before"] {
+        let dir = loom_vcs_fixtures::scratch();
+        let store = dir.path().join("store");
+        let wc = dir.path().join("w");
+        run_killed(BackendKind::Git, &store, &wc, point, &["init"], &dir.path().join("journal"));
+        let made = Repo::init(&store, BackendKind::Git, &common::opts(1)).unwrap_or_else(|e| panic!("{point}: {e}"));
+        assert_consistent(&made, point);
+    }
 }
