@@ -268,8 +268,6 @@ fn history(kind_arg: &str, source: &Path, work: &Path) {
     let out = Command::new("git").arg("-C").arg(source).args(["rev-list", "HEAD"]).output().unwrap();
     let ids: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(str::to_string).collect();
     print_stats(&format!("{kind_arg} history store"), &store);
-    let target = work.join("export.git");
-    Command::new("git").args(["init", "--quiet", "--bare"]).arg(&target).status().unwrap();
     let t = Instant::now();
     let tip = store.export_git(&Rev::Bookmark("trunk")).unwrap();
     let export = t.elapsed();

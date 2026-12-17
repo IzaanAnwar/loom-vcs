@@ -502,9 +502,9 @@ impl Store for GitStore {
                 self.check_history(std::slice::from_ref(&id))?;
             }
             self.flush_object_names()?;
-            let incoming = format!("refs/loom/incoming/{}", import.store_ref.trim_start_matches("refs/"));
-            if let Some(problem) = import_check::check_new_trees(&self.git_dir, &id.hex(), &incoming)? {
-                let refused = format!("refs/loom/refused/{}", import.store_ref.trim_start_matches("refs/"));
+            if let Some(problem) = import_check::check_new_trees(&self.git_dir, &id.hex())? {
+                // One ref per refused commit, so a later refusal never leaves an earlier one unreachable.
+                let refused = format!("refs/loom/refused/{}/{}", import.store_ref.trim_start_matches("refs/"), id.hex());
                 self.set_ref(&refused, &id.hex())?;
                 return Err(Error::Refused(format!(
                     "{} (commit {}) cannot be imported: {problem}. Its objects are kept in the store under {refused}",
