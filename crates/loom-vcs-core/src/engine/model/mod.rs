@@ -330,11 +330,9 @@ impl Repo {
         Ok(Writer { repo: self, provenance, head: self.head()?, _lock, _context })
     }
 
-    fn git_store(&self, what: &str) -> Result<&GitStore> {
-        let _ = what;
-        match &self.store {
-            StoreImpl::Git(store) => Ok(store),
-        }
+    pub(in crate::engine) fn git_store(&self) -> &GitStore {
+        let StoreImpl::Git(store) = &self.store;
+        store
     }
 
     /// The provenance recorded when a revision's commit was written (empty for commits imported from git).
@@ -356,22 +354,22 @@ impl Repo {
 
     /// Recovery for the store's owner when it starts: torn tails and locks left by dead processes are set aside.
     pub fn recover(&self) -> Result<RecoveryReport> {
-        self.git_store("recovery")?.recover()
+        self.git_store().recover()
     }
 
     /// Folds keep refs past the bound into the archive chain and packs loose objects. Nothing is pruned.
     pub fn maintain(&self) -> Result<FoldReport> {
-        self.git_store("maintenance")?.maintain()
+        self.git_store().maintain()
     }
 
     /// Folds every keep ref into the archive chain now.
     pub fn fold_keep_refs(&self) -> Result<FoldReport> {
-        self.git_store("folding keep refs")?.fold_keep_refs()
+        self.git_store().fold_keep_refs()
     }
 
     /// The number of keep refs (one per commit written since the last fold).
     pub fn keep_ref_count(&self) -> Result<usize> {
-        self.git_store("keep refs")?.keep_ref_count()
+        self.git_store().keep_ref_count()
     }
 
     /// The last error from maintenance run after an operation, if the last run failed.

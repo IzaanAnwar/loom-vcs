@@ -326,11 +326,6 @@ impl GitStore {
         Ok(())
     }
 
-    /// Makes sure of the names of objects that `git`, or a writer since killed, put into the store.
-    pub(crate) fn flush_object_names(&self) -> Result<()> {
-        self.durability.flush_object_names()
-    }
-
     /// Waits for, and takes, a lock between processes on the store. It is released when the file is dropped, or when
     /// the process dies.
     pub(crate) fn lock(&self, name: &str) -> Result<std::fs::File> {
@@ -341,11 +336,28 @@ impl GitStore {
         Ok(file)
     }
 
-    /// Points the ref `name` at `id`, which must be in the store with everything under it.
-    pub(crate) fn set_ref(&self, name: &str, id: &str) -> Result<()> {
-        // Some may have been put there by a writer killed before it made sure of their names.
+    /// Points each ref at its commit, which must be in the store with everything under it. Durable when this returns.
+    pub(crate) fn set_refs(&self, refs: &[(String, String)]) -> Result<()> {
+        // Some objects may have been put there by a writer killed before it made sure of their names.
         self.durability.flush_object_names()?;
-        git_cmd::run(&self.git_dir, ["update-ref", name, id]).map(drop)
+        let updates: String = refs.iter().map(|(name, id)| format!("update {name} {id}\n")).collect();
+        git_cmd::run_with_input(&self.git_dir, ["update-ref", "--stdin"], updates.as_bytes())?;
+        let mut dirs = BTreeSet::new();
+        for (name, _) in refs {
+            dirs.extend(Path::new(name).ancestors().skip(1).map(|dir| self.git_dir.join(dir)));
+        }
+        dirs.iter().try_for_each(|dir| durable::sync_dir(dir))?;
+        durable::barrier(&self.git_dir)
+    }
+
+    pub(crate) fn has_ref(&self, name: &str) -> Result<bool> {
+        Ok(!git_cmd::run(&self.git_dir, ["for-each-ref", "--count=1", name])?.stdout.is_empty())
+    }
+
+    /// Whether this store wrote the commit: who wrote it is recorded then, and by nothing else. A rewrite another store
+    /// made as well gets an id of its own here, as the engine never writes a commit it knows with another history.
+    pub(crate) fn wrote(&self, id: &CommitId) -> Result<bool> {
+        Ok(self.provenance.get(id.as_bytes())?.is_some())
     }
 
     /// The archive-commit time: the store's clock, which tests fix.
@@ -516,18 +528,18 @@ impl Store for GitStore {
                 object_copy::copy_reachable(&repo, &self.git_dir, tip, false)?;
                 self.check_history(std::slice::from_ref(&id))?;
             }
-            self.flush_object_names()?;
             if let Some(problem) = import_check::check_new_trees(&self.git_dir, &id.hex())? {
                 // One ref per refused commit, so a later refusal never leaves an earlier one unreachable.
-                let refused = format!("refs/loom/refused/{}/{}", import.store_ref.trim_start_matches("refs/"), id.hex());
-                self.set_ref(&refused, &id.hex())?;
+                let refused =
+                    format!("refs/loom/refused/{}/{}", import.store_ref.trim_start_matches("refs/"), id.hex());
+                self.set_refs(&[(refused.clone(), id.hex())])?;
                 return Err(Error::Refused(format!(
                     "{} (commit {}) cannot be imported: {problem}. Its objects are kept in the store under {refused}",
                     import.source_ref,
                     id.hex()
                 )));
             }
-            self.set_ref(&import.store_ref, &id.hex())?;
+            self.set_refs(&[(import.store_ref.clone(), id.hex())])?;
             report.refs.push((import.clone(), id));
         }
         kill_point("import.fetched");
