@@ -85,7 +85,6 @@ impl Repo {
     /// (each as the git ref of its remote-tracking branch, so the operation log records it); tips it cannot read
     /// are kept under `refs/loom/refused/` and reported. A branch gone from the remote keeps its tracking ref.
     pub fn fetch(&self, remote: &str, url: &str, provenance: &Provenance) -> Result<FetchReport> {
-        let _context = self.enter(provenance);
         valid_branch(remote)?;
         let StoreImpl::Git(store) = self.store_impl();
         let git_dir = self.bridge_dir();
@@ -137,14 +136,14 @@ impl Repo {
             return Ok(report);
         }
         store.git_backend().import_head_commits(imported.iter().map(|(_, id)| id)).ctx("recording fetched commits")?;
-        let repo = self.head()?;
-        let mut tx = repo.start_transaction();
+        let writer = self.write(provenance)?;
+        let mut tx = writer.head.start_transaction();
         for (tracking, id) in &imported {
-            let commit = repo.store().get_commit(id).ctx("reading a fetched commit")?;
+            let commit = writer.head.store().get_commit(id).ctx("reading a fetched commit")?;
             block_on(tx.repo_mut().add_head(&commit)).ctx("adding a fetched commit")?;
             tx.repo_mut().set_git_ref_target(&GitRefNameBuf::from(tracking.as_str()), RefTarget::normal(id.clone()));
         }
-        self.commit(tx, &format!("fetch {remote}"), provenance)?;
+        writer.commit(tx, &format!("fetch {remote}"))?;
         Ok(report)
     }
 
@@ -161,7 +160,6 @@ impl Repo {
         protected: &[&str],
         provenance: &Provenance,
     ) -> Result<PushReport> {
-        let _context = self.enter(provenance);
         valid_branch(remote)?;
         valid_branch(branch)?;
         if ALWAYS_PROTECTED.contains(&branch) || protected.contains(&branch) {
@@ -201,10 +199,11 @@ impl Repo {
             git_cmd::run(&git_dir, ["update-ref", &format!("{prefix}{n}"), old.as_str()])?;
         }
         git_cmd::run(&git_dir, ["update-ref", tracking.as_str(), id.as_str()])?;
-        let mut tx = repo.start_transaction();
+        let writer = self.write(provenance)?;
+        let mut tx = writer.head.start_transaction();
         tx.repo_mut()
             .set_git_ref_target(&GitRefNameBuf::from(tracking.as_str()), RefTarget::normal(commit.id().clone()));
-        self.commit(tx, &format!("push {branch} to {remote}"), provenance)?;
+        writer.commit(tx, &format!("push {branch} to {remote}"))?;
         Ok(PushReport { branch: branch.to_string(), commit: id, replaced })
     }
 }
