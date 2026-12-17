@@ -1,0 +1,39 @@
+use std::fmt::Display;
+
+/// Errors from loom vcs. Engine errors carry the engine's message as text, so no engine type leaks into the API.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{context}: {message}")]
+    Engine { context: String, message: String },
+    #[error("{context}: {source}")]
+    Io { context: String, source: std::io::Error },
+    #[error("refused: {0}")]
+    Refused(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl Error {
+    pub(crate) fn engine(context: impl Into<String>) -> impl FnOnce(&dyn Display) -> Error {
+        let context = context.into();
+        move |err| Error::Engine { context, message: err.to_string() }
+    }
+
+    pub(crate) fn io(context: impl Display) -> impl FnOnce(std::io::Error) -> Error {
+        let context = context.to_string();
+        move |source| Error::Io { context, source }
+    }
+}
+
+/// Maps any displayable engine error into [`Error::Engine`] with a context.
+pub(crate) trait EngineContext<T> {
+    fn ctx(self, context: &str) -> Result<T>;
+}
+
+impl<T, E: Display> EngineContext<T> for std::result::Result<T, E> {
+    fn ctx(self, context: &str) -> Result<T> {
+        self.map_err(|err| Error::engine(context)(&err))
+    }
+}

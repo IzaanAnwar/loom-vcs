@@ -1,0 +1,108 @@
+//! Crash safety: a real child process is killed at each kill point while it saves or updates a working copy, then
+//! the store is reopened. Nothing that was saved or typed is lost, the operation log stays readable, and divergent
+//! operation heads left by the crash are merged on the next load.
+
+#![cfg(feature = "test-fault")]
+
+mod common;
+
+use std::path::Path;
+use std::process::Command;
+
+use common::{Env, file, prov};
+use loom_vcs_core::engine::{BackendKind, Rev};
+use loom_vcs_fixtures::write;
+
+/// Kill points on the snapshot path, in the order a snapshot passes them.
+const SNAPSHOT_POINTS: &[&str] = &[
+    "wc.snapshot.after",
+    "tx.write.before",
+    "tx.publish.before",
+    "op_heads.add.before",
+    "op_heads.remove_old.before",
+    "op_heads.remove_old.after",
+    "tx.publish.after",
+    "wc.finish.before",
+];
+
+/// Kill points while a moved change's files are written into the working copy.
+const CHECKOUT_POINTS: &[&str] = &["wc.check_out.before", "wc.check_out.after"];
+
+fn kind_arg(kind: BackendKind) -> &'static str {
+    match kind {
+        BackendKind::Git => "git",
+        BackendKind::Native => "native",
+    }
+}
+
+/// Runs the child and asserts it died at the kill point (a child that finishes means the point was never reached).
+fn crash_child(kind: BackendKind, store: &Path, wc: &Path, point: &str, action: &[&str]) {
+    let status = Command::new(env!("CARGO_BIN_EXE_loom-vcs-crash-child"))
+        .args([kind_arg(kind), &store.display().to_string(), "w", &wc.display().to_string()])
+        .args(action)
+        .env("LOOM_VCS_KILL_AT", point)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("running the crash child");
+    assert!(!status.success() && status.code().is_none(), "child was not killed at {point}: {status:?}");
+}
+
+fn snapshot_crash(kind: BackendKind, point: &str) {
+    let env = Env::new(kind);
+    let wc = env.wc_path("w");
+    env.store.add_working_copy("w", &wc, None, &prov("a")).unwrap();
+    write(&wc, "a.txt", "0\n");
+    env.store.snapshot("w", &wc, &prov("a")).unwrap();
+
+    crash_child(kind, env.store.root(), &wc, point, &["write-snapshot", "a.txt", "1\n"]);
+
+    let store = env.reopen();
+    assert!(store.op_heads().unwrap().len() <= 2, "{point}");
+    store.oplog(1000).unwrap();
+    store.snapshot("w", &wc, &prov("a")).unwrap();
+    assert_eq!(store.op_heads().unwrap().len(), 1, "{point}: heads merged");
+    assert_eq!(file(&wc, "a.txt").unwrap(), "1\n", "{point}: file on disk");
+    assert_eq!(store.read_file(&Rev::WorkingCopy("w"), "a.txt").unwrap().unwrap(), b"1\n", "{point}: saved");
+    assert_eq!(store.snapshot("w", &wc, &prov("a")).unwrap().op_id, None, "{point}: settled");
+}
+
+fn checkout_crash(kind: BackendKind, point: &str) {
+    let env = Env::new(kind);
+    let p = prov("a");
+    let root = env.store.root_commit_id();
+    let base = env.store.write_change(&Rev::Commit(&root), &[("t.txt", Some(b"t0\n"))], "trunk", &p).unwrap();
+    let wc = env.wc_path("w");
+    env.store.add_working_copy("w", &wc, Some(&Rev::Commit(&base.commit_id)), &p).unwrap();
+    write(&wc, "mine.txt", "saved\n");
+    env.store.snapshot("w", &wc, &p).unwrap();
+    let trunk =
+        env.store.write_change(&Rev::Commit(&base.commit_id), &[("t.txt", Some(b"t1\n"))], "moves", &p).unwrap();
+    env.store.rebase(&Rev::WorkingCopy("w"), &Rev::Commit(&trunk.commit_id), &p).unwrap();
+    write(&wc, "unsaved.txt", "typed\n");
+
+    crash_child(kind, env.store.root(), &wc, point, &["snapshot"]);
+
+    let store = env.reopen();
+    store.snapshot("w", &wc, &p).unwrap();
+    for (path, want) in [("t.txt", "t1\n"), ("mine.txt", "saved\n"), ("unsaved.txt", "typed\n")] {
+        assert_eq!(file(&wc, path).as_deref(), Some(want), "{point}: {path} on disk");
+        assert_eq!(
+            store.read_file(&Rev::WorkingCopy("w"), path).unwrap().as_deref(),
+            Some(want.as_bytes()),
+            "{point}: {path} saved"
+        );
+    }
+    assert_eq!(store.op_heads().unwrap().len(), 1);
+}
+
+both_backends!(a_crash_at_any_point_of_a_snapshot_loses_nothing, |kind| {
+    for point in SNAPSHOT_POINTS {
+        snapshot_crash(kind, point);
+    }
+});
+
+both_backends!(a_crash_while_files_are_updated_loses_nothing, |kind| {
+    for point in CHECKOUT_POINTS {
+        checkout_crash(kind, point);
+    }
+});
