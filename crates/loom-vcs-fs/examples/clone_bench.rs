@@ -2,6 +2,7 @@
 //!
 //!   clone_bench <seed-dir> <out-dir> [runs]          every method of this platform, per thread count
 //!   clone_bench wct1 <seed-dir> <out-dir> [runs]     WC-T1: clone plus manifest verification, per-file fallback
+//!   clone_bench path <seed-dir> <out-dir> [runs]     the production clone path per split depth, with load
 //!   clone_bench seed <dir> <entries>                 write a synthetic seed of tiny files into a new or empty <dir>
 //!   clone_bench limit <out-dir> <max>                clone one 64 KiB file until the file system refuses
 //!
@@ -271,11 +272,87 @@ fn wct1(seed: &Path, out: &Path, runs: usize) {
     std::fs::remove_dir(out).expect("removing the empty output directory");
 }
 
+#[cfg(unix)]
+fn load1() -> f64 {
+    let mut l = [0f64; 3];
+    // SAFETY: `l` has room for the three averages asked for.
+    if unsafe { libc::getloadavg(l.as_mut_ptr(), 3) } < 1 { -1.0 } else { l[0] }
+}
+
+#[cfg(not(unix))]
+fn load1() -> f64 {
+    -1.0
+}
+
+/// The production clone path at several split depths, each run in a rotated order, with the one-minute load average
+/// recorded beside every figure. A clone directly after a large removal is the worst case and is part of each run.
+fn path_mode(seed: &Path, out: &Path, runs: usize) {
+    std::fs::create_dir(out).expect("the output directory must not exist");
+    let n = cores();
+    let manifest = Manifest::scan(seed, n, Lister::Bulk).unwrap();
+    let bytes = manifest.encode();
+    println!("seed: {} entries; {n} cores; default split depth {}", manifest.entry_count(), clone::DEFAULT_SPLIT_DEPTH);
+    println!("| step | depth | run | load1 | clone ms | verify ms | total ms |");
+    let mut totals: std::collections::BTreeMap<String, Vec<f64>> = Default::default();
+    let steps: Vec<Option<usize>> = vec![Some(1), Some(2), Some(3), Some(4), None];
+    for run in 0..runs {
+        let mut order = steps.clone();
+        order.rotate_left(run % steps.len());
+        for step in order {
+            let dst = out.join(format!("p-{run}"));
+            let load = load1();
+            match step {
+                Some(depth) => {
+                    let started = Instant::now();
+                    let calls = clone::split_clone(seed, &dst, n, Method::DirClonefile, depth).unwrap();
+                    let clone_t = started.elapsed();
+                    let started = Instant::now();
+                    let v = manifest.verify(&dst, n, Lister::Bulk).unwrap();
+                    let verify_t = started.elapsed();
+                    assert!(v.is_ok(), "depth {depth}: {:?}", v.mismatches);
+                    let total = ms(clone_t + verify_t);
+                    println!(
+                        "| split clone+verify ({calls} calls) | {depth} | {run} | {load:.1} | {:.0} | {:.0} | {total:.0} |",
+                        ms(clone_t),
+                        ms(verify_t)
+                    );
+                    totals.entry(format!("split clone+verify | depth {depth}")).or_default().push(total);
+                }
+                None => {
+                    let started = Instant::now();
+                    let m = Manifest::decode(&bytes).unwrap();
+                    let got = clone::clone_verified(seed, &m, &dst, n).unwrap();
+                    let total = ms(started.elapsed());
+                    assert!(got.set_aside.is_empty());
+                    println!(
+                        "| clone_verified (decode+clone+verify) | default | {run} | {load:.1} | {:.0} | {:.0} | {total:.0} |",
+                        ms(got.clone_time),
+                        ms(got.verify_time)
+                    );
+                    totals.entry("clone_verified".into()).or_default().push(total);
+                }
+            }
+            remove(&dst);
+        }
+    }
+    println!("medians over {runs} runs:");
+    for (key, v) in &totals {
+        let min = v.iter().copied().fold(f64::MAX, f64::min);
+        let max = v.iter().copied().fold(0.0, f64::max);
+        println!("| {key} | median {:.0} ms | min {min:.0} | max {max:.0} | n {} |", median(v.clone()), v.len());
+    }
+    std::fs::remove_dir(out).expect("removing the empty output directory");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("limit") => return limit(Path::new(&args[2]), args[3].parse().unwrap()),
         Some("seed") => return make_seed(Path::new(&args[2]), args[3].parse().unwrap()),
+        Some("path") => {
+            let runs = args.get(4).map_or(5, |r| r.parse().unwrap());
+            return path_mode(Path::new(&args[2]), Path::new(&args[3]), runs);
+        }
         Some("wct1") => {
             let runs = args.get(4).map_or(5, |r| r.parse().unwrap());
             return wct1(Path::new(&args[2]), Path::new(&args[3]), runs);

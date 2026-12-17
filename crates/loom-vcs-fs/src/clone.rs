@@ -147,22 +147,56 @@ fn run_parallel<T: Send>(items: Vec<T>, threads: usize, f: impl Fn(T) -> Result<
     total.into_inner().expect("total")
 }
 
+/// How many directory levels a directory clone recreates itself before handing whole subtrees to `clonefile(2)`.
+/// Measured on APFS with a 100k-entry seed, splitting deeper (up to 2,795 calls on 10 threads) was no faster than one
+/// call per top-level entry: the file system serializes clones, so extra calls only add work.
+pub const DEFAULT_SPLIT_DEPTH: usize = 1;
+
 fn per_top_level_entry(src: &Path, dst: &Path, threads: usize, method: Method) -> Result<u64> {
+    let depth = if method == Method::DirClonefile { DEFAULT_SPLIT_DEPTH } else { 1 };
+    split_clone(src, dst, threads, method, depth)
+}
+
+/// Recreates the top `depth` levels of directories, then clones every entry below that cut with one call each, in
+/// parallel. Directory permissions are applied last, so a read-only directory still receives its entries.
+pub fn split_clone(src: &Path, dst: &Path, threads: usize, method: Method, depth: usize) -> Result<u64> {
+    if !matches!(method, Method::CopyfileClone | Method::DirClonefile) {
+        return Err(Error::Refused(format!("{} does not clone directories", method.name())));
+    }
+    let mut dirs = vec![];
+    let mut units = vec![];
+    let mut level = vec![(src.to_path_buf(), dst.to_path_buf())];
     std::fs::create_dir(dst).map_err(Error::io(dst.display()))?;
-    copy_dir_permissions(src, dst)?;
-    let entries: Vec<PathBuf> = std::fs::read_dir(src)
-        .map_err(Error::io(src.display()))?
-        .map(|e| e.map(|e| e.path()).map_err(Error::io(src.display())))
-        .collect::<Result<_>>()?;
-    run_parallel(entries, threads, |entry| {
-        let target = dst.join(entry.file_name().expect("entry name"));
+    dirs.push((src.to_path_buf(), dst.to_path_buf()));
+    for d in 0..depth.max(1) {
+        let mut next = vec![];
+        for (from, to) in level {
+            for entry in std::fs::read_dir(&from).map_err(Error::io(from.display()))? {
+                let entry = entry.map_err(Error::io(from.display()))?;
+                let kind = entry.file_type().map_err(Error::io(entry.path().display()))?;
+                let target = to.join(entry.file_name());
+                if kind.is_dir() && d + 1 < depth {
+                    std::fs::create_dir(&target).map_err(Error::io(target.display()))?;
+                    dirs.push((entry.path(), target.clone()));
+                    next.push((entry.path(), target));
+                } else {
+                    units.push((entry.path(), target));
+                }
+            }
+        }
+        level = next;
+    }
+    let calls = run_parallel(units, threads, |(from, to)| {
         match method {
-            Method::CopyfileClone => platform::copyfile_clone(&entry, &target)?,
-            Method::DirClonefile => platform::clonefile(&entry, &target)?,
-            _ => unreachable!("only directory-capable methods come here"),
+            Method::CopyfileClone => platform::copyfile_clone(&from, &to)?,
+            _ => platform::clonefile(&from, &to)?,
         }
         Ok(1)
-    })
+    })?;
+    for (from, to) in dirs.iter().rev() {
+        copy_dir_permissions(from, to)?;
+    }
+    Ok(calls)
 }
 
 fn copy_dir_permissions(src: &Path, dst: &Path) -> Result<()> {
@@ -798,6 +832,29 @@ mod tests {
             assert!(k.join("a/b/deep.bin").is_file(), "{} kept", k.display());
             assert!(err.contains(&k.display().to_string()), "{err}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_split_directory_clone_is_identical_at_every_depth_even_under_a_read_only_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("seed");
+        tree(&seed);
+        std::fs::create_dir_all(seed.join("ro/inner")).unwrap();
+        std::fs::write(seed.join("ro/inner/f"), "x").unwrap();
+        std::fs::set_permissions(seed.join("ro"), std::fs::Permissions::from_mode(0o555)).unwrap();
+        for depth in 1..=4 {
+            let dst = dir.path().join(format!("d{depth}"));
+            let calls = split_clone(&seed, &dst, 4, Method::DirClonefile, depth).unwrap();
+            assert!(calls >= 1);
+            same_tree(&seed, &dst);
+            std::fs::write(dst.join("a/b/deep.bin"), b"changed").unwrap();
+            assert_eq!(std::fs::read(seed.join("a/b/deep.bin")).unwrap(), vec![7u8; 300_000], "depth {depth}");
+            std::fs::set_permissions(dst.join("ro"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(split_clone(&seed, &dir.path().join("x"), 2, Method::Copy, 2).is_err(), "only directory clones split");
+        std::fs::set_permissions(seed.join("ro"), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
