@@ -18,8 +18,8 @@ so a team where one person uses loom-vcs and everyone else uses plain git works 
 - **Conflicts are data.** Rebases and syncs always finish. A conflicted change is marked and cannot be published until
   it is resolved.
 - **Plain git outside.** Lossless adopt of an existing git clone and lossless detach back to it. Pushed commits are
-  real git commits, and the same change always exports to the same commit id. Force pushes are only ever
-  `--force-with-lease` against the head loom-vcs last published, on branches it created, and the old head is kept.
+  real git commits, and the same change always exports to the same commit id. A force push only
+  ever drops commits loom-vcs wrote, is leased on the remote head it read just before, and keeps the old head.
 - **A `git` shim for agent harnesses.** Reads go to a read-only git view of the working copy; writes become loom-vcs
   operations.
 
