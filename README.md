@@ -37,7 +37,8 @@ Early development. Spikes and the core library are being built; nothing here is 
 | `crates/loom-vcs-core` | The library: store, changes, operation log, working copies, git import and export, publishing |
 | `crates/loom-vcs` | The `loom-vcs` command line and the local daemon that owns each store |
 | `crates/loom-vcs-shim` | The `git` shim and the read-only git view |
-| `crates/loom-vcs-fixtures` | Test fixtures: scratch git repos, local bare remotes and a fake GitHub |
+| `crates/loom-vcs-fixtures` | Test fixtures: scratch git repos and local bare remotes |
+| `crates/loom-vcs-fakehub` | A fake GitHub on loopback for automated tests: pull requests, landing styles, retargeting |
 
 ## Building and testing
 
@@ -50,7 +51,7 @@ scripts/check-no-skips.sh
 ```
 
 Tests never push to a real GitHub repository: they use local bare remotes and the fake GitHub in
-`crates/loom-vcs-fixtures`.
+`crates/loom-vcs-fakehub`.
 
 ## License
 

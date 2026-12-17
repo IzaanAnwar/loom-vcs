@@ -1,0 +1,16 @@
+[package]
+name = "loom-vcs-fakehub"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = "1.0.154"
+
+[dev-dependencies]
+loom-vcs-fixtures = { path = "../loom-vcs-fixtures" }
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -1869,10 +1869,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "loom-vcs-fakehub"
+version = "0.1.0"
+dependencies = [
+ "loom-vcs-fixtures",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "loom-vcs-fixtures"
 version = "0.1.0"
 dependencies = [
- "serde_json",
  "tempfile",
 ]
 
