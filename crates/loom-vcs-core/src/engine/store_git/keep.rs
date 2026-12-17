@@ -52,7 +52,7 @@ pub struct FoldReport {
 fn hardened(git_dir: &Path, args: &[&str], stdin: &[u8]) -> Result<String> {
     let mut all = vec!["-c", "core.fsync=reference,loose-object", "-c", "core.fsyncMethod=fsync"];
     all.extend_from_slice(args);
-    let out = git_cmd::run_with_input(git_dir, all, stdin)?;
+    let out = crate::fault::journal_git(git_dir, || git_cmd::run_with_input(git_dir, all, stdin))?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 

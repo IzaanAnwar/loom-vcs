@@ -76,22 +76,84 @@ pub enum Flushed {
     Barrier,
 }
 
-/// Appends one flush to the journal, when a crash test asked for one.
+/// Which file this is, whatever its name: it stays the same when the file is renamed or rewritten in place.
+#[cfg(feature = "test-fault")]
+pub fn file_key(meta: &std::fs::Metadata) -> String {
+    let nanos = |t: std::io::Result<std::time::SystemTime>| {
+        t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())
+    };
+    #[cfg(unix)]
+    let number = std::os::unix::fs::MetadataExt::ino(meta);
+    // The standard library does not give a file's number there; the creation time is kept by a rename too.
+    #[cfg(not(unix))]
+    let number = 0;
+    format!("{number}.{}", nanos(meta.created()))
+}
+
+/// Which content of which file this is.
+#[cfg(feature = "test-fault")]
+pub fn content_key(meta: &std::fs::Metadata) -> String {
+    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    format!("{}.{}.{}", file_key(meta), meta.len(), modified.map_or(0, |d| d.as_nanos()))
+}
+
+/// Appends one flush to the journal, when a crash test asked for one: a file with the content it has now, a directory
+/// with the entries it has now.
 #[inline]
 pub fn journal_flush(kind: Flushed, path: &std::path::Path) {
     #[cfg(feature = "test-fault")]
     if let Some(log) = std::env::var_os("LOOM_VCS_FLUSH_LOG") {
         use std::io::Write as _;
-        let tag = match kind {
-            Flushed::File => "file",
-            Flushed::Dir => "dir",
-            Flushed::Barrier => "barrier",
+        let mut line = match kind {
+            Flushed::File => format!("file\t{}", path.display()),
+            Flushed::Dir => format!("dir\t{}", path.display()),
+            Flushed::Barrier => format!("barrier\t{}", path.display()),
         };
-        let line = format!("{tag}\t{}\n", path.display());
+        if let Ok(meta) = path.symlink_metadata() {
+            let key = if kind == Flushed::File { content_key(&meta) } else { file_key(&meta) };
+            line.push_str(&format!("\t{key}"));
+        }
+        for entry in std::fs::read_dir(path).into_iter().flatten().flatten().filter(|_| kind == Flushed::Dir) {
+            if let Ok(meta) = entry.metadata() {
+                line.push_str(&format!("\t{}={}", entry.file_name().to_string_lossy(), file_key(&meta)));
+            }
+        }
+        line.push('\n');
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
             let _ = f.write_all(line.as_bytes());
         }
     }
     #[cfg(not(feature = "test-fault"))]
     let _ = (kind, path);
+}
+
+/// Runs `git`, which flushes refs and loose objects before it names them, and journals the ones it made.
+#[inline]
+pub(crate) fn journal_git<T>(git_dir: &std::path::Path, git: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "test-fault")]
+    if std::env::var_os("LOOM_VCS_FLUSH_LOG").is_some() {
+        fn files(dir: &std::path::Path, out: &mut std::collections::BTreeMap<std::path::PathBuf, String>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                match entry.metadata() {
+                    Ok(meta) if meta.is_dir() => files(&entry.path(), out),
+                    Ok(meta) => drop(out.insert(entry.path(), content_key(&meta))),
+                    Err(_) => {}
+                }
+            }
+        }
+        let list = || {
+            let mut out = Default::default();
+            ["refs", "objects"].iter().for_each(|dir| files(&git_dir.join(dir), &mut out));
+            out
+        };
+        let before = list();
+        let done = git();
+        list().iter().filter(|(path, key)| before.get(*path) != Some(key)).for_each(|(path, _)| {
+            journal_flush(Flushed::File, path);
+        });
+        return done;
+    }
+    #[cfg(not(feature = "test-fault"))]
+    let _ = git_dir;
+    git()
 }
