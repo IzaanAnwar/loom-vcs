@@ -11,9 +11,9 @@
 //! ```
 //!
 //! Durability: every object, operation, view, metadata file and provenance record a transaction writes is in the store
-//! and flushed before its operation head exists (`durable`, `op_heads`). Keep refs are folded into an archive chain once there are more
-//! than a bound (`keep`), so fetch stays fast. Nothing is ever pruned: the engine cannot garbage-collect, and repacking
-//! keeps unreachable objects.
+//! and flushed before its operation head exists (`durable`, `op_heads`). Keep refs are folded into an archive chain
+//! once there are more than a bound (`keep`), so fetch stays fast. Nothing is ever pruned: the engine cannot
+//! garbage-collect, and repacking keeps unreachable objects.
 
 pub(crate) mod backend;
 pub(crate) mod durable;
@@ -47,16 +47,14 @@ use jj_lib::store_factories::StoreInitializers;
 use jj_lib::submodule_store::SubmoduleStore;
 use jj_lib::workspace_store::WorkspaceStore;
 
-use self::backend::LoomGitBackend;
+use self::backend::VcsGitBackend;
 use self::durable::Durability;
 use self::incoming::Incoming;
 pub use self::keep::{FoldReport, KeepPolicy};
-use self::op_heads::{Flush, LoomOpHeadsStore};
-use self::op_store::LoomOpStore;
+use self::op_heads::{Flush, VcsOpHeadsStore};
+use self::op_store::VcsOpStore;
 use self::provenance::ProvenanceLog;
-use super::store::{
-    BackendKind, FsckDepth, FsckReport, GitId, GitObjectSource, ImportRef, ImportReport, Shared, Store,
-};
+use super::store::{FsckDepth, FsckReport, Shared};
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
 use crate::git_cmd;
@@ -124,7 +122,7 @@ pub(crate) fn init_jj_stores(root: &Path, settings: &UserSettings, backend: Back
         workspace_store: &|_, path| Ok(Box::new(SimpleWorkspaceStore::init(path)?)),
         op_store: &|_, path, root_data| Ok(Box::new(SimpleOpStore::init(path, root_data)?)),
         op_heads_store: &|_, path, root_op| {
-            Ok(Box::new(LoomOpHeadsStore::init(path, root_op).map_err(|e| BackendInitError(e.into()))?))
+            Ok(Box::new(VcsOpHeadsStore::init(path, root_op).map_err(|e| BackendInitError(e.into()))?))
         },
         index_store: &|_, path| Ok(Box::new(DefaultIndexStore::init(path).map_err(|e| BackendInitError(e.into()))?)),
         submodule_store: &|_, path| Ok(Box::new(DefaultSubmoduleStore::init(path))),
@@ -137,7 +135,7 @@ pub(crate) fn init_jj_stores(root: &Path, settings: &UserSettings, backend: Back
 #[derive(Clone)]
 pub(crate) struct JjStores {
     pub(crate) op_store: Arc<dyn OpStore>,
-    pub(crate) op_heads: Arc<LoomOpHeadsStore>,
+    pub(crate) op_heads: Arc<VcsOpHeadsStore>,
     pub(crate) index: Arc<DefaultIndexStore>,
     pub(crate) workspace: Arc<SimpleWorkspaceStore>,
     pub(crate) submodule: Arc<DefaultSubmoduleStore>,
@@ -155,8 +153,8 @@ impl JjStores {
         let repo_dir = root.join(REPO_DIR);
         let root_data = RootOperationData { root_commit_id: root_commit_id.clone() };
         Ok(Self {
-            op_store: Arc::new(LoomOpStore(SimpleOpStore::load(&repo_dir.join("op_store"), root_data))),
-            op_heads: Arc::new(LoomOpHeadsStore::load(&repo_dir.join("op_heads"), flush)),
+            op_store: Arc::new(VcsOpStore(SimpleOpStore::load(&repo_dir.join("op_store"), root_data))),
+            op_heads: Arc::new(VcsOpHeadsStore::load(&repo_dir.join("op_heads"), flush)),
             index: Arc::new(DefaultIndexStore::load(&repo_dir.join("index"))),
             workspace: Arc::new(
                 SimpleWorkspaceStore::load(&repo_dir.join("workspace_store")).ctx("loading the workspace store")?,
@@ -223,7 +221,7 @@ pub(crate) struct GitStore {
     root: PathBuf,
     git_dir: PathBuf,
     settings: UserSettings,
-    backend: Arc<LoomGitBackend>,
+    backend: Arc<VcsGitBackend>,
     stores: JjStores,
     provenance: Arc<ProvenanceLog>,
     durability: Arc<Durability>,
@@ -265,7 +263,7 @@ impl GitStore {
         let durability = Arc::new(Durability::new(root, &git_dir, incoming));
         let provenance = Arc::new(ProvenanceLog::new(root));
         let git = git.ctx("loading the git backend")?;
-        let backend = Arc::new(LoomGitBackend::new(git, durability.clone(), provenance.clone()));
+        let backend = Arc::new(VcsGitBackend::new(git, durability.clone(), provenance.clone()));
         let stores = JjStores::load(root, backend.root_commit_id(), Some(durability.clone()))?;
         Ok(Self {
             root: root.to_path_buf(),
@@ -487,94 +485,78 @@ fn free_name(path: &Path) -> PathBuf {
     name
 }
 
-impl Store for GitStore {
-    fn kind(&self) -> BackendKind {
-        BackendKind::Git
-    }
-
-    fn root(&self) -> &Path {
-        &self.root
-    }
-
-    fn backend(&self) -> Box<dyn Backend> {
+/// What jj's repository loader needs, and the git edge.
+impl GitStore {
+    pub(crate) fn backend(&self) -> Box<dyn Backend> {
         Box::new(Shared(self.backend.clone()))
     }
 
-    fn op_store(&self) -> Arc<dyn OpStore> {
+    pub(crate) fn op_store(&self) -> Arc<dyn OpStore> {
         self.stores.op_store.clone()
     }
 
-    fn op_heads_store(&self) -> Arc<dyn OpHeadsStore> {
+    pub(crate) fn op_heads_store(&self) -> Arc<dyn OpHeadsStore> {
         self.stores.op_heads.clone()
     }
 
-    fn index_store(&self) -> Arc<dyn IndexStore> {
+    pub(crate) fn index_store(&self) -> Arc<dyn IndexStore> {
         self.stores.index.clone()
     }
 
-    fn workspace_store(&self) -> Arc<dyn WorkspaceStore> {
+    pub(crate) fn workspace_store(&self) -> Arc<dyn WorkspaceStore> {
         self.stores.workspace.clone()
     }
 
-    fn submodule_store(&self) -> Arc<dyn SubmoduleStore> {
+    pub(crate) fn submodule_store(&self) -> Arc<dyn SubmoduleStore> {
         self.stores.submodule.clone()
     }
 
-    fn import_git(&self, source: &GitObjectSource, refs: &[ImportRef]) -> Result<ImportReport> {
-        let GitObjectSource::Repository(path) = source;
+    /// Copies the commit that `git_ref` names in the repository at `path`, with all its ancestors, and keeps it under
+    /// `kept`. That repository is only read.
+    pub(crate) fn import_git(&self, path: &Path, git_ref: &str, kept: &str) -> Result<CommitId> {
         let repo = crate::engine::bridge::open_git_readonly(path)?;
-        let mut report = ImportReport::default();
-        for import in refs {
-            let tip = repo
-                .find_reference(import.source_ref.as_str())
-                .ctx("finding the git ref")?
-                .peel_to_commit()
-                .ctx("peeling the git ref to a commit")?
-                .id;
-            // jj's git backend reads commits from the store's own repository, so the objects are copied there, read
-            // through gix: git itself never runs on the clone. Nothing reaches the engine before its trees are
-            // checked; until then no ref names the copied objects.
-            let id = CommitId::from_bytes(tip.as_bytes());
-            object_copy::copy_reachable(&repo, &self.git_dir, tip, true)?;
-            if self.check_history(std::slice::from_ref(&id)).is_err() {
-                // A commit the store already had lacks something under it, which the clone has.
-                object_copy::copy_reachable(&repo, &self.git_dir, tip, false)?;
-                self.check_history(std::slice::from_ref(&id))?;
-            }
-            if let Some(problem) = import_check::check_new_trees(&self.git_dir, &id.hex())? {
-                // One ref per refused commit, so a later refusal never leaves an earlier one unreachable.
-                let refused =
-                    format!("refs/loom/refused/{}/{}", import.store_ref.trim_start_matches("refs/"), id.hex());
-                self.set_refs(&[(refused.clone(), id.hex())])?;
-                return Err(Error::Refused(format!(
-                    "{} (commit {}) cannot be imported: {problem}. Its objects are kept in the store under {refused}",
-                    import.source_ref,
-                    id.hex()
-                )));
-            }
-            self.set_refs(&[(import.store_ref.clone(), id.hex())])?;
-            report.refs.push((import.clone(), id));
+        let tip = repo
+            .find_reference(git_ref)
+            .ctx("finding the git ref")?
+            .peel_to_commit()
+            .ctx("peeling the git ref to a commit")?
+            .id;
+        // jj's git backend reads commits from the store's own repository, so the objects are copied there, read
+        // through gix: git itself never runs on the clone. Nothing reaches the engine before its trees are
+        // checked; until then no ref names the copied objects.
+        let id = CommitId::from_bytes(tip.as_bytes());
+        object_copy::copy_reachable(&repo, &self.git_dir, tip, true)?;
+        if self.check_history(std::slice::from_ref(&id)).is_err() {
+            // A commit the store already had lacks something under it, which the clone has.
+            object_copy::copy_reachable(&repo, &self.git_dir, tip, false)?;
+            self.check_history(std::slice::from_ref(&id))?;
         }
+        if let Some(problem) = import_check::check_new_trees(&self.git_dir, &id.hex())? {
+            // One ref per refused commit, so a later refusal never leaves an earlier one unreachable.
+            let refused = format!("refs/loom-vcs/refused/{}/{}", kept.trim_start_matches("refs/"), id.hex());
+            self.set_refs(&[(refused.clone(), id.hex())])?;
+            return Err(Error::Refused(format!(
+                "{git_ref} (commit {}) cannot be imported: {problem}. Its objects are kept in the store under {refused}",
+                id.hex()
+            )));
+        }
+        self.set_refs(&[(kept.to_string(), id.hex())])?;
         kill_point("import.fetched");
-        let tips: Vec<CommitId> = report.refs.iter().map(|(_, id)| id.clone()).collect();
-        self.keep_imported(&tips)?;
-        Ok(report)
+        self.keep_imported(std::slice::from_ref(&id))?;
+        Ok(id)
     }
 
-    fn export_git(&self, commit: &CommitId) -> Result<GitId> {
-        // The commit is a git commit already, so its export is itself and can never drift.
-        Ok(GitId(commit.hex()))
-    }
-
-    fn git_dir(&self) -> &Path {
+    /// The store's git repository.
+    pub(crate) fn git_dir(&self) -> &Path {
         &self.git_dir
     }
 
-    fn provenance(&self, commit: &CommitId) -> Result<BTreeMap<String, String>> {
+    /// What was recorded about who wrote the commit.
+    pub(crate) fn provenance(&self, commit: &CommitId) -> Result<BTreeMap<String, String>> {
         Ok(self.provenance.get(commit.as_bytes())?.unwrap_or_default())
     }
 
-    fn fsck(&self, depth: FsckDepth) -> Result<FsckReport> {
+    pub(crate) fn fsck(&self, depth: FsckDepth) -> Result<FsckReport> {
         fsck::fsck(self, depth)
     }
 }
@@ -699,7 +681,7 @@ mod tests {
         store.durability.flush().unwrap();
         let (id, _) = write(4).unwrap();
 
-        let other = GitStore::open(store.root(), &store.settings, KeepPolicy::default()).unwrap();
+        let other = GitStore::open(&store.root, &store.settings, KeepPolicy::default()).unwrap();
         assert_eq!(other.fold_keep_refs().unwrap().folded, 1);
         assert!(!store.git_dir.join("refs/jj/keep").exists(), "git removed the emptied directory");
 
@@ -716,7 +698,7 @@ mod tests {
         let tree = tree_with(&store, "f", b"never published\n");
         let (id, _) = block_on(store.backend.write_commit(commit_on(root, tree, 5), None)).unwrap();
         // Another process leaves what this one is still writing alone.
-        let other = GitStore::open(store.root(), &store.settings, KeepPolicy::default()).unwrap();
+        let other = GitStore::open(&store.root, &store.settings, KeepPolicy::default()).unwrap();
         assert!(block_on(other.backend.read_commit(&id)).is_err());
         drop(other);
         let (dir, settings) = (store.root.clone(), store.settings.clone());
@@ -743,18 +725,11 @@ mod tests {
     }
 
     #[test]
-    fn export_is_the_identity_on_the_git_backend() {
-        let (_dir, store) = store();
-        let id = CommitId::from_hex("0123456789abcdef0123456789abcdef01234567");
-        assert_eq!(store.export_git(&id).unwrap(), GitId("0123456789abcdef0123456789abcdef01234567".into()));
-    }
-
-    #[test]
     fn a_store_in_another_format_or_without_a_layout_file_is_refused() {
         let (_dir, store) = store();
-        let layout = store.root().join(LAYOUT_FILE);
+        let layout = store.root.join(LAYOUT_FILE);
         let text = std::fs::read_to_string(&layout).unwrap();
-        let opened = || GitStore::open(store.root(), &store.settings, KeepPolicy::default());
+        let opened = || GitStore::open(&store.root, &store.settings, KeepPolicy::default());
         for other in [FORMAT - 1, FORMAT + 1] {
             std::fs::write(&layout, text.replace(&format!("format = {FORMAT}\n"), &format!("format = {other}\n")))
                 .unwrap();

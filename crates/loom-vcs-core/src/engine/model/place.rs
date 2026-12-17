@@ -31,12 +31,12 @@ pub(super) const NEW: &str = "new";
 const OLD: &str = "old";
 
 /// Keeps a directory of the stage in place while jj removes the directories it emptied.
-const STAGE_FILE: &str = ".loom-stage";
+const STAGE_FILE: &str = ".loom-vcs-stage";
 
-/// The hidden path beside `dir` that loom vcs uses for `what`.
+/// The hidden path beside `dir` that loom-vcs uses for `what`.
 pub(super) fn beside(dir: &Path, what: &str) -> PathBuf {
     let name = dir.file_name().unwrap_or_default().to_string_lossy();
-    dir.with_file_name(format!(".{name}.loom-{what}"))
+    dir.with_file_name(format!(".{name}.loom-vcs-{what}"))
 }
 
 /// Moves what an interrupted attempt left at `from` to the first free name beside `near`.

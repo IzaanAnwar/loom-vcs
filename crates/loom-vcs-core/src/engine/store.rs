@@ -1,55 +1,14 @@
-//! The store contract: the stores jj's repository loader needs, and the git edge (import, export and the bridge
-//! repository used for views and transport). The model is written against this trait, so the commit store can change
-//! without touching it.
+//! The store's types that callers see, and how it shares its backend with jj.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jj_lib::backend::{Backend, CommitId};
-use jj_lib::index_store::IndexStore;
-use jj_lib::op_heads_store::OpHeadsStore;
-use jj_lib::op_store::OpStore;
-use jj_lib::submodule_store::SubmoduleStore;
-use jj_lib::workspace_store::WorkspaceStore;
-
-use crate::error::Result;
 
 /// Which commit store a store uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendKind {
     /// jj's git backend: commits are git objects in the store's bridge repository.
     Git,
-}
-
-/// A git object id, as lowercase hex.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GitId(pub String);
-
-impl std::fmt::Display for GitId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Where imported git objects come from.
-#[derive(Clone, Debug)]
-pub enum GitObjectSource {
-    /// A git repository on this machine, read only: its hooks, filters and config never run.
-    Repository(PathBuf),
-}
-
-/// One ref to import: its name in the source, and the ref that keeps it in the store.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ImportRef {
-    pub source_ref: String,
-    pub store_ref: String,
-}
-
-/// What an import brought in: the commit each imported ref points at.
-#[derive(Clone, Debug, Default)]
-pub struct ImportReport {
-    pub refs: Vec<(ImportRef, CommitId)>,
 }
 
 /// How much a consistency check reads.
@@ -69,32 +28,6 @@ pub struct FsckReport {
     pub operations: u64,
     pub commits: u64,
     pub problems: Vec<String>,
-}
-
-pub trait Store: Send + Sync + std::fmt::Debug {
-    fn kind(&self) -> BackendKind;
-    /// The store's directory.
-    fn root(&self) -> &Path;
-
-    /// Everything jj's repository loader needs.
-    fn backend(&self) -> Box<dyn Backend>;
-    fn op_store(&self) -> Arc<dyn OpStore>;
-    fn op_heads_store(&self) -> Arc<dyn OpHeadsStore>;
-    fn index_store(&self) -> Arc<dyn IndexStore>;
-    fn workspace_store(&self) -> Arc<dyn WorkspaceStore>;
-    fn submodule_store(&self) -> Arc<dyn SubmoduleStore>;
-
-    /// Copies the commits the refs name, with all their ancestors, into the store, and keeps each under its
-    /// `store_ref`. The source is only read.
-    fn import_git(&self, source: &GitObjectSource, refs: &[ImportRef]) -> Result<ImportReport>;
-    /// The git commit a store commit exports to, always the same one.
-    fn export_git(&self, commit: &CommitId) -> Result<GitId>;
-    /// The bridge repository, for views and transport.
-    fn git_dir(&self) -> &Path;
-
-    /// The provenance attributes recorded when the commit was written.
-    fn provenance(&self, commit: &CommitId) -> Result<BTreeMap<String, String>>;
-    fn fsck(&self, depth: FsckDepth) -> Result<FsckReport>;
 }
 
 /// Hands jj a backend the store keeps a handle to: jj's repository loader takes ownership of a boxed backend, while

@@ -24,7 +24,7 @@ use jj_lib::transaction::UnpublishedOperation;
 use jj_lib::working_copy::SnapshotOptions;
 
 use super::place::{self, Difference, differences, files_only, on_disk};
-use super::{Provenance, Repo, Rev, SnapshotOutcome, StoreImpl, Writer, block_on, nested, restack, write_unique};
+use super::{Provenance, Repo, Rev, SnapshotOutcome, Writer, block_on, nested, restack, write_unique};
 use crate::engine::store_git::durable;
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
@@ -33,7 +33,7 @@ use crate::fault::kill_point;
 /// which files were moved, so a stopped update is never guessed at from what they hold. If somebody deletes the stage
 /// of a stopped update, its files count as not moved: they then read as edits, so a change they undo can come back and
 /// markers can be saved as text.
-const UPDATING_FILE: &str = "loom-wc-updating";
+const UPDATING_FILE: &str = "loom-vcs-updating";
 
 /// In the state directory while a save is published: the state before it, named after the operation that publishes it.
 const STATE_BEFORE: &str = "tree_state.before-";
@@ -241,8 +241,8 @@ impl Repo {
             return Ok(());
         }
         Err(Error::Refused(format!(
-            "The change has moved since the files of working copy {} were brought up to date, so nobody has tried it as \
-             it is now. Run `loom-vcs update` there, then push",
+            "The change has moved since the files of working copy {} were brought up to date, so nobody has tried it \
+             as it is now. Run `loom-vcs update` there, then push",
             behind.join(", ")
         )))
     }
@@ -250,9 +250,7 @@ impl Repo {
     /// Makes the state durable, after the files it names and before anything that relies on it is removed. Nothing else
     /// puts those files into the store when there was nothing to publish.
     pub(super) fn save_state(&self, files: &mut TreeState, state: &Path) -> Result<()> {
-        match self.store_impl() {
-            StoreImpl::Git(store) => store.settle()?,
-        }
+        self.git_store().settle()?;
         kill_point("wc.finish.before");
         files.save().ctx("saving the working copy's state")?;
         durable::sync_dir(state)?;

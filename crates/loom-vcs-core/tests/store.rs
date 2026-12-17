@@ -30,7 +30,7 @@ fn every_commit_records_who_wrote_it_including_commits_restacked_by_someone_else
     write(&wc, "b.txt", "2\n");
     env.store.snapshot("w", &wc, &prov("agent-1")).unwrap();
     let second = env.store.describe("w", "second", &prov("agent-1")).unwrap();
-    let agent = |rev: &Rev<'_>| env.reopen().provenance(rev).unwrap().get("loom.agent").cloned();
+    let agent = |rev: &Rev<'_>| env.reopen().provenance(rev).unwrap().get("loom-vcs.agent").cloned();
     assert_eq!(agent(&Rev::Commit(&first.commit_id)).as_deref(), Some("agent-1"));
     assert_eq!(agent(&Rev::Commit(&second.commit_id)).as_deref(), Some("agent-1"));
 
@@ -107,7 +107,7 @@ fn keep_refs_stay_bounded_and_every_commit_stays_reachable() {
     let home = loom_vcs_fixtures::git::Repo::init(&env.dir.path().join("home"));
     let bridge = loom_vcs_fixtures::git::Repo::open(&env.store.git_dir(), &home);
     let in_chain = |id: &str| {
-        bridge.command().args(["merge-base", "--is-ancestor", id, "refs/loom/kept"]).status().unwrap().success()
+        bridge.command().args(["merge-base", "--is-ancestor", id, "refs/loom-vcs/kept"]).status().unwrap().success()
     };
     let keep_ref = |id: &str| env.store.git_dir().join("refs/jj/keep").join(id).exists();
     for id in &commits {
@@ -162,7 +162,7 @@ fn a_closed_working_copy_is_archived_in_a_hidden_commit_that_undo_and_restore_ke
     assert_eq!(env.store.read_file(&a, ".env").unwrap().unwrap(), b"SECRET=1\n");
     assert_eq!(env.store.read_file(&a, "logs/run.log").unwrap().unwrap(), b"line\n");
     assert_eq!(env.store.read_file(&a, "src.txt").unwrap(), None, "only the archived files");
-    assert_eq!(env.store.provenance(&a).unwrap().get("loom.agent").map(String::as_str), Some("closer"));
+    assert_eq!(env.store.provenance(&a).unwrap().get("loom-vcs.agent").map(String::as_str), Some("closer"));
 
     let second = env
         .store
@@ -199,7 +199,7 @@ fn recovery_sets_aside_a_torn_provenance_tail_and_stale_locks_but_not_live_ones(
     }
     let git = env.store.git_dir();
     let stale = git.join("refs/jj/keep").join(format!("{}.lock", c.commit_id));
-    let live = git.join("refs/loom-live.lock");
+    let live = git.join("refs/loom-vcs-live.lock");
     std::fs::write(&stale, "").unwrap();
     std::fs::write(&live, "").unwrap();
     std::fs::File::options().write(true).open(&stale).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
@@ -217,10 +217,13 @@ fn recovery_sets_aside_a_torn_provenance_tail_and_stale_locks_but_not_live_ones(
             .starts_with("provenance.log."))
     );
     let store = env.reopen();
-    assert_eq!(store.provenance(&Rev::Commit(&c.commit_id)).unwrap().get("loom.agent").map(String::as_str), Some("a"));
+    assert_eq!(
+        store.provenance(&Rev::Commit(&c.commit_id)).unwrap().get("loom-vcs.agent").map(String::as_str),
+        Some("a")
+    );
     let after = store.write_change(&Rev::Commit(&c.commit_id), &[("g", Some(b"y"))], "d", &prov("b")).unwrap();
     assert_eq!(
-        store.provenance(&Rev::Commit(&after.commit_id)).unwrap().get("loom.agent").map(String::as_str),
+        store.provenance(&Rev::Commit(&after.commit_id)).unwrap().get("loom-vcs.agent").map(String::as_str),
         Some("b")
     );
 }
@@ -504,7 +507,8 @@ fn a_ref_lock_a_dead_fold_left_neither_stops_folding_nor_grows_the_chain() {
     std::fs::write(&lock, "").unwrap();
     let chain = || {
         let mut git = std::process::Command::new("git");
-        let out = git.arg("--git-dir").arg(env.store.git_dir()).args(["rev-list", "--first-parent", "refs/loom/kept"]);
+        let out =
+            git.arg("--git-dir").arg(env.store.git_dir()).args(["rev-list", "--first-parent", "refs/loom-vcs/kept"]);
         String::from_utf8(out.output().unwrap().stdout).unwrap().lines().count()
     };
     env.store.fold_keep_refs().unwrap();
@@ -536,7 +540,7 @@ fn a_fold_that_cannot_delete_refs_archives_nothing_twice_and_recovery_still_succ
     let mut chain = vec![];
     for _ in 0..3 {
         assert!(env.store.fold_keep_refs().is_err());
-        chain.push(git(&["rev-parse", "refs/loom/kept"]));
+        chain.push(git(&["rev-parse", "refs/loom-vcs/kept"]));
     }
     assert!(chain.iter().all(|head| *head == chain[0]), "{chain:?}");
     let store = Repo::open(env.store.root(), &StoreOptions { keep: policy, ..opts(0) }).unwrap();

@@ -8,10 +8,10 @@ use jj_lib::op_store::{OpStore, OpStoreError, OpStoreResult, Operation, Operatio
 use jj_lib::simple_op_store::SimpleOpStore;
 
 #[derive(Debug)]
-pub(crate) struct LoomOpStore(pub(crate) SimpleOpStore);
+pub(crate) struct VcsOpStore(pub(crate) SimpleOpStore);
 
 #[async_trait]
-impl OpStore for LoomOpStore {
+impl OpStore for VcsOpStore {
     fn name(&self) -> &str {
         self.0.name()
     }

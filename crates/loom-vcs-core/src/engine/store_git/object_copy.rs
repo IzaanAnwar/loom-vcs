@@ -1,9 +1,9 @@
 //! Copying git objects from a clone into the store's own git repository without running git on the clone.
 //!
 //! A clone belongs to the person (or to an agent that wrote it), so the `git` program never runs there: its
-//! configuration and hooks are not loom vcs's. The objects are read with gix, which runs nothing, and streamed into the
-//! store's git repository as one pack, which `git index-pack` checks and installs there. Every object is copied byte for
-//! byte, so every id stays the same.
+//! configuration and hooks are not loom-vcs's. The objects are read with gix, which runs nothing, and streamed into
+//! the store's git repository as one pack, which `git index-pack` checks and installs there. Every object is copied
+//! byte for byte, so every id stays the same.
 
 use std::collections::HashSet;
 use std::io::Write as _;

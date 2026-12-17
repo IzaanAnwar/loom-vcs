@@ -257,7 +257,7 @@ fn a_tree_jj_cannot_read_is_refused_by_name_and_kept_in_git_form() {
         assert!(matches!(err, loom_vcs_core::Error::Refused(_)), "{name}: {message}");
         assert!(message.contains(want) && message.contains(id), "{name}: {message}");
         let kept = Repo::open(&env.store.git_dir(), &source)
-            .out(&["rev-parse", &format!("refs/loom/refused/loom/import/c{i}/{id}")]);
+            .out(&["rev-parse", &format!("refs/loom-vcs/refused/loom-vcs/import/c{i}/{id}")]);
         assert_eq!(&kept, id, "{name}: the commit and its objects stay in the store");
         assert!(env.store.show(&Rev::Bookmark(&format!("c{i}"))).is_err(), "{name}: never shown to the engine");
     }
@@ -280,14 +280,20 @@ fn a_bundle_with_a_tree_jj_cannot_read_is_refused_and_kept() {
     }
     let tree = source.git_stdin(&["hash-object", "-t", "tree", "-w", "--literally", "--stdin"], &raw);
     let commit = source.out(&["commit-tree", &tree, "-p", "HEAD", "-m", "twice"]);
-    source.git(&["update-ref", &format!("refs/loom/bundle/{commit}"), &commit]);
+    source.git(&["update-ref", &format!("refs/loom-vcs/bundle/{commit}"), &commit]);
     let bundle = env.dir.path().join("odd.bundle");
-    source.git(&["bundle", "create", "--quiet", &bundle.display().to_string(), &format!("refs/loom/bundle/{commit}")]);
+    source.git(&[
+        "bundle",
+        "create",
+        "--quiet",
+        &bundle.display().to_string(),
+        &format!("refs/loom-vcs/bundle/{commit}"),
+    ]);
 
     let err = env.store.bundle_import(&bundle, &prov("t")).unwrap_err().to_string();
     assert!(err.contains("twice") && err.contains(&commit), "{err}");
-    let kept =
-        Repo::open(&env.store.git_dir(), &source).out(&["rev-parse", &format!("refs/loom/refused/bundle/{commit}")]);
+    let kept = Repo::open(&env.store.git_dir(), &source)
+        .out(&["rev-parse", &format!("refs/loom-vcs/refused/bundle/{commit}")]);
     assert_eq!(kept, commit);
     assert!(env.store.show(&Rev::Commit(&commit)).is_err(), "never shown to the engine");
     assert!(env.store.fsck(loom_vcs_core::engine::FsckDepth::Full).unwrap().problems.is_empty());

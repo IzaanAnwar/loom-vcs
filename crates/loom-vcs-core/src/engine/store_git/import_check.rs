@@ -3,7 +3,7 @@
 //! git accepts trees that jj's git backend cannot read: a tree that names one entry twice makes it panic, and an
 //! entry name that is not UTF-8 (or is empty, `.`, `..` or contains `/`) cannot become a path. An import checks every
 //! tree it brings in and refuses a ref that reaches such a tree, with a message naming the tree and the entry. The
-//! objects themselves stay in the bridge under `refs/loom/refused/`, so nothing the source had is lost.
+//! objects themselves stay in the bridge under `refs/loom-vcs/refused/`, so nothing the source had is lost.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -36,7 +36,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Refs of refused tips: their trees are never taken as already checked.
-const UNCHECKED: &str = "--exclude=refs/loom/refused/*";
+const UNCHECKED: &str = "--exclude=refs/loom-vcs/refused/*";
 
 /// Checks every tree reachable from `tip` that no validated ref already reaches.
 pub(crate) fn check_new_trees(git_dir: &Path, tip: &str) -> Result<Option<String>> {

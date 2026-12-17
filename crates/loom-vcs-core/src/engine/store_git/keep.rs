@@ -3,7 +3,7 @@
 //! jj's git backend makes a ref `refs/jj/keep/<id>` for every commit it writes. A store that saves a snapshot per
 //! tool call reaches a million of them, and git reads every ref on each fetch (its connectivity check runs against
 //! all refs), so fetch slows to seconds. The store therefore folds keep refs, once there are more than a bound, into
-//! a chain of archive commits under `refs/loom/kept`: each archive commit's parents are the previous archive commit
+//! a chain of archive commits under `refs/loom-vcs/kept`: each archive commit's parents are the previous archive commit
 //! and up to `PARENTS_PER_COMMIT` kept commits, with the empty tree. Every kept commit stays reachable from a ref, so
 //! nothing becomes collectable, and the number of refs stays bounded.
 //!
@@ -23,7 +23,7 @@ use crate::fault::kill_point;
 use crate::git_cmd;
 
 pub(crate) const KEEP_PREFIX: &str = "refs/jj/keep/";
-pub(crate) const KEPT_REF: &str = "refs/loom/kept";
+pub(crate) const KEPT_REF: &str = "refs/loom-vcs/kept";
 pub(crate) const PARENTS_PER_COMMIT: usize = 1000;
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const ZERO: &str = "0000000000000000000000000000000000000000";
@@ -79,7 +79,7 @@ pub(crate) fn kept_head(git_dir: &Path) -> Result<Option<String>> {
 /// the epoch and offset in minutes), from the store's clock.
 pub(super) fn fold(store: &GitStore, when: (i64, i32)) -> Result<FoldReport> {
     let git_dir = store.git_dir.as_path();
-    let _lock = store.lock("loom-fold.lock")?;
+    let _lock = store.lock("loom-vcs-fold.lock")?;
 
     // Only a fold locks keep refs, and this is the only one running: a lock there was left by one that died.
     let mut locks = vec![];
@@ -135,7 +135,7 @@ fn archive(store: &GitStore, ids: &[&str], old_head: Option<String>, when: (i64,
             raw.push_str(&format!("parent {parent}\n"));
         }
         raw.push_str(&format!(
-            "author {person}\ncommitter {person}\n\nloom vcs: {} commits kept from garbage collection\n",
+            "author {person}\ncommitter {person}\n\nloom-vcs: {} commits kept from garbage collection\n",
             chunk.len()
         ));
         let id = repo.write_buf(gix::objs::Kind::Commit, raw.as_bytes()).ctx("writing an archive commit")?;
@@ -149,8 +149,8 @@ fn archive(store: &GitStore, ids: &[&str], old_head: Option<String>, when: (i64,
 
     let new_head = head.expect("at least one archive commit");
     git(&store.git_dir, &["update-ref", KEPT_REF, &new_head, old_head.as_deref().unwrap_or(ZERO)], "")?;
-    // The first fold creates `refs/loom`, whose own entry in `refs` must be durable too.
-    for dir in ["refs/loom", "refs"] {
+    // The first fold creates `refs/loom-vcs`, whose own entry in `refs` must be durable too.
+    for dir in ["refs/loom-vcs", "refs"] {
         durable::sync_dir(&store.git_dir.join(dir))?;
     }
     durable::barrier(&store.git_dir)?;

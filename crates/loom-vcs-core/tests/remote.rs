@@ -107,7 +107,7 @@ fn push_creates_a_branch_then_replaces_it_under_a_lease_and_keeps_the_old_head()
     let pushed = s.env.store.push("origin", &url(&s.remote), "work", &Rev::Commit(&second.commit_id), &[], &p).unwrap();
     assert_eq!(pushed.replaced.as_deref(), Some(first.commit_id.as_str()));
     assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(second.commit_id.as_str()));
-    let kept = format!("refs/loom/keep/work/{}", first.commit_id);
+    let kept = format!("refs/loom-vcs/keep/work/{}", first.commit_id);
     assert_eq!(bridge(&s).out(&["rev-parse", &kept]), first.commit_id, "the old head is kept");
     // Pushing what is already there changes nothing.
     let again = s.env.store.push("origin", &url(&s.remote), "work", &Rev::Commit(&second.commit_id), &[], &p).unwrap();
@@ -167,7 +167,7 @@ fn a_branch_someone_else_made_takes_what_builds_on_it_and_loses_nothing() {
     let on_top = write(&theirs, "on top");
     assert_eq!(push(&on_top).unwrap().replaced.as_deref(), Some(theirs.as_str()));
     assert_eq!(remote_head(&s.remote, "theirs").as_deref(), Some(on_top.as_str()));
-    let kept = bridge(&s).out(&["for-each-ref", "refs/loom/keep/"]);
+    let kept = bridge(&s).out(&["for-each-ref", "refs/loom-vcs/keep/"]);
     assert_eq!(kept, "", "nothing was dropped, so there is nothing to keep");
 
     // The head is this store's now, but not what is under it.
@@ -257,7 +257,7 @@ fn a_fetched_branch_the_engine_cannot_read_is_refused_and_kept() {
     assert_eq!(report.updated.iter().map(|(b, _)| b.as_str()).collect::<Vec<_>>(), vec!["main"]);
     assert_eq!(report.refused.len(), 1);
     assert!(report.refused[0].1.contains("twice"), "{:?}", report.refused);
-    assert_eq!(bridge(&s).out(&["rev-parse", &format!("refs/loom/refused/remotes/origin/odd/{commit}")]), commit);
+    assert_eq!(bridge(&s).out(&["rev-parse", &format!("refs/loom-vcs/refused/remotes/origin/odd/{commit}")]), commit);
     assert!(s.env.store.fsck(loom_vcs_core::engine::FsckDepth::Full).unwrap().problems.is_empty());
 }
 
@@ -297,7 +297,7 @@ fn every_refused_tip_keeps_its_own_ref() {
     push_raw(&s, &second, "odd");
     s.env.store.fetch("origin", &url(&s.remote), &p).unwrap();
     for id in [&first, &second] {
-        assert_eq!(bridge(&s).out(&["rev-parse", &format!("refs/loom/refused/remotes/origin/odd/{id}")]), *id);
+        assert_eq!(bridge(&s).out(&["rev-parse", &format!("refs/loom-vcs/refused/remotes/origin/odd/{id}")]), *id);
     }
 }
 
@@ -363,7 +363,7 @@ fn a_push_that_builds_on_a_teammates_commit_is_sent_and_no_later_push_may_drop_i
     assert_eq!(push(&on_top).unwrap().replaced.as_deref(), Some(theirs.as_str()));
     assert_eq!(remote_head(&s.remote, "work").as_deref(), Some(on_top.as_str()));
 
-    // loom vcs published the newest head itself, but their commit is still under it.
+    // loom-vcs published the newest head itself, but their commit is still under it.
     for rewrite in [write(&main, "rewritten"), write(&mine, "rewritten too")] {
         let err = push(&rewrite).unwrap_err().to_string();
         assert!(err.contains(&theirs), "{err}");
@@ -636,7 +636,7 @@ fn a_fetch_and_a_push_of_one_remote_never_read_each_others_half_written_records(
     let files: &[(&str, Option<&[u8]>)] = &[("f", Some(b"x"))];
     let change = s.env.store.write_change(&Rev::Commit(&s.env.store.root_commit_id()), files, "c", &p).unwrap();
     // Held as by another process in the middle of a fetch or push.
-    let held = std::fs::File::create(s.env.store.git_dir().join("loom-remote-origin.lock")).unwrap();
+    let held = std::fs::File::create(s.env.store.git_dir().join("loom-vcs-remote-origin.lock")).unwrap();
     held.lock().unwrap();
     let (done, finished) = mpsc::channel();
     std::thread::scope(|scope| {

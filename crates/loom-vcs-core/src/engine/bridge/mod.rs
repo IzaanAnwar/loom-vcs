@@ -15,8 +15,7 @@ use jj_lib::ref_name::RefName;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::revset::{RevsetExpression, RevsetFilterPredicate};
 
-use super::model::{ChangeInfo, Provenance, Repo, Rev, StoreImpl, block_on};
-use super::store::{GitObjectSource, ImportRef, Store as _};
+use super::model::{ChangeInfo, Provenance, Repo, Rev, block_on};
 use super::store_git::import_check;
 use crate::error::{EngineContext as _, Error, Result};
 use crate::git_cmd;
@@ -37,12 +36,8 @@ impl Repo {
         bookmark: &str,
         provenance: &Provenance,
     ) -> Result<ChangeInfo> {
-        let import = ImportRef { source_ref: git_ref.to_string(), store_ref: format!("refs/loom/import/{bookmark}") };
-        let report = self
-            .store_impl()
-            .as_store()
-            .import_git(&GitObjectSource::Repository(git_path.to_path_buf()), std::slice::from_ref(&import))?;
-        let (_, commit_id) = report.refs.into_iter().next().ok_or_else(|| Error::NotFound(git_ref.to_string()))?;
+        let kept = format!("refs/loom-vcs/import/{bookmark}");
+        let commit_id = self.git_store().import_git(git_path, git_ref, &kept)?;
         let writer = self.write(provenance)?;
         let commit = writer.head.store().get_commit(&commit_id).ctx("reading the imported commit")?;
         let mut tx = writer.head.start_transaction();
@@ -52,8 +47,8 @@ impl Repo {
         self.info(&commit)
     }
 
-    /// Writes a revision (and its ancestors) as git objects into the store's git repository; returns the git commit
-    /// id. With the git backend the commit already is a git commit. Conflicted commits are refused.
+    /// The git commit of a revision, which the store's git repository holds. Refused when it, or a commit under it, is
+    /// conflicted: plain git cannot read that.
     pub fn export_git(&self, rev: &Rev<'_>) -> Result<String> {
         let repo = self.head()?;
         let commit = self.resolve(&repo, rev)?;
@@ -62,7 +57,7 @@ impl Repo {
                 "commit {conflicted} is conflicted and would reach git with this export; resolve it first"
             )));
         }
-        Ok(self.store_impl().as_store().export_git(commit.id())?.0)
+        Ok(commit.id().hex())
     }
 
     /// The first conflicted commit that sending `commit` to git would carry along: the commit itself or any ancestor.
@@ -88,49 +83,40 @@ impl Repo {
         let tip = self.resolve(&repo, rev)?;
         let have: Vec<CommitId> =
             have.iter().map(|r| self.resolve(&repo, r).map(|c| c.id().clone())).collect::<Result<_>>()?;
-        match self.store_impl() {
-            StoreImpl::Git(store) => {
-                let git_dir = store.git_dir();
-                let tip_ref = format!("refs/loom/bundle/{}", tip.id().hex());
-                git_cmd::run(git_dir, ["update-ref", tip_ref.as_str(), &tip.id().hex()])?;
-                let mut args: Vec<String> = vec!["bundle".into(), "create".into(), "--quiet".into()];
-                args.push(out.display().to_string());
-                args.push(tip_ref.clone());
-                args.extend(have.iter().map(|h| format!("^{}", h.hex())));
-                git_cmd::run(git_dir, &args).map(|_| ())
-            }
-        }
+        let git_dir = self.git_store().git_dir();
+        let tip_ref = format!("refs/loom-vcs/bundle/{}", tip.id().hex());
+        git_cmd::run(git_dir, ["update-ref", tip_ref.as_str(), &tip.id().hex()])?;
+        let mut args = ["bundle", "create", "--quiet"].map(String::from).to_vec();
+        args.extend([out.display().to_string(), tip_ref]);
+        args.extend(have.iter().map(|id| format!("^{}", id.hex())));
+        git_cmd::run(git_dir, &args).map(drop)
     }
 
     /// Imports a bundle from another store. Every commit in it becomes visible; a change edited on both sides shows
     /// as one change with two commits (divergent), never as an overwrite.
     pub fn bundle_import(&self, bundle_path: &Path, provenance: &Provenance) -> Result<Vec<ChangeInfo>> {
-        let ids: Vec<CommitId> = match self.store_impl() {
-            StoreImpl::Git(store) => {
-                // Only the objects: refs to them are made once all of them are known to be there.
-                let bundle = bundle_path.display().to_string();
-                let out = git_cmd::run(store.git_dir(), ["bundle", "unbundle", &bundle])?;
-                let ids: Vec<CommitId> = String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .filter_map(|l| CommitId::try_from_hex(l.split_once(' ')?.0))
-                    .collect();
-                store.check_history(&ids)?;
-                // The same check as any other import: a tip whose trees the engine cannot read never reaches it.
-                for id in &ids {
-                    let hex = id.hex();
-                    if let Some(problem) = import_check::check_new_trees(store.git_dir(), &hex)? {
-                        let refused = format!("refs/loom/refused/bundle/{hex}");
-                        store.set_refs(&[(refused.clone(), hex.clone())])?;
-                        return Err(Error::Refused(format!(
-                            "the bundle's commit {hex} cannot be imported: {problem}. Its objects are kept in the store \
-                             under {refused}"
-                        )));
-                    }
-                }
-                store.keep_imported(&ids)?;
-                ids
+        let store = self.git_store();
+        // Only the objects: refs to them are made once all of them are known to be there.
+        let bundle = bundle_path.display().to_string();
+        let out = git_cmd::run(store.git_dir(), ["bundle", "unbundle", &bundle])?;
+        let ids: Vec<CommitId> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| CommitId::try_from_hex(l.split_once(' ')?.0))
+            .collect();
+        store.check_history(&ids)?;
+        // The same check as any other import: a tip whose trees the engine cannot read never reaches it.
+        for id in &ids {
+            let hex = id.hex();
+            if let Some(problem) = import_check::check_new_trees(store.git_dir(), &hex)? {
+                let refused = format!("refs/loom-vcs/refused/bundle/{hex}");
+                store.set_refs(&[(refused.clone(), hex.clone())])?;
+                return Err(Error::Refused(format!(
+                    "the bundle's commit {hex} cannot be imported: {problem}. Its objects are kept in the store \
+                     under {refused}"
+                )));
             }
-        };
+        }
+        store.keep_imported(&ids)?;
         let writer = self.write(provenance)?;
         let mut tx = writer.head.start_transaction();
         let mut commits = vec![];
