@@ -1,0 +1,43 @@
+//! A child process for crash tests: runs one engine action and is killed at the kill point named in
+//! `LOOM_VCS_KILL_AT` (built only with the `test-fault` feature).
+//!
+//! Usage: loom-vcs-crash-child <git|native> <store> <wc-name> <wc-path> <action> [args...]
+//!   snapshot                  snapshot the working copy
+//!   write-snapshot <f> <text> write a file into the working copy, then snapshot
+//!   describe <text>           describe the working copy's change
+
+use std::path::Path;
+
+use loom_vcs_core::engine::{Identity, Provenance, Store, StoreOptions};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let [_, _kind, store, wc, wc_path, action, rest @ ..] = args.as_slice() else {
+        eprintln!("usage: loom-vcs-crash-child <git|native> <store> <wc-name> <wc-path> <action> [args...]");
+        std::process::exit(2);
+    };
+    let opts = StoreOptions {
+        identity: Identity { name: "Crash Child".into(), email: "child@example.com".into() },
+        fixed_time: Some("2026-01-02T03:04:05Z".into()),
+        id_seed: None,
+    };
+    let store = Store::open(Path::new(store), &opts).expect("opening the store");
+    let prov: Provenance = [("loom.via".to_string(), "crash-child".to_string())].into();
+    let wc_path = Path::new(wc_path);
+    let result = match (action.as_str(), rest) {
+        ("snapshot", []) => store.snapshot(wc, wc_path, &prov).map(|_| ()),
+        ("write-snapshot", [file, text]) => {
+            std::fs::write(wc_path.join(file), text).expect("writing the file");
+            store.snapshot(wc, wc_path, &prov).map(|_| ())
+        }
+        ("describe", [text]) => store.describe(wc, text, &prov).map(|_| ()),
+        _ => {
+            eprintln!("unknown action {action} {rest:?}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = result {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}

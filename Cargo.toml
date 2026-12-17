@@ -13,3 +13,7 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [profile.dev]
 debug = "line-tables-only"
+
+# Dependencies optimized even in dev builds: tests and spike measurements run against realistic engine speed.
+[profile.dev.package."*"]
+opt-level = 2

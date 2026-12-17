@@ -1,0 +1,136 @@
+//! The only way loom vcs runs the `git` program: on a store it owns, with every code-running setting switched off.
+//!
+//! git runs hooks, fsmonitor commands, filters, pagers, editors, credential helpers and `ssh` commands named in its
+//! configuration. A store's configuration is written by loom vcs alone, but system and global configuration are not,
+//! so they are ignored entirely and each risky setting is forced off on the command line.
+
+use std::ffi::OsStr;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use crate::error::{Error, Result};
+
+const HARDENING: &[&str] = &[
+    "core.fsmonitor=false",
+    "core.hooksPath=/dev/null",
+    "core.pager=cat",
+    "core.editor=false",
+    "core.sshCommand=false",
+    "core.askPass=",
+    "credential.helper=",
+    "diff.external=",
+    "protocol.ext.allow=never",
+    "gc.auto=0",
+    "maintenance.auto=false",
+];
+
+/// Settings that run a program or pull in more configuration; a store whose own config names any is refused.
+const FORBIDDEN_CONFIG: &[&str] =
+    &["filter.", "core.gitproxy", "include.", "includeif.", "core.fsmonitor", "core.hookspath"];
+
+/// Builds a hardened `git` command for the bare repository `git_dir`.
+pub fn command(git_dir: &Path) -> Result<Command> {
+    refuse_risky_config(git_dir)?;
+    let mut cmd = Command::new("git");
+    for setting in HARDENING {
+        cmd.arg("-c").arg(setting);
+    }
+    cmd.arg("--git-dir").arg(git_dir);
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("LC_ALL", "C");
+    if let Some(home) = std::env::var_os("HOME") {
+        cmd.env("HOME", home);
+    }
+    cmd.stdin(Stdio::null());
+    Ok(cmd)
+}
+
+/// Runs a hardened git command and returns its output; a non-zero exit is an error carrying git's message.
+pub fn run<I, S>(git_dir: &Path, args: I) -> Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut cmd = command(git_dir)?;
+    cmd.args(args);
+    let out = cmd.output().map_err(Error::io("running git"))?;
+    if !out.status.success() {
+        return Err(Error::Engine {
+            context: "git".into(),
+            message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(out)
+}
+
+fn refuse_risky_config(git_dir: &Path) -> Result<()> {
+    let config = git_dir.join("config");
+    let text = match std::fs::read_to_string(&config) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io(config.display())(e)),
+    };
+    let mut section = String::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix('[') {
+            let name = rest.trim_end_matches(']').trim();
+            section = match name.split_once(' ') {
+                Some((head, _)) => format!("{}.", head.to_ascii_lowercase()),
+                None => format!("{}.", name.to_ascii_lowercase()),
+            };
+            if FORBIDDEN_CONFIG.iter().any(|f| f.ends_with('.') && section == *f) {
+                return Err(Error::Refused(format!(
+                    "{} has a [{name}] section, which runs programs",
+                    config.display()
+                )));
+            }
+            continue;
+        }
+        let key = line.split('=').next().unwrap_or("").trim().to_ascii_lowercase();
+        if key.is_empty() || key.starts_with('#') || key.starts_with(';') {
+            continue;
+        }
+        let full = format!("{section}{key}");
+        if FORBIDDEN_CONFIG.iter().any(|f| !f.ends_with('.') && full == *f) {
+            return Err(Error::Refused(format!("{} sets {full}, which runs programs", config.display())));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bare(config: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config"), config).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_store_config_that_runs_programs_is_refused() {
+        for config in [
+            "[core]\n\tfsmonitor = /tmp/x\n",
+            "[core]\n  hooksPath = /tmp/hooks\n",
+            "[filter \"lfs\"]\n\tclean = evil\n",
+            "[include]\n\tpath = /tmp/other\n",
+            "[includeIf \"gitdir:/\"]\n\tpath = /tmp/other\n",
+            "[core]\n\tgitProxy = evil\n",
+        ] {
+            let dir = bare(config);
+            assert!(matches!(command(dir.path()), Err(Error::Refused(_))), "not refused: {config}");
+        }
+    }
+
+    #[test]
+    fn a_plain_store_config_is_accepted() {
+        let dir = bare("[core]\n\tbare = true\n\trepositoryformatversion = 0\n");
+        assert!(command(dir.path()).is_ok());
+    }
+}

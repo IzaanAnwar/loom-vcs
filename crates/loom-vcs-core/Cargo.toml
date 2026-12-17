@@ -5,9 +5,36 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[lints]
-workspace = true
-
 [features]
 # Kill points and fault injection for crash tests only; never in a released build.
 test-fault = []
+
+[dependencies]
+async-trait = "0.1.89"
+blake2 = "0.11.0"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+futures = "0.3.32"
+gix = { version = "0.90.0", default-features = false, features = ["sha1", "max-performance"] }
+jj-lib = { version = "=0.48.0", default-features = false, features = ["git"] }
+pollster = "1.0.1"
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+thiserror = "2.0.17"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.177"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
+
+[dev-dependencies]
+loom-vcs-fixtures = { path = "../loom-vcs-fixtures" }
+tempfile = "3"
+
+[[bin]]
+# The child process crash tests kill at a named point; built only with `test-fault`.
+name = "loom-vcs-crash-child"
+path = "src/bin/crash_child.rs"
+required-features = ["test-fault"]
+
+[lints]
+workspace = true
