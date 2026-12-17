@@ -9,7 +9,7 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::RefTarget;
 use jj_lib::ref_name::RefName;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
-use jj_lib::revset::RevsetExpression;
+use jj_lib::revset::{RevsetExpression, RevsetFilterPredicate};
 
 use super::model::{ChangeInfo, Provenance, Repo, Rev, StoreImpl, block_on};
 use super::store::{GitObjectSource, ImportRef, Store as _};
@@ -60,51 +60,21 @@ impl Repo {
         Ok(self.store_impl().as_store().export_git(commit.id())?.0)
     }
 
-    /// The first conflicted commit that sending `commit` to git would carry along: the commit itself, or an ancestor
-    /// git does not have yet (not reachable from an imported or remote-tracking ref). A clean commit on a conflicted
-    /// parent would otherwise hand the engine's conflict encoding to plain git through that parent.
+    /// The first conflicted commit that sending `commit` to git would carry along: the commit itself or any ancestor.
+    /// A clean commit on a conflicted parent would otherwise hand the engine's conflict encoding to plain git through
+    /// that parent. No ref excuses an ancestor: one that names a commit does not say that git has it.
     pub(in crate::engine) fn conflicted_in_history(
         &self,
         repo: &ReadonlyRepo,
         commit: &Commit,
     ) -> Result<Option<String>> {
-        if commit.has_conflict() {
-            return Ok(Some(commit.id().hex()));
-        }
-        let known: Vec<CommitId> = match self.store_impl() {
-            StoreImpl::Git(store) => {
-                let out = git_cmd::run(
-                    store.git_dir(),
-                    ["for-each-ref", "--format=%(objectname)", "refs/loom/import/", "refs/remotes/"],
-                )?;
-                let mut known = vec![];
-                for id in String::from_utf8_lossy(&out.stdout).lines().filter_map(CommitId::try_from_hex) {
-                    // A ref whose operation never got published names a commit the engine has not indexed.
-                    if block_on(repo.index().has_id(&id)).ctx("looking up a commit")? {
-                        known.push(id);
-                    }
-                }
-                known
-            }
-            #[cfg(feature = "native-store")]
-            StoreImpl::Native(_) => vec![],
-        };
-        let new = RevsetExpression::commits(vec![commit.id().clone()])
+        let conflicted = RevsetExpression::commits(vec![commit.id().clone()])
             .ancestors()
-            .minus(&RevsetExpression::commits(known).ancestors())
+            .filtered(RevsetFilterPredicate::HasConflict)
             .evaluate(repo)
-            .ctx("finding the commits git does not have")?;
-        let mut ids = new.stream();
-        while let Some(id) = block_on(ids.next()) {
-            let id = id.ctx("walking the commits git does not have")?;
-            if &id == repo.store().root_commit_id() {
-                continue;
-            }
-            if repo.store().get_commit(&id).ctx("reading a commit")?.has_conflict() {
-                return Ok(Some(id.hex()));
-            }
-        }
-        Ok(None)
+            .ctx("finding the commit's conflicted ancestors")?;
+        let first = block_on(conflicted.stream().next());
+        Ok(first.transpose().ctx("finding the commit's conflicted ancestors")?.map(|id| id.hex()))
     }
 
     /// Exports into any git repository (used to prove that export does not depend on the target).

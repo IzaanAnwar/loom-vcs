@@ -411,6 +411,11 @@ fn a_clean_commit_on_a_conflicted_parent_is_never_exported() {
     assert!(clean.conflicted_paths.is_empty());
     let err = env.store.export_git(&Rev::Commit(&clean.commit_id)).unwrap_err().to_string();
     assert!(err.contains(&conflicted.commit_id), "names the conflicted commit: {err}");
+    // A ref that names the conflicted commit does not mean git may have it.
+    let kept = format!("refs/jj/keep/{}", conflicted.commit_id);
+    env.store.import_git_ref(&env.store.git_dir(), &kept, "again", &p).unwrap();
+    let err = env.store.export_git(&Rev::Commit(&clean.commit_id)).expect_err("still conflicted").to_string();
+    assert!(err.contains(&conflicted.commit_id), "{err}");
     // Its clean ancestors still export.
     assert_eq!(env.store.export_git(&Rev::Commit(&left.commit_id)).unwrap(), left.commit_id);
 }

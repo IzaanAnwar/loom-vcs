@@ -1,0 +1,529 @@
+//! Making and updating working copies while processes die and others run: a copy exists whole or not at all, one name
+//! has one directory, and nothing a person or agent typed is replaced before it was saved.
+
+#![cfg(feature = "test-fault")]
+
+mod common;
+
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::path::Path;
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+
+use common::{Env, file, prov};
+use loom_vcs_core::engine::{BackendKind, ChangeInfo, Rev};
+use loom_vcs_core::fault::{KILLED_AT, PAUSED_AT};
+use loom_vcs_fixtures::write;
+
+/// Every point a process can die at before the operation that registers a new working copy is published.
+const BEFORE_IT_EXISTS: &[&str] = &[
+    "write_atomic.rename.before",
+    "tx.write.before",
+    "wc.check_out.before",
+    "wc.check_out.after",
+    "wc.finish.before",
+    "tx.publish.before",
+];
+
+/// One engine action in another process.
+struct Other {
+    child: Child,
+    stderr: BufReader<ChildStderr>,
+}
+
+impl Other {
+    fn run(env: &Env, name: &str, wc: &Path, action: &[&str], faults: &[(&str, &str)]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_loom-vcs-crash-child"))
+            .args(["git", &env.store.root().display().to_string(), name, &wc.display().to_string()])
+            .args(action)
+            .envs(faults.iter().copied())
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("running the crash child");
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        Self { child, stderr }
+    }
+
+    /// Starts an action and returns once it waits at `point`.
+    fn paused(env: &Env, name: &str, wc: &Path, action: &[&str], point: &str, kill_at: Option<&str>) -> Self {
+        let mut faults = vec![("LOOM_VCS_PAUSE_AT", point)];
+        faults.extend(kill_at.map(|at| ("LOOM_VCS_KILL_AT", at)));
+        let mut other = Self::run(env, name, wc, action, &faults);
+        let mut line = String::new();
+        other.stderr.read_line(&mut line).unwrap();
+        assert_eq!(line, format!("{PAUSED_AT}{point}\n"));
+        other
+    }
+
+    fn go_on(&mut self) {
+        let _ = self.child.stdin.take().unwrap().write_all(b"\n");
+    }
+
+    fn end(mut self) -> (ExitStatus, String) {
+        let mut said = String::new();
+        self.stderr.read_to_string(&mut said).unwrap();
+        (self.child.wait().unwrap(), said)
+    }
+
+    /// Gives a process that may have to wait for another one time to finish first.
+    fn settle(&mut self) {
+        for _ in 0..40 {
+            if self.child.try_wait().unwrap().is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+fn kill(env: &Env, name: &str, wc: &Path, action: &[&str], point: &str) {
+    let (status, said) = Other::run(env, name, wc, action, &[("LOOM_VCS_KILL_AT", point)]).end();
+    assert!(!status.success() && said.contains(&format!("{KILLED_AT}{point}\n")), "{point}: {status:?} {said}");
+}
+
+/// A store with two changes that hold different text in the same files.
+fn two_changes() -> (Env, [ChangeInfo; 2]) {
+    let env = Env::new(BackendKind::Git);
+    let root = env.store.root_commit_id();
+    let change = |text: &str| {
+        let files = [("a.txt", Some(text.as_bytes())), ("dir/b.txt", Some(text.as_bytes()))];
+        env.store.write_change(&Rev::Commit(&root), &files, text, &prov("a")).unwrap()
+    };
+    let changes = [change("x\n"), change("y\n")];
+    (env, changes)
+}
+
+fn assert_whole(env: &Env, name: &str, wc: &Path, text: &str, why: &str) {
+    for path in ["a.txt", "dir/b.txt"] {
+        assert_eq!(file(wc, path).as_deref(), Some(text), "{why}: {path} on disk");
+    }
+    assert_eq!(env.store.snapshot(name, wc, &prov("a")).unwrap().op_id, None, "{why}: nothing to save");
+}
+
+/// Every file under `dir`, by path relative to it.
+fn files_under(dir: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap()) {
+            if entry.file_type().unwrap().is_dir() {
+                walk(root, &entry.path(), out);
+            } else {
+                out.push(entry.path().strip_prefix(root).unwrap().display().to_string());
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(dir, dir, &mut out);
+    out
+}
+
+#[test]
+fn a_copy_whose_making_was_cut_short_does_not_exist() {
+    for point in BEFORE_IT_EXISTS {
+        for action in ["add", "edit"] {
+            let (env, [x, _]) = two_changes();
+            let wc = env.wc_path("w");
+            let before = env.store.visible_heads().unwrap();
+            kill(&env, "w", &wc, &[action, &x.commit_id], point);
+
+            let store = env.reopen();
+            let why = format!("{action} killed at {point}");
+            assert!(store.show(&Rev::WorkingCopy("w")).is_err(), "{why}: found by a lookup");
+            assert!(store.describe("w", "mine", &prov("a")).is_err(), "{why}: described");
+            assert!(store.new_change("w", &prov("a")).is_err(), "{why}: given a new change");
+            assert!(store.snapshot("w", &wc, &prov("a")).is_err(), "{why}: snapshotted");
+            assert_eq!(store.visible_heads().unwrap(), before, "{why}: history changed");
+        }
+    }
+}
+
+#[test]
+fn any_request_after_a_cut_short_one_starts_fresh() {
+    for point in BEFORE_IT_EXISTS {
+        for (name, dir) in [("w", "w"), ("W", "w"), ("other", "w"), ("w", "elsewhere")] {
+            let (env, [x, y]) = two_changes();
+            let wc = env.wc_path("w");
+            kill(&env, "w", &wc, &["add", &x.commit_id], point);
+
+            let store = env.reopen();
+            let why = format!("{name} at {dir} after a kill at {point}");
+            let wc = env.wc_path(dir);
+            let made = store
+                .add_working_copy(name, &wc, Some(&Rev::Commit(&y.commit_id)), &prov("a"))
+                .unwrap_or_else(|e| panic!("{why}: {e}"));
+            assert_eq!(made.parent_commit_ids, vec![y.commit_id.clone()], "{why}");
+            assert_whole(&env, name, &wc, "y\n", &why);
+            if name != "w" {
+                assert!(store.show(&Rev::WorkingCopy("w")).is_err(), "{why}: the first request came back");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_copy_exists_whole_once_its_operation_is_published() {
+    for action in ["add", "edit"] {
+        let (env, [x, _]) = two_changes();
+        let wc = env.wc_path("w");
+        kill(&env, "w", &wc, &[action, &x.commit_id], "tx.publish.after");
+        assert_whole(&env, "w", &wc, "x\n", action);
+        let again = env.reopen().add_working_copy("w", &wc, None, &prov("a")).unwrap_err().to_string();
+        assert!(again.contains("already exists"), "{again}");
+    }
+}
+
+#[test]
+fn files_of_an_interrupted_copy_are_set_aside_never_deleted() {
+    let (env, [x, y]) = two_changes();
+    let wc = env.wc_path("w");
+    kill(&env, "w", &wc, &["add", &x.commit_id], "tx.publish.before");
+    write(&wc, "typed.txt", "meanwhile\n");
+    env.reopen().add_working_copy("w", &wc, Some(&Rev::Commit(&y.commit_id)), &prov("a")).unwrap();
+    assert_whole(&env, "w", &wc, "y\n", "made again");
+    assert_eq!(file(&wc, "typed.txt"), None);
+    let kept = files_under(wc.parent().unwrap());
+    for name in ["a.txt", "typed.txt"] {
+        assert!(kept.iter().any(|p| !p.starts_with("w/") && p.ends_with(name)), "{name} is gone: {kept:?}");
+    }
+}
+
+#[test]
+fn a_directory_with_files_in_it_is_never_taken_for_a_new_copy() {
+    let (env, [x, _]) = two_changes();
+    let wc = env.wc_path("w");
+    // Interrupted before anything of it was in the directory: what is there since is the person's.
+    kill(&env, "w", &wc, &["add", &x.commit_id], "wc.check_out.before");
+    write(&wc, "a.txt", "mine\n");
+    let on_x = Rev::Commit(&x.commit_id);
+    let err = env.reopen().add_working_copy("w", &wc, Some(&on_x), &prov("a")).unwrap_err().to_string();
+    assert!(err.contains("made in an empty directory"), "{err}");
+    assert_eq!(file(&wc, "a.txt").as_deref(), Some("mine\n"));
+}
+
+#[test]
+fn one_directory_has_one_name() {
+    let (env, [x, y]) = two_changes();
+    let wc = env.wc_path("w");
+    let (on_x, on_y) = (Rev::Commit(&x.commit_id), Rev::Commit(&y.commit_id));
+    env.store.add_working_copy("w", &wc, Some(&on_x), &prov("a")).unwrap();
+    for path in ["a.txt", "dir/b.txt"] {
+        std::fs::remove_file(wc.join(path)).unwrap();
+    }
+    std::fs::remove_dir(wc.join("dir")).unwrap();
+    let err = env.store.add_working_copy("other", &wc, Some(&on_y), &prov("a")).expect_err("taken").to_string();
+    assert!(err.contains("working copy w"), "{err}");
+    assert!(env.store.show(&Rev::WorkingCopy("other")).is_err());
+}
+
+#[test]
+fn an_undone_copy_is_not_taken_for_an_interrupted_one() {
+    let (env, [x, _]) = two_changes();
+    let wc = env.wc_path("w");
+    let on_x = Rev::Commit(&x.commit_id);
+    env.store.add_working_copy("w", &wc, Some(&on_x), &prov("a")).unwrap();
+    let made = env.store.oplog(1).unwrap().remove(0).id;
+    write(&wc, "typed.txt", "unsaved\n");
+    env.store.undo(&made, &prov("a")).unwrap();
+    for (name, dir) in [("w", "fresh"), ("other", "w")] {
+        let err = env.store.add_working_copy(name, &env.wc_path(dir), Some(&on_x), &prov("a"));
+        assert!(err.unwrap_err().to_string().contains("undone"));
+    }
+    assert_eq!(file(&wc, "typed.txt").as_deref(), Some("unsaved\n"));
+    env.store.restore(&made, &prov("a")).unwrap();
+    env.store.snapshot("w", &wc, &prov("a")).unwrap();
+    assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), "typed.txt").unwrap().unwrap(), b"unsaved\n");
+}
+
+#[test]
+fn two_requests_at_once_never_share_a_name_or_a_directory() {
+    for (name, dir) in [("W", "w"), ("W", "elsewhere"), ("other", "w"), ("w", "w")] {
+        let (env, [x, y]) = two_changes();
+        let wc = env.wc_path("w");
+        let mut first = Other::paused(&env, "w", &wc, &["add", &x.commit_id], "tx.write.before", None);
+        let mut second = Other::run(&env, name, &env.wc_path(dir), &["add", &y.commit_id], &[]);
+        second.settle();
+        first.go_on();
+        let (first, second) = (first.end(), second.end());
+        let why = format!("{name} at {dir}: {first:?} {second:?}");
+        assert!(first.0.success() && !second.0.success(), "{why}");
+        assert_whole(&env, "w", &wc, "x\n", &why);
+        assert!(name == "w" || env.store.show(&Rev::WorkingCopy(name)).is_err(), "{why}");
+    }
+}
+
+#[test]
+fn a_request_killed_late_never_damages_a_copy_another_one_made() {
+    let (env, [x, _]) = two_changes();
+    let wc = env.wc_path("w");
+    kill(&env, "w", &wc, &["add", &x.commit_id], "tx.write.before");
+    let mut late =
+        Other::paused(&env, "w", &wc, &["add", &x.commit_id], "tx.write.before", Some("wc.check_out.before"));
+    let mut whole = Other::run(&env, "w", &wc, &["add", &x.commit_id], &[]);
+    whole.settle();
+    late.go_on();
+    assert!(!late.end().0.success());
+    let (status, said) = whole.end();
+    assert!(status.success(), "{said}");
+    assert_whole(&env, "w", &wc, "x\n", "made by the request that finished");
+}
+
+/// Runs an action that the system stops with a signal while it writes a file past `limit` bytes.
+#[cfg(unix)]
+fn killed_while_writing(env: &Env, wc: &Path, action: &[&str], limit: u64) {
+    use std::os::unix::process::ExitStatusExt as _;
+    let out = Command::new("sh")
+        .args(["-c", &format!("ulimit -f {} && exec \"$@\"", limit / 512), "sh"])
+        .arg(env!("CARGO_BIN_EXE_loom-vcs-crash-child"))
+        .args(["git", &env.store.root().display().to_string(), "w", &wc.display().to_string()])
+        .args(action)
+        .output()
+        .unwrap();
+    // SIGXFSZ, the same number on Linux and Apple systems.
+    assert_eq!(out.status.signal(), Some(25), "{:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_process_killed_inside_a_file_write_never_leaves_half_a_file() {
+    let env = Env::new(BackendKind::Git);
+    let p = prov("a");
+    let (old, new) = ("old line\n".repeat(200_000), "new line\n".repeat(200_000));
+    let root = env.store.root_commit_id();
+    let write_big = |on: &str, text: &str| {
+        env.store.write_change(&Rev::Commit(on), &[("big.txt", Some(text.as_bytes()))], "big", &p).unwrap()
+    };
+    let base = write_big(&root, &old);
+    let trunk = write_big(&base.commit_id, &new);
+    let wc = env.wc_path("w");
+    let on_base = Rev::Commit(&base.commit_id);
+
+    killed_while_writing(&env, &wc, &["add", &base.commit_id], 256 * 1024);
+    let store = env.reopen();
+    // Asked for again, by whoever: the file is whole, on disk and in what the next snapshot saves.
+    store.add_working_copy("w", &wc, Some(&on_base), &p).unwrap();
+    store.snapshot("w", &wc, &p).unwrap();
+    let saved = || String::from_utf8(store.read_file(&Rev::WorkingCopy("w"), "big.txt").unwrap().unwrap()).unwrap();
+    assert!(saved() == old && file(&wc, "big.txt").unwrap() == old, "{} bytes saved", saved().len());
+
+    store.rebase(&Rev::WorkingCopy("w"), &Rev::Commit(&trunk.commit_id), &p).unwrap();
+    killed_while_writing(&env, &wc, &["snapshot"], 256 * 1024);
+    let on_disk = file(&wc, "big.txt").map(|f| f.len());
+    assert!(on_disk == Some(old.len()), "{on_disk:?} bytes left of {}", old.len());
+    store.snapshot("w", &wc, &p).unwrap();
+    assert!(store.show(&Rev::WorkingCopy("w")).unwrap().conflicted_paths.is_empty());
+    assert!(saved() == new && file(&wc, "big.txt").unwrap() == new, "{} bytes saved", saved().len());
+}
+
+#[test]
+fn a_snapshot_that_waited_for_another_one_never_puts_old_files_back() {
+    // The second snapshot starts while the first is held where it has not read the store yet, or is about to save.
+    for point in ["wc.lock.before", "wc.snapshot.after", "tx.publish.before"] {
+        let env = Env::new(BackendKind::Git);
+        let p = prov("a");
+        let wc = env.wc_path("w");
+        env.store.add_working_copy("w", &wc, None, &p).unwrap();
+        write(&wc, "f.txt", "0\n");
+        env.store.snapshot("w", &wc, &p).unwrap();
+
+        write(&wc, "f.txt", "1\n");
+        let mut held = Other::paused(&env, "w", &wc, &["snapshot"], point, None);
+        let mut second = Other::run(&env, "w", &wc, &["snapshot"], &[]);
+        second.settle();
+        held.go_on();
+        for (status, said) in [held.end(), second.end()] {
+            assert!(status.success(), "{point}: {said}");
+        }
+        assert_eq!(file(&wc, "f.txt").as_deref(), Some("1\n"), "{point}: on disk");
+        let store = env.reopen();
+        assert_eq!(store.read_file(&Rev::WorkingCopy("w"), "f.txt").unwrap().unwrap(), b"1\n", "{point}: saved");
+        let change = store.show(&Rev::WorkingCopy("w")).unwrap().change_id;
+        assert_eq!(store.change_commits(&change).unwrap().len(), 1, "{point}: one version of the change");
+    }
+}
+
+#[test]
+fn describing_a_change_while_it_is_saved_keeps_one_version_of_it() {
+    let (env, [x, _]) = two_changes();
+    let wc = env.wc_path("w");
+    env.store.add_working_copy("w", &wc, Some(&Rev::Commit(&x.commit_id)), &prov("a")).unwrap();
+    write(&wc, "a.txt", "edited\n");
+    let mut saving = Other::paused(&env, "w", &wc, &["snapshot"], "tx.publish.before", None);
+    let mut describing = Other::run(&env, "w", &wc, &["describe", "words"], &[]);
+    describing.settle();
+    saving.go_on();
+    for (status, said) in [saving.end(), describing.end()] {
+        assert!(status.success(), "{said}");
+    }
+    let store = env.reopen();
+    let change = store.show(&Rev::WorkingCopy("w")).unwrap();
+    assert_eq!(store.change_commits(&change.change_id).unwrap(), vec![change.commit_id.clone()]);
+    assert_eq!(change.description, "words");
+    assert_eq!(store.read_file(&Rev::WorkingCopy("w"), "a.txt").unwrap().unwrap(), b"edited\n");
+}
+
+/// A copy saved on `base`, whose change then moved onto `trunk`: the next snapshot updates its files.
+fn behind(base: &[(&str, &str)], trunk: &[(&str, Option<&str>)]) -> (Env, std::path::PathBuf) {
+    let env = Env::new(BackendKind::Git);
+    let p = prov("a");
+    let root = env.store.root_commit_id();
+    let base: Vec<_> = base.iter().map(|(path, text)| (*path, Some(text.as_bytes()))).collect();
+    let base = env.store.write_change(&Rev::Commit(&root), &base, "base", &p).unwrap();
+    let wc = env.wc_path("w");
+    env.store.add_working_copy("w", &wc, Some(&Rev::Commit(&base.commit_id)), &p).unwrap();
+    write(&wc, "mine.txt", "saved\n");
+    env.store.snapshot("w", &wc, &p).unwrap();
+    let trunk: Vec<_> = trunk.iter().map(|(path, text)| (*path, text.map(str::as_bytes))).collect();
+    let trunk = env.store.write_change(&Rev::Commit(&base.commit_id), &trunk, "trunk", &p).unwrap();
+    env.store.rebase(&Rev::WorkingCopy("w"), &Rev::Commit(&trunk.commit_id), &p).unwrap();
+    (env, wc)
+}
+
+/// Whether some version of `path` the working copy's change knows holds `text`.
+fn holds(env: &Env, path: &str, text: &str) -> bool {
+    let sides = env.store.conflict_sides(&Rev::WorkingCopy("w"), path).unwrap();
+    sides.iter().flatten().any(|side| side == text.as_bytes())
+}
+
+#[test]
+fn a_write_that_lands_while_files_are_updated_is_never_lost() {
+    for point in ["wc.check_out.before", "wc.place.before"] {
+        for trunk in [Some("t1\n"), None] {
+            let (env, wc) = behind(&[("t.txt", "t0\n")], &[("t.txt", trunk)]);
+            let mut update = Other::paused(&env, "w", &wc, &["snapshot"], point, None);
+            write(&wc, "t.txt", "late\n");
+            update.go_on();
+            let (status, said) = update.end();
+            assert!(status.success(), "{point} {trunk:?}: {said}");
+            assert!(holds(&env, "t.txt", "late\n"), "{point} {trunk:?}: the late write is gone");
+            assert!(file(&wc, "t.txt").unwrap().contains("late"), "{point} {trunk:?}");
+        }
+    }
+}
+
+#[test]
+fn a_file_the_store_does_not_know_is_never_replaced_or_counted_as_updated() {
+    let (env, wc) = behind(&[(".gitignore", "*.log\n")], &[("run.log", Some("theirs\n")), ("z.txt", Some("z\n"))]);
+    write(&wc, "run.log", "only here\n");
+    write(&wc, "mine.txt", "typed\n");
+    let p = prov("a");
+    for _ in 0..2 {
+        let err = env.store.snapshot("w", &wc, &p).unwrap_err().to_string();
+        assert!(err.contains("run.log"), "{err}");
+        assert_eq!(file(&wc, "run.log").as_deref(), Some("only here\n"));
+        // The edits are saved all the same, and the change keeps what it should hold at that path.
+        assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), "mine.txt").unwrap().unwrap(), b"typed\n");
+        assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), "run.log").unwrap().unwrap(), b"theirs\n");
+    }
+    std::fs::rename(wc.join("run.log"), env.dir.path().join("run.log")).unwrap();
+    env.store.snapshot("w", &wc, &p).unwrap();
+    assert_eq!(file(&wc, "run.log").as_deref(), Some("theirs\n"));
+    assert_eq!(file(&wc, "z.txt").as_deref(), Some("z\n"));
+    assert_eq!(env.store.snapshot("w", &wc, &p).unwrap().op_id, None);
+}
+
+#[test]
+fn an_update_cut_short_between_files_is_finished_by_the_next_snapshot() {
+    let base = [
+        ("a.txt", "a0\n"),
+        ("b.txt", "b0\n"),
+        ("c.txt", "c0\n"),
+        ("gone.txt", "g\n"),
+        ("mine.txt", "m0\n"),
+        ("to/file", "d\n"),
+    ];
+    // `mine.txt` was saved differently here, so on the moved change it is a conflict.
+    let trunk = [
+        ("a.txt", Some("a1\n")),
+        ("b.txt", Some("b1\n")),
+        ("c.txt", None),
+        ("c.txt/d.txt", Some("d\n")),
+        ("gone.txt", None),
+        ("mine.txt", Some("m1\n")),
+        ("to/file", None),
+        ("to", Some("f\n")),
+    ];
+    let points = ["wc.check_out.before", "wc.check_out.after", "wc.place.before", "wc.finish.before"];
+    // Once after each of the eight files it removes or writes.
+    let placed: Vec<String> = (1..=8).map(|n| format!("wc.placed#{n}")).collect();
+    for point in points.into_iter().chain(placed.iter().map(String::as_str)) {
+        let (env, wc) = behind(&base, &trunk);
+        let conflict = env.store.show(&Rev::WorkingCopy("w")).unwrap();
+        assert_eq!(conflict.conflicted_paths, vec!["mine.txt"]);
+        kill(&env, "w", &wc, &["snapshot"], point);
+        let outcome = env.store.snapshot("w", &wc, &prov("a")).unwrap();
+        assert_eq!(outcome.change, conflict, "{point}: the change is as it was");
+        for (path, want) in [("a.txt", "a1\n"), ("b.txt", "b1\n"), ("c.txt/d.txt", "d\n"), ("to", "f\n")] {
+            assert_eq!(file(&wc, path).as_deref(), Some(want), "{point}: {path}");
+        }
+        assert_eq!(file(&wc, "gone.txt"), None, "{point}");
+        assert_eq!(env.store.snapshot("w", &wc, &prov("a")).unwrap().op_id, None, "{point}: settled");
+    }
+}
+
+/// Whether this file system tells `x` from `X`.
+fn tells_case_apart(env: &Env) -> bool {
+    write(env.dir.path(), "probe", "");
+    !env.dir.path().join("PROBE").exists()
+}
+
+#[test]
+fn files_this_disk_cannot_tell_apart_are_refused_never_dropped() {
+    let env = Env::new(BackendKind::Git);
+    let p = prov("a");
+    let root = env.store.root_commit_id();
+    let both = [("x.txt", Some(b"lower\n".as_slice())), ("X.txt", Some(b"upper\n"))];
+    let both = env.store.write_change(&Rev::Commit(&root), &both, "both", &p).unwrap();
+    let wc = env.wc_path("w");
+    let made = env.store.add_working_copy("w", &wc, Some(&Rev::Commit(&both.commit_id)), &p);
+    if tells_case_apart(&env) {
+        made.unwrap();
+        assert_eq!(file(&wc, "X.txt").as_deref(), Some("upper\n"));
+    } else {
+        assert!(made.unwrap_err().to_string().contains("does not tell"));
+        assert!(env.store.show(&Rev::WorkingCopy("w")).is_err());
+    }
+
+    // The same for a rename that changes only the case, when a moved change brings it in.
+    let (env, wc) = behind(&[("x.txt", "0\n")], &[("x.txt", None), ("X.txt", Some("0\n"))]);
+    let change = env.store.show(&Rev::WorkingCopy("w")).unwrap();
+    let updated = env.store.snapshot("w", &wc, &p);
+    if tells_case_apart(&env) {
+        assert_eq!(updated.unwrap().change, change);
+    } else {
+        assert!(updated.unwrap_err().to_string().contains("X.txt is in the way"));
+        assert!(env.store.snapshot("w", &wc, &p).is_err());
+        assert_eq!(file(&wc, "x.txt").as_deref(), Some("0\n"));
+        assert_eq!(env.store.show(&Rev::WorkingCopy("w")).unwrap(), change, "nothing recorded as deleted");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_update_never_writes_through_a_symlink_out_of_the_copy() {
+    let (env, wc) = behind(&[(".gitignore", "dir\n")], &[("dir/b.txt", Some("theirs\n"))]);
+    let outside = env.dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, wc.join("dir")).unwrap();
+    let err = env.store.snapshot("w", &wc, &prov("a")).unwrap_err().to_string();
+    assert!(err.contains("dir/b.txt is in the way"), "{err}");
+    assert_eq!(files_under(&outside), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_update_keeps_links_modes_and_files_made_executable_meanwhile() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (env, wc) = behind(&[("run.sh", "0\n"), ("other.sh", "0\n")], &[("run.sh", Some("1\n"))]);
+    let mode = |name: &str| std::fs::metadata(wc.join(name)).unwrap().permissions().mode() & 0o111;
+    std::os::unix::fs::symlink("other.sh", wc.join("link")).unwrap();
+    let mut update = Other::paused(&env, "w", &wc, &["snapshot"], "wc.place.before", None);
+    std::fs::set_permissions(wc.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    update.go_on();
+    assert!(update.end().0.success());
+    assert_eq!(file(&wc, "run.sh").as_deref(), Some("1\n"));
+    assert_ne!(mode("run.sh"), 0, "the change of mode is carried onto the moved change");
+    let other = env.wc_path("other");
+    let change = env.store.show(&Rev::WorkingCopy("w")).unwrap().change_id;
+    env.store.edit_working_copy("other", &other, &Rev::Change(&change), &prov("a")).unwrap();
+    assert_ne!(std::fs::metadata(other.join("run.sh")).unwrap().permissions().mode() & 0o111, 0);
+    assert_eq!(std::fs::read_link(other.join("link")).unwrap(), Path::new("other.sh"));
+}

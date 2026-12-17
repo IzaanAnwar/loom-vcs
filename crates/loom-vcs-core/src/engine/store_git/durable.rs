@@ -26,3 +26,18 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::rename(&tmp, path).map_err(Error::io(path.display()))?;
     sync_dir(dir)
 }
+
+/// Flushes every file and directory under `root`.
+pub(crate) fn sync_tree(root: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(root).map_err(Error::io(root.display()))? {
+        let entry = entry.map_err(Error::io(root.display()))?;
+        let path = entry.path();
+        let kind = entry.file_type().map_err(Error::io(path.display()))?;
+        if kind.is_dir() {
+            sync_tree(&path)?;
+        } else if kind.is_file() {
+            File::open(&path).and_then(|file| file.sync_all()).map_err(Error::io(path.display()))?;
+        }
+    }
+    sync_dir(root)
+}
