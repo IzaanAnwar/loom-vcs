@@ -22,7 +22,7 @@ use jj_lib::transaction::UnpublishedOperation;
 use jj_lib::working_copy::SnapshotOptions;
 
 use super::place::{self, Difference, differences, on_disk};
-use super::{Provenance, Repo, Rev, SnapshotOutcome, Writer, block_on, nested, write_unique};
+use super::{Provenance, Repo, Rev, SnapshotOutcome, StoreImpl, Writer, block_on, nested, write_unique};
 use crate::engine::store_git::durable;
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
@@ -78,7 +78,7 @@ impl Repo {
         place::sync_stage(&stage)?;
         durable::write_atomic(&state.join(UPDATING_FILE), change.id().hex().as_bytes())?;
         place::place(&root, self.loader.store(), &stage, &moves)?;
-        save_state(&mut files, &state)?;
+        self.save_state(&mut files, &state)?;
         end_update(&root, &state)?;
         outcome.updated_files = true;
         Ok(outcome)
@@ -103,7 +103,7 @@ impl Repo {
             let placed: Vec<_> = placed.into_iter().map(|change| change.path).collect();
             let mut files = self.files(state, root)?;
             block_on(files.reset(&replace(&rest, &target, &target, &placed)?)).ctx("taking in what was moved")?;
-            save_state(&mut files, state)?;
+            self.save_state(&mut files, state)?;
         }
         end_update(root, state)
     }
@@ -171,7 +171,7 @@ impl Repo {
             operation = Some(writer.write_operation(tx, &format!("snapshot working copy {name}"))?);
         }
         let op_id = operation.as_ref().map(|operation| operation.operation().id().hex());
-        save_and_publish(writer, operation, changed.then_some(&mut files), &state)?;
+        self.save_and_publish(writer, operation, changed.then_some(&mut files), &state)?;
         let behind = (change.tree().tree_ids() != disk.tree_ids()).then(|| {
             format!(
                 "The change of working copy {name} has moved and its files are still the old ones. Between two turns, \
@@ -187,29 +187,44 @@ impl Repo {
         };
         Ok(Saved { outcome, root, state, files, change })
     }
-}
 
-/// Saves the state `files` hold, if any, and publishes `operation`, if any, as one. Until the operation is out, the state
-/// before it stays under a second name: a process that dies in between leaves a state naming edits that are nowhere,
-/// and the next save puts the earlier one back (`settle_save`).
-fn save_and_publish(
-    writer: Writer<'_>,
-    operation: Option<UnpublishedOperation>,
-    files: Option<&mut TreeState>,
-    state: &Path,
-) -> Result<()> {
-    match (operation, files) {
-        (Some(operation), Some(files)) => {
-            let before = state.join(format!("{STATE_BEFORE}{}", operation.operation().id().hex()));
-            std::fs::hard_link(state.join("tree_state"), &before).map_err(Error::io(before.display()))?;
-            durable::sync_dir(state)?;
-            save_state(files, state)?;
-            writer.publish(operation)?;
-            forget(&before)
+    /// Saves the state `files` hold, if any, and publishes `operation`, if any, as one. Until the operation is out, the state
+    /// before it stays under a second name: a process that dies in between leaves a state naming edits that are nowhere,
+    /// and the next save puts the earlier one back (`settle_save`).
+    fn save_and_publish(
+        &self,
+        writer: Writer<'_>,
+        operation: Option<UnpublishedOperation>,
+        files: Option<&mut TreeState>,
+        state: &Path,
+    ) -> Result<()> {
+        match (operation, files) {
+            (Some(operation), Some(files)) => {
+                let before = state.join(format!("{STATE_BEFORE}{}", operation.operation().id().hex()));
+                std::fs::hard_link(state.join("tree_state"), &before).map_err(Error::io(before.display()))?;
+                durable::sync_dir(state)?;
+                self.save_state(files, state)?;
+                writer.publish(operation)?;
+                forget(&before)
+            }
+            (Some(operation), None) => writer.publish(operation).map(drop),
+            (None, Some(files)) => self.save_state(files, state),
+            (None, None) => Ok(()),
         }
-        (Some(operation), None) => writer.publish(operation).map(drop),
-        (None, Some(files)) => save_state(files, state),
-        (None, None) => Ok(()),
+    }
+
+    /// Makes the state durable, after the files it names and before anything that relies on it is removed. Nothing else
+    /// puts those files into the store when there was nothing to publish.
+    pub(super) fn save_state(&self, files: &mut TreeState, state: &Path) -> Result<()> {
+        match self.store_impl() {
+            StoreImpl::Git(store) => store.settle()?,
+            #[cfg(feature = "native-store")]
+            StoreImpl::Native(store) => store.native().sync().ctx("syncing objects to disk")?,
+        }
+        kill_point("wc.finish.before");
+        files.save().ctx("saving the working copy's state")?;
+        durable::sync_dir(state)?;
+        durable::order(state)
     }
 }
 
@@ -227,14 +242,6 @@ fn carry_edits(current: &MergedTree, base: MergedTree, disk: &MergedTree) -> Res
         (disk.clone(), "unsaved edits".to_string()),
     ];
     block_on(MergedTree::merge(Merge::from_vec(sides))).ctx("carrying edits onto the moved change")
-}
-
-/// Makes the state durable before anything that relies on it is removed.
-pub(super) fn save_state(files: &mut TreeState, state: &Path) -> Result<()> {
-    kill_point("wc.finish.before");
-    files.save().ctx("saving the working copy's state")?;
-    durable::sync_dir(state)?;
-    durable::order(state)
 }
 
 /// Reads what is on disk into `files`. Returns whether anything is to be saved.

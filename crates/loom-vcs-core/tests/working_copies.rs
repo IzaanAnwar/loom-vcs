@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 
 use common::{Env, file, prov};
-use loom_vcs_core::engine::{BackendKind, ChangeInfo, Rev};
+use loom_vcs_core::engine::{BackendKind, ChangeInfo, Repo, Rev};
 use loom_vcs_core::fault::{KILLED_AT, PAUSED_AT};
 use loom_vcs_fixtures::write;
 
@@ -32,8 +32,12 @@ struct Other {
 
 impl Other {
     fn run(env: &Env, name: &str, wc: &Path, action: &[&str], faults: &[(&str, &str)]) -> Self {
+        Self::run_in(env.store.root(), name, wc, action, faults)
+    }
+
+    fn run_in(store: &Path, name: &str, wc: &Path, action: &[&str], faults: &[(&str, &str)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_loom-vcs-crash-child"))
-            .args(["git", &env.store.root().display().to_string(), name, &wc.display().to_string()])
+            .args(["git", &store.display().to_string(), name, &wc.display().to_string()])
             .args(action)
             .envs(faults.iter().copied())
             .stdin(Stdio::piped())
@@ -46,9 +50,13 @@ impl Other {
 
     /// Starts an action and returns once it waits at `point`.
     fn paused(env: &Env, name: &str, wc: &Path, action: &[&str], point: &str, kill_at: Option<&str>) -> Self {
+        Self::paused_in(env.store.root(), name, wc, action, point, kill_at)
+    }
+
+    fn paused_in(store: &Path, name: &str, wc: &Path, action: &[&str], point: &str, kill_at: Option<&str>) -> Self {
         let mut faults = vec![("LOOM_VCS_PAUSE_AT", point)];
         faults.extend(kill_at.map(|at| ("LOOM_VCS_KILL_AT", at)));
-        let mut other = Self::run(env, name, wc, action, &faults);
+        let mut other = Self::run_in(store, name, wc, action, &faults);
         let mut line = String::new();
         other.stderr.read_line(&mut line).unwrap();
         assert_eq!(line, format!("{PAUSED_AT}{point}\n"));
@@ -536,6 +544,42 @@ fn an_update_cut_short_between_files_is_finished_by_the_next_one() {
         assert_eq!(file(&wc, "gone.txt"), None, "{point}");
         let again = env.store.snapshot("w", &wc, &prov("a")).unwrap();
         assert_eq!((again.op_id, again.behind), (None, None), "{point}: settled");
+    }
+}
+
+#[test]
+fn a_copy_whose_update_stops_again_and_again_can_always_be_saved_by_the_next_process() {
+    let trunk =
+        [("a.txt", Some("a1\n")), ("b.txt", Some("b1\n")), ("build", Some("a file\n")), ("c.txt", Some("c1\n"))];
+    let base = [("a.txt", "a0\n"), ("b.txt", "b0\n"), ("c.txt", "c0\n"), (".gitignore", "build/\n")];
+    for refused in [false, true] {
+        let (env, wc) = behind(&base, if refused { &trunk } else { &trunk[..2] });
+        if refused {
+            write(&wc, "build/out.o", "not saved\n");
+        }
+        for _ in 0..2 {
+            if refused {
+                let (status, said) = Other::run(&env, "w", &wc, &["update"], &[]).end();
+                assert!(!status.success() && said.contains("build"), "{said}");
+                // What another tool does: part of the update by hand.
+                write(&wc, "a.txt", "a1\n");
+            } else {
+                kill(&env, "w", &wc, &["update"], "wc.placed");
+            }
+        }
+        write(&wc, "mine.txt", "typed\n");
+        let (status, said) = Other::run(&env, "w", &wc, &["snapshot"], &[]).end();
+        assert!(status.success(), "refused {refused}: {said}");
+        if refused {
+            std::fs::remove_dir_all(wc.join("build")).unwrap();
+        }
+        let store = env.reopen();
+        store.update("w", &wc, &prov("a")).unwrap();
+        for (path, text) in [("a.txt", "a1\n"), ("b.txt", "b1\n"), ("mine.txt", "typed\n")] {
+            assert_eq!(file(&wc, path).as_deref(), Some(text), "refused {refused}: {path}");
+            let saved = store.read_file(&Rev::WorkingCopy("w"), path).unwrap();
+            assert_eq!(saved.as_deref(), Some(text.as_bytes()), "refused {refused}: {path}");
+        }
     }
 }
 
@@ -1110,4 +1154,21 @@ fn an_update_keeps_links_modes_and_files_made_executable_meanwhile() {
     env.store.edit_working_copy("other", &other, &Rev::Change(&change), &prov("a")).unwrap();
     assert_ne!(std::fs::metadata(other.join("run.sh")).unwrap().permissions().mode() & 0o111, 0);
     assert_eq!(std::fs::read_link(other.join("link")).unwrap(), Path::new("other.sh"));
+}
+
+#[test]
+fn two_processes_that_make_one_store_at_once_leave_one_that_opens() {
+    for point in ["write_atomic.rename.before", "store.init.before"] {
+        let dir = loom_vcs_fixtures::scratch();
+        let (root, wc) = (dir.path().join("store"), dir.path().join("w"));
+        let mut first = Other::paused_in(&root, "w", &wc, &["init"], point, None);
+        let (status, said) = Other::run_in(&root, "w", &wc, &["init"], &[]).end();
+        assert!(status.success(), "{point}: {said}");
+        first.go_on();
+        let (status, said) = first.end();
+        assert!(!status.success() && said.contains("already exists"), "{point}: {said}");
+        Repo::open(&root, &common::opts(1)).unwrap_or_else(|e| panic!("{point}: {e}"));
+        let left: Vec<_> = dir.path().read_dir().unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["store"], "{point}");
+    }
 }
