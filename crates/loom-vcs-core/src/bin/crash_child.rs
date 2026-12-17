@@ -5,11 +5,12 @@
 //!   snapshot                  snapshot the working copy
 //!   write-snapshot <f> <text> write a file into the working copy, then snapshot
 //!   describe <text>           describe the working copy's change
-//!   add                       make the working copy, on the root commit
+//!   add [parent]              make the working copy, on a commit (the root commit when none is given)
+//!   edit <commit>             make the working copy, editing an existing change
 
 use std::path::Path;
 
-use loom_vcs_core::engine::{Identity, Provenance, Repo, StoreOptions};
+use loom_vcs_core::engine::{Identity, Provenance, Repo, Rev, StoreOptions};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -33,6 +34,8 @@ fn main() {
         }
         ("describe", [text]) => store.describe(wc, text, &prov).map(|_| ()),
         ("add", []) => store.add_working_copy(wc, wc_path, None, &prov).map(|_| ()),
+        ("add", [parent]) => store.add_working_copy(wc, wc_path, Some(&Rev::Commit(parent)), &prov).map(|_| ()),
+        ("edit", [commit]) => store.edit_working_copy(wc, wc_path, &Rev::Commit(commit), &prov).map(|_| ()),
         _ => {
             eprintln!("unknown action {action} {rest:?}");
             std::process::exit(2);

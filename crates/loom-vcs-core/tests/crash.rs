@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Command;
 
 use common::{Env, file, prov};
-use loom_vcs_core::engine::{BackendKind, Rev};
+use loom_vcs_core::engine::{BackendKind, ChangeInfo, Rev};
 use loom_vcs_core::fault::KILLED_AT;
 use loom_vcs_fixtures::write;
 
@@ -38,7 +38,7 @@ fn kind_arg(kind: BackendKind) -> &'static str {
 }
 
 /// Whether a child died at `point`: it printed the kill point's marker, then aborted the way this platform reports
-/// an abort (a signal on Unix, exit code 3 on Windows). A child that failed any other way was not killed there.
+/// an abort. A child that failed any other way was not killed there.
 fn killed_at(out: &std::process::Output, point: &str) -> bool {
     #[cfg(unix)]
     let aborted = {
@@ -47,15 +47,17 @@ fn killed_at(out: &std::process::Output, point: &str) -> bool {
         out.status.signal() == Some(6)
     };
     #[cfg(windows)]
-    let aborted = out.status.code() == Some(3);
+    // `std::process::abort` fails fast there: STATUS_STACK_BUFFER_OVERRUN, not the C runtime's exit code 3.
+    let aborted = out.status.code() == Some(0xC000_0409_u32 as i32);
     let marker = format!("{KILLED_AT}{point}\n");
     aborted && String::from_utf8_lossy(&out.stderr).contains(&marker)
 }
 
 /// Runs the child and asserts it died at the kill point (a child that finishes means the point was never reached).
 fn crash_child(kind: BackendKind, store: &Path, wc: &Path, point: &str, action: &[&str]) {
+    let name = wc.file_name().unwrap().to_str().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_loom-vcs-crash-child"))
-        .args([kind_arg(kind), &store.display().to_string(), "w", &wc.display().to_string()])
+        .args([kind_arg(kind), &store.display().to_string(), name, &wc.display().to_string()])
         .args(action)
         .env("LOOM_VCS_KILL_AT", point)
         .output()
@@ -167,6 +169,118 @@ fn a_crash_after_a_working_copy_is_registered_is_resumed_by_making_it_again() {
     assert_eq!(store.read_file(&Rev::WorkingCopy("w"), "a.txt").unwrap().unwrap(), b"1\n");
     let again = store.add_working_copy("w", &wc, None, &prov("a")).unwrap_err().to_string();
     assert!(again.contains("already exists"), "{again}");
+}
+
+/// A store with two changes that hold files, for working copies made on or editing one of them.
+fn store_with_two_changes() -> (Env, [ChangeInfo; 2]) {
+    let env = Env::new(BackendKind::Git);
+    let root = env.store.root_commit_id();
+    let change = |text: &str| {
+        let files = [("a.txt", Some(text.as_bytes())), ("dir/b.txt", Some(text.as_bytes()))];
+        env.store.write_change(&Rev::Commit(&root), &files, text, &prov("a")).unwrap()
+    };
+    let changes = [change("x\n"), change("y\n")];
+    (env, changes)
+}
+
+#[test]
+fn a_half_made_working_copy_is_never_saved_and_is_finished_by_making_it_again() {
+    for action in ["add", "edit"] {
+        let (env, [x, _]) = store_with_two_changes();
+        let wc = env.wc_path("w");
+        let on_x = Rev::Commit(&x.commit_id);
+
+        crash_child(BackendKind::Git, env.store.root(), &wc, "wc.check_out.before", &[action, &x.commit_id]);
+
+        // Nothing was checked out yet: saving the directory now would record every file of the change as deleted.
+        let store = env.reopen();
+        let registered = store.show(&Rev::WorkingCopy("w")).unwrap();
+        let err = store.snapshot("w", &wc, &prov("a")).unwrap_err().to_string();
+        assert!(err.contains("not finished"), "{action}: {err}");
+        assert_eq!(store.show(&Rev::WorkingCopy("w")).unwrap(), registered, "{action}: the change is untouched");
+        let resumed = match action {
+            "add" => store.add_working_copy("w", &wc, Some(&on_x), &prov("a")).unwrap(),
+            _ => store.edit_working_copy("w", &wc, &on_x, &prov("a")).unwrap(),
+        };
+        assert_eq!(resumed, registered, "{action}");
+        assert_eq!(file(&wc, "a.txt").as_deref(), Some("x\n"), "{action}");
+        assert_eq!(file(&wc, "dir/b.txt").as_deref(), Some("x\n"), "{action}");
+        assert_eq!(store.snapshot("w", &wc, &prov("a")).unwrap().op_id, None, "{action}: nothing to save");
+    }
+}
+
+#[test]
+fn an_interrupted_working_copy_is_resumed_only_by_the_request_that_started_it() {
+    let (env, [x, y]) = store_with_two_changes();
+    let wc = env.wc_path("w");
+    let p = prov("a");
+    let (on_x, on_y) = (Rev::Commit(&x.commit_id), Rev::Commit(&y.commit_id));
+
+    crash_child(BackendKind::Git, env.store.root(), &wc, "wc.add.published", &["add", &x.commit_id]);
+
+    let store = env.reopen();
+    let registered = store.show(&Rev::WorkingCopy("w")).unwrap();
+    for other in [
+        store.add_working_copy("w", &wc, Some(&on_y), &p),
+        store.edit_working_copy("w", &wc, &on_y, &p),
+        store.edit_working_copy("w", &wc, &on_x, &p),
+    ] {
+        let err = other.expect_err("another request").to_string();
+        assert!(err.contains("not finished") && err.contains(&x.commit_id), "{err}");
+    }
+    assert_eq!(store.add_working_copy("w", &wc, Some(&on_x), &p).unwrap(), registered);
+    drop(store);
+
+    // An interrupted edit is not answered with a new change on the same parent either.
+    let wc = env.wc_path("w2");
+    let store = env.reopen();
+    let empty = store.write_change(&on_x, &[], "", &p).unwrap();
+    crash_child(BackendKind::Git, env.store.root(), &wc, "wc.add.published", &["edit", &empty.commit_id]);
+    let store = env.reopen();
+    assert!(store.add_working_copy("w2", &wc, Some(&on_x), &p).is_err());
+    // The change was rewritten since; the same request still finds it.
+    store.describe("w2", "described meanwhile", &p).unwrap();
+    let resumed = store.edit_working_copy("w2", &wc, &Rev::Change(&empty.change_id), &p).unwrap();
+    assert_eq!((resumed.change_id, resumed.description.as_str()), (empty.change_id, "described meanwhile"));
+}
+
+#[test]
+fn a_working_copy_whose_directory_binding_was_cut_short_can_still_be_made() {
+    // Killed while the binding is written: there is no binding yet, never half of one.
+    let env = Env::new(BackendKind::Git);
+    let wc = env.wc_path("w");
+    crash_child(BackendKind::Git, env.store.root(), &wc, "write_atomic.rename.before", &["add"]);
+    let binding = env.store.root().join("wc/w/loom-wc-path");
+    assert!(!binding.exists());
+    env.reopen().add_working_copy("w", &wc, None, &prov("a")).unwrap();
+
+    // A binding a file system emptied names no directory; it does not block the name for good.
+    let (env, [x, _]) = store_with_two_changes();
+    let wc = env.wc_path("w");
+    crash_child(BackendKind::Git, env.store.root(), &wc, "wc.add.published", &["add", &x.commit_id]);
+    std::fs::write(env.store.root().join("wc/w/loom-wc-path"), "").unwrap();
+    let store = env.reopen();
+    store.add_working_copy("w", &wc, Some(&Rev::Commit(&x.commit_id)), &prov("a")).unwrap();
+    assert_eq!(store.snapshot("w", &wc, &prov("a")).unwrap().op_id, None);
+    let elsewhere = env.wc_path("elsewhere");
+    assert!(store.snapshot("w", &elsewhere, &prov("a")).is_err(), "bound to its own directory again");
+}
+
+#[test]
+fn a_name_that_differs_only_in_case_never_takes_over_an_interrupted_working_copy() {
+    let env = Env::new(BackendKind::Git);
+    let wc = env.wc_path("w");
+
+    crash_child(BackendKind::Git, env.store.root(), &wc, "wc.add.published", &["add"]);
+
+    let store = env.reopen();
+    let registered = store.show(&Rev::WorkingCopy("w")).unwrap();
+    let err = store.add_working_copy("W", &wc, None, &prov("a")).unwrap_err().to_string();
+    assert!(err.contains("only in case"), "{err}");
+    assert!(store.show(&Rev::WorkingCopy("W")).is_err(), "nothing was registered");
+    assert_eq!(store.add_working_copy("w", &wc, None, &prov("a")).unwrap(), registered);
+    write(&wc, "a.txt", "1\n");
+    store.snapshot("w", &wc, &prov("a")).unwrap();
 }
 
 #[test]

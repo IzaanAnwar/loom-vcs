@@ -326,12 +326,19 @@ fn a_store_whose_commit_store_this_build_lacks_is_refused_on_open() {
 fn working_copy_names_stay_inside_the_store_and_state_stays_with_its_directory() {
     let env = Env::new(loom_vcs_core::engine::BackendKind::Git);
     let wc = env.wc_path("w");
-    for bad in ["", ".", "..", "../escape", "a/b", "a\\b", "x\0y"] {
+    for bad in ["", ".", "..", "w.", "../escape", "a/b", "a\\b", "x\0y"] {
         let err = env.store.add_working_copy(bad, &wc, None, &prov("a")).unwrap_err();
         assert!(matches!(err, loom_vcs_core::Error::Refused(_)), "{bad:?}: {err}");
     }
     assert!(!env.store.root().join("escape").exists() && !env.dir.path().join("escape").exists());
     env.store.add_working_copy("w", &wc, None, &prov("a")).unwrap();
+    // A name that shares the state directory where file names ignore case is refused everywhere.
+    let err = env.store.add_working_copy("W", &env.wc_path("upper"), None, &prov("a")).unwrap_err().to_string();
+    assert!(err.contains("only in case"), "{err}");
+    env.store.add_working_copy("Mixed", &env.wc_path("mixed"), None, &prov("a")).unwrap();
+    let states = std::fs::read_dir(env.store.root().join("wc")).unwrap().map(|e| e.unwrap().file_name());
+    assert!(states.into_iter().any(|name| name == "mixed"), "one directory name for every case of a name");
+    env.store.snapshot("Mixed", &env.wc_path("mixed"), &prov("a")).unwrap();
     write(&wc, "a.txt", "mine\n");
     env.store.snapshot("w", &wc, &prov("a")).unwrap();
     // Another directory's files are never recorded against this working copy, and nothing in it is deleted.

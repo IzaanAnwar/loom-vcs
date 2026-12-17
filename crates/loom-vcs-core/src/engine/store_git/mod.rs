@@ -1,6 +1,7 @@
 //! The store on jj's git backend: commits, trees and blobs are git objects in a bare repository that is never
 //! colocated with a clone and never has a working tree; jj's operation log, views and index sit beside it.
 
+pub(crate) mod durable;
 pub(crate) mod object_copy;
 pub(crate) mod op_heads;
 
