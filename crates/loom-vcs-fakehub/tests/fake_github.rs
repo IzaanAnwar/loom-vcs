@@ -1,8 +1,8 @@
 //! The fake GitHub does to a repository what GitHub does: the three landing styles, retargeting, branch deletion,
 //! "Update branch" merge commits and native stack rebases.
 
+use loom_vcs_fakehub::{FakeGitHub, MergeMethod};
 use loom_vcs_fixtures::git::Repo;
-use loom_vcs_fixtures::github::{FakeGitHub, MergeMethod};
 use serde_json::json;
 
 const REPO: &str = "acme/widgets";

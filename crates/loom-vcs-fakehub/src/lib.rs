@@ -644,5 +644,9 @@ fn serve(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
         stream,
         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
         text.len()
-    )
+    )?;
+    // A staged close (RFC 9112, section 9.6): end the response, then wait for the client to close. Closing at once can
+    // reset the connection, and Windows then drops the response the client has not read yet.
+    stream.shutdown(std::net::Shutdown::Write)?;
+    std::io::copy(&mut reader, &mut std::io::sink()).map(drop)
 }

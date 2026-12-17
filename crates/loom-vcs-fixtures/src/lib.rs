@@ -1,4 +1,4 @@
-//! Test fixtures shared by the loom vcs crates: scratch git repos, local bare remotes and a fake GitHub.
+//! Test fixtures shared by the loom vcs crates: scratch git repos and local bare remotes.
 //!
 //! Every git command here runs with system and global configuration ignored and fixed dates, so fixtures are the
 //! same on every machine and never touch the person's own configuration or repositories.
@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub mod git;
-pub mod github;
 
 /// A scratch directory removed at the end of the test.
 pub fn scratch() -> tempfile::TempDir {
