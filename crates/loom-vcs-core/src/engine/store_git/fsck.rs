@@ -23,7 +23,8 @@ fn targets(target: &RefTarget, out: &mut BTreeSet<CommitId>) {
     out.extend(target.iter().flatten().cloned());
 }
 
-fn commits_of(view: &View, out: &mut BTreeSet<CommitId>) {
+/// Every commit a view names.
+pub(super) fn commits_of(view: &View, out: &mut BTreeSet<CommitId>) {
     out.extend(view.head_ids.iter().cloned());
     out.extend(view.wc_commit_ids.values().cloned());
     for target in view.local_bookmarks.values().chain(view.local_tags.values()).chain(view.git_refs.values()) {
@@ -103,9 +104,7 @@ pub(crate) fn fsck(store: &GitStore, depth: FsckDepth) -> Result<FsckReport> {
             .args(["fsck", "--no-dangling", "--no-progress"])
             .output()
             .map_err(crate::Error::io("running git fsck"))?;
-        if !out.status.success() {
-            report.problems.push(format!("git fsck: {}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
+        report.problems.extend(damage(&out).map(|d| format!("git fsck: {d}")));
         if let Ok(buf) = std::fs::read(store.provenance.path()) {
             let scanned = provenance::scan(&buf);
             let recovered = store.provenance.recovered_ranges(&store.root.join(super::TORN_DIR));
@@ -125,18 +124,61 @@ pub(crate) fn fsck(store: &GitStore, depth: FsckDepth) -> Result<FsckReport> {
 }
 
 fn rev_list_not_all(store: &GitStore, stdin: &str) -> Result<Vec<String>> {
-    use std::io::Write as _;
-    let mut cmd = git_cmd::command(&store.git_dir)?;
-    cmd.args(["rev-list", "--stdin", "--not", "--all"]);
-    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn().map_err(crate::Error::io("running git rev-list"))?;
-    child.stdin.take().expect("piped").write_all(stdin.as_bytes()).map_err(crate::Error::io("writing to git"))?;
-    let out = child.wait_with_output().map_err(crate::Error::io("running git rev-list"))?;
-    if !out.status.success() {
-        return Err(crate::Error::Engine {
-            context: "git rev-list".into(),
-            message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        });
-    }
+    let out = git_cmd::run_with_input(&store.git_dir, ["rev-list", "--stdin", "--not", "--all"], stdin.as_bytes())?;
     Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect())
+}
+
+/// Damage `git fsck` found, or `None`. An object that fails one of git's format rules is not damaged: its id proves
+/// its bytes are the ones its author wrote, and imported history holds whatever older tools wrote (an odd time zone,
+/// an unsorted tree). Those lines are dropped; a missing, unreadable or altered object, a broken link or a bad ref
+/// is damage.
+fn damage(out: &std::process::Output) -> Option<String> {
+    if out.status.success() {
+        return None;
+    }
+    let (stderr, stdout) = (String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    let (format, other): (Vec<&str>, Vec<&str>) =
+        stderr.lines().chain(stdout.lines()).filter(|l| !l.starts_with("notice: ")).partition(|l| is_format_rule(l));
+    // git exits with a sum of causes. A format rule alone explains a failed object (1) and a failed pack (4), which
+    // is a pack holding such an object; every other cause behind them prints its own line.
+    let explained = out.status.code().is_some_and(|causes| causes & !(1 | 4) == 0);
+    if other.is_empty() && !format.is_empty() && explained {
+        return None;
+    }
+    Some(if other.is_empty() { format!("it failed ({})", out.status) } else { other.join("; ") })
+}
+
+/// Whether a line of `git fsck` reports a format rule: `error in <type> <id>: <ruleName>: <explanation>`. Damage
+/// has no rule name there (`error in tree <id>: broken links`).
+fn is_format_rule(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("error in ").or_else(|| line.strip_prefix("warning in ")) else { return false };
+    let mut parts = rest.splitn(3, ": ");
+    let (_object, rule, explanation) = (parts.next(), parts.next(), parts.next());
+    explanation.is_some() && rule.is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_rules_are_told_from_damage() {
+        for rule in [
+            "error in commit 1234: badTimezone: invalid author/committer line - bad time zone",
+            "error in tree 1234: treeNotSorted: not properly sorted",
+            "warning in tree 1234: zeroPaddedFilemode: contains zero-padded file modes",
+        ] {
+            assert!(is_format_rule(rule), "{rule}");
+        }
+        for damage in [
+            "error in tree 1234: broken links",
+            "error: 1234: object corrupt or missing: objects/12/34",
+            "missing blob 1234",
+            "broken link from    tree 1234",
+            "error: refs/heads/x: badRefContent: garbage",
+            "error: 1234: hash mismatch, objects/12/34",
+        ] {
+            assert!(!is_format_rule(damage), "{damage}");
+        }
+    }
 }

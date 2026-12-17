@@ -121,9 +121,7 @@ impl Repo {
             StoreImpl::Native(native) => native.bundle_import(bundle_path)?,
             StoreImpl::Git(store) => {
                 let git_dir = store.git_dir();
-                let before = store.packs_before();
-                // Kept as a pack, never unpacked into loose objects, so the pack and its index are all there is to
-                // flush with the operation that makes these commits visible.
+                // Kept as a pack, never unpacked into loose objects.
                 git_cmd::run(
                     git_dir,
                     ["-c", "fetch.unpackLimit=1", "-c", "transfer.unpackLimit=1", "fetch", "--quiet", "--no-tags"]
@@ -134,7 +132,6 @@ impl Repo {
                             std::ffi::OsStr::new("+refs/loom/bundle/*:refs/loom/bundle-in/*"),
                         ]),
                 )?;
-                store.wrote_packs(&before);
                 let out = git_cmd::run(git_dir, ["bundle", "list-heads", &bundle_path.display().to_string()])?;
                 let heads: Vec<(CommitId, String)> = String::from_utf8_lossy(&out.stdout)
                     .lines()
@@ -147,6 +144,8 @@ impl Repo {
                     }
                 }
                 let ids: Vec<CommitId> = heads.into_iter().map(|(id, _)| id).collect();
+                let tips: Vec<String> = ids.iter().map(|id| id.hex()).collect();
+                store.adopt(&tips.iter().map(String::as_str).collect::<Vec<_>>())?;
                 store.git_backend().import_head_commits(ids.iter()).ctx("recording the bundle's commits")?;
                 ids
             }
