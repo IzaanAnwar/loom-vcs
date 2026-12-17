@@ -23,8 +23,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::StreamExt as _;
-use jj_lib::backend::{ChangeId, CommitId, TreeValue};
+use jj_lib::backend::{ChangeId, CommitId, MillisSinceEpoch, TreeValue};
 use jj_lib::commit::Commit;
+use jj_lib::commit_builder::DetachedCommitBuilder;
 use jj_lib::default_index::DefaultIndexStore;
 use jj_lib::default_submodule_store::DefaultSubmoduleStore;
 use jj_lib::git_backend::{GitBackend, GitBackendSettings};
@@ -37,7 +38,7 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
 use jj_lib::operation::Operation;
 use jj_lib::ref_name::{GitRefNameBuf, RefName, WorkspaceNameBuf};
-use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoader};
+use jj_lib::repo::{MutableRepo, ReadonlyRepo, Repo as _, RepoLoader};
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::rewrite::{MoveCommitsLocation, MoveCommitsTarget, RebaseOptions, move_commits};
 use jj_lib::settings::UserSettings;
@@ -174,6 +175,29 @@ fn factories() -> StoreFactories {
         Box::new(|_, path| Ok(Box::new(DefaultSubmoduleStore::load(path)))),
     );
     f
+}
+
+/// Writes a new commit and makes it visible, never reusing an existing commit id. A change rewritten back to an
+/// exact earlier state within the same second (agents revert edits fast) hashes to a commit that already exists,
+/// which jj refuses to record as new; the committer time moves forward a second at a time until the id is new.
+async fn write_unique(
+    mut_repo: &mut MutableRepo,
+    mut builder: DetachedCommitBuilder,
+) -> jj_lib::backend::BackendResult<Commit> {
+    loop {
+        let candidate = builder.write_hidden().await?;
+        let exists = mut_repo
+            .index()
+            .has_id(candidate.id())
+            .await
+            .map_err(|err| jj_lib::backend::BackendError::Other(err.into()))?;
+        if !exists {
+            return builder.attach(mut_repo).write().await;
+        }
+        let mut committer = builder.committer().clone();
+        committer.timestamp.timestamp = MillisSinceEpoch(committer.timestamp.timestamp.0 + 1000);
+        builder.set_committer(committer);
+    }
 }
 
 fn to_hex(id: &CommitId) -> String {
@@ -509,8 +533,8 @@ impl Store {
         let mut tx = None;
         if new_tree.tree_ids() != current.tree().tree_ids() {
             let t = tx.get_or_insert_with(|| repo.start_transaction());
-            let builder = block_on(t.repo_mut().rewrite_commit(&current)).set_tree(new_tree);
-            target = block_on(builder.write()).ctx("writing the snapshot")?;
+            let builder = block_on(t.repo_mut().rewrite_commit(&current)).set_tree(new_tree).detach();
+            target = block_on(write_unique(t.repo_mut(), builder)).ctx("writing the snapshot")?;
         }
         if !nested.files.is_empty() {
             self.back_up_nested(&repo, &mut tx, name, &target, &nested)?;
@@ -590,8 +614,8 @@ impl Store {
         let repo = self.head()?;
         let commit = self.resolve(&repo, &Rev::WorkingCopy(name))?;
         let mut tx = repo.start_transaction();
-        let new = block_on(block_on(tx.repo_mut().rewrite_commit(&commit)).set_description(message).write())
-            .ctx("describing the change")?;
+        let builder = block_on(tx.repo_mut().rewrite_commit(&commit)).set_description(message).detach();
+        let new = block_on(write_unique(tx.repo_mut(), builder)).ctx("describing the change")?;
         self.commit(tx, &format!("describe change {}", commit.change_id().reverse_hex()), provenance)?;
         self.info(&new)
     }
@@ -632,9 +656,8 @@ impl Store {
         }
         let tree = block_on(builder.write_tree()).ctx("writing a tree")?;
         let mut tx = repo.start_transaction();
-        let commit =
-            block_on(tx.repo_mut().new_commit(vec![parent.id().clone()], tree).set_description(message).write())
-                .ctx("writing a commit")?;
+        let builder = tx.repo_mut().new_commit(vec![parent.id().clone()], tree).set_description(message).detach();
+        let commit = block_on(write_unique(tx.repo_mut(), builder)).ctx("writing a commit")?;
         self.commit(tx, message, provenance)?;
         self.info(&commit)
     }
@@ -695,8 +718,8 @@ impl Store {
         builder.set_or_remove(path, chosen);
         let new_tree = block_on(builder.write_tree()).ctx("writing the resolved tree")?;
         let mut tx = repo.start_transaction();
-        let new =
-            block_on(block_on(tx.repo_mut().rewrite_commit(&commit)).set_tree(new_tree).write()).ctx("resolving")?;
+        let builder = block_on(tx.repo_mut().rewrite_commit(&commit)).set_tree(new_tree).detach();
+        let new = block_on(write_unique(tx.repo_mut(), builder)).ctx("resolving")?;
         self.commit(tx, "resolve conflict", provenance)?;
         let repo = self.head()?;
         self.info(&self.resolve(&repo, &Rev::Change(&new.change_id().reverse_hex()))?)
