@@ -186,10 +186,26 @@ impl ProvenanceLog {
         let Some(tail) = found.torn.last().filter(|r| r.end == buf.len()) else { return Ok(0) };
         std::fs::create_dir_all(torn_dir).map_err(Error::io(torn_dir.display()))?;
         let out = torn_dir.join(format!("{}.{}", Self::FILE, tail.start));
-        if !out.exists() {
-            std::fs::write(&out, &buf[tail.clone()]).map_err(Error::io(out.display()))?;
+        // Written whole or not at all, and rewritten when an earlier attempt died part way: the copy records exactly
+        // which bytes were set aside, which fsck relies on once later appends follow the tail.
+        if std::fs::read(&out).ok().as_deref() != Some(&buf[tail.clone()]) {
+            super::durable::write_atomic(&out, &buf[tail.clone()])?;
         }
         Ok(tail.len())
+    }
+
+    /// The byte ranges of the log that recovery set aside into `torn_dir`.
+    pub(crate) fn recovered_ranges(&self, torn_dir: &Path) -> Vec<std::ops::Range<usize>> {
+        let prefix = format!("{}.", Self::FILE);
+        let Ok(entries) = std::fs::read_dir(torn_dir) else { return vec![] };
+        entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let start = e.file_name().to_str()?.strip_prefix(&prefix)?.parse::<usize>().ok()?;
+                let len = usize::try_from(e.metadata().ok()?.len()).ok()?;
+                Some(start..start + len)
+            })
+            .collect()
     }
 }
 

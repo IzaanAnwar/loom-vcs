@@ -4,8 +4,9 @@
 //!
 //! Each kill point also runs as a power cut: after the kill, every write the store had not made durable is undone,
 //! following the store's own flush journal. A file the child created or changed survives only if it was flushed and
-//! its directory was flushed, both before a barrier; a file it removed stays removed only if its directory was
-//! flushed before a barrier. Everything else returns to how it was before the child ran.
+//! its directory was flushed, both before a barrier, and every directory it created survives only if its entry in
+//! its parent was flushed the same way. A file it removed stays removed, flushed or not: the worst case for anything
+//! that relied on it. Everything else returns to how it was before the child ran.
 
 #![cfg(feature = "test-fault")]
 
@@ -47,7 +48,7 @@ const TRANSACTION_POINTS: &[&str] = &[
     "tx.publish.after",
 ];
 
-const FOLD_POINTS: &[&str] = &["fold.objects.after", "fold.chain.after"];
+const FOLD_POINTS: &[&str] = &["fold.objects.after", "fold.chain.after", "fold.done"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cut {
@@ -83,26 +84,34 @@ fn killed_at(out: &std::process::Output, point: &str) -> bool {
     aborted && String::from_utf8_lossy(&out.stderr).contains(&marker)
 }
 
-/// Every file under `root`, with its bytes.
-fn files_under(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+/// Every file under a directory, with its bytes, and every directory (the top one as the empty path).
+#[derive(Clone, Default)]
+struct Tree {
+    files: BTreeMap<PathBuf, Vec<u8>>,
+    dirs: BTreeSet<PathBuf>,
+}
+
+fn tree_under(root: &Path) -> Tree {
+    fn walk(root: &Path, dir: &Path, out: &mut Tree) {
+        out.dirs.insert(dir.strip_prefix(root).unwrap().to_path_buf());
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             let path = entry.path();
             let kind = entry.file_type().unwrap();
             if kind.is_dir() {
                 walk(root, &path, out);
             } else if kind.is_file() {
-                out.insert(path.strip_prefix(root).unwrap().to_path_buf(), std::fs::read(&path).unwrap());
+                out.files.insert(path.strip_prefix(root).unwrap().to_path_buf(), std::fs::read(&path).unwrap());
             }
         }
     }
-    let mut out = BTreeMap::new();
+    let mut out = Tree::default();
     walk(root, root, &mut out);
     out
 }
 
-/// Undoes every write to `root` the flush journal does not show as durable.
-fn power_cut(root: &Path, before: &BTreeMap<PathBuf, Vec<u8>>, journal: &Path) {
+/// Undoes every write to `root` the flush journal does not show as durable, taking the worst case wherever it does
+/// not: an unflushed creation or change is lost, an unflushed removal sticks.
+fn power_cut(root: &Path, before: &Tree, journal: &Path) {
     let rel = |p: &str| Path::new(p).strip_prefix(root).map(Path::to_path_buf).ok();
     let (mut files, mut dirs) = (BTreeSet::new(), BTreeSet::new());
     let (mut queued_files, mut queued_dirs) = (BTreeSet::new(), BTreeSet::new());
@@ -110,13 +119,7 @@ fn power_cut(root: &Path, before: &BTreeMap<PathBuf, Vec<u8>>, journal: &Path) {
         let (tag, path) = line.split_once('\t').unwrap();
         match tag {
             "file" => queued_files.extend(rel(path)),
-            "dir" => {
-                if Path::new(path) == root {
-                    queued_dirs.insert(PathBuf::new());
-                } else {
-                    queued_dirs.extend(rel(path));
-                }
-            }
+            "dir" => queued_dirs.extend(rel(path)),
             "barrier" => {
                 files.append(&mut queued_files);
                 dirs.append(&mut queued_dirs);
@@ -125,39 +128,47 @@ fn power_cut(root: &Path, before: &BTreeMap<PathBuf, Vec<u8>>, journal: &Path) {
         }
     }
     let parent = |p: &Path| p.parent().map(Path::to_path_buf).unwrap_or_default();
-    let after = files_under(root);
-    for (path, bytes) in &after {
-        if before.get(path) == Some(bytes) {
+    // A directory created since `before` exists after the cut only if its entry in its parent was flushed and that
+    // parent exists too.
+    let survives = |dir: &Path| {
+        let mut d = dir.to_path_buf();
+        while !before.dirs.contains(&d) {
+            if d.as_os_str().is_empty() || !dirs.contains(&parent(&d)) {
+                return false;
+            }
+            d = parent(&d);
+        }
+        true
+    };
+    let after = tree_under(root);
+    for (path, bytes) in &after.files {
+        if before.files.get(path) == Some(bytes) {
             continue;
         }
-        if files.contains(path) && dirs.contains(&parent(path)) {
+        if files.contains(path) && dirs.contains(&parent(path)) && survives(&parent(path)) {
             continue;
         }
-        match before.get(path) {
+        match before.files.get(path) {
             Some(old) => std::fs::write(root.join(path), old).unwrap(),
             None => std::fs::remove_file(root.join(path)).unwrap(),
         }
     }
-    for (path, bytes) in before {
-        if !after.contains_key(path) && !dirs.contains(&parent(path)) {
-            std::fs::create_dir_all(root.join(parent(path))).unwrap();
-            std::fs::write(root.join(path), bytes).unwrap();
+    for dir in after.dirs.iter().rev() {
+        if !survives(dir) && root.join(dir).exists() {
+            std::fs::remove_dir_all(root.join(dir)).unwrap();
         }
     }
 }
 
-/// Runs the child and asserts it died at the kill point (a child that finishes means the point was never reached);
-/// for a power cut, then undoes whatever it had not made durable.
-fn crash_child(kind: BackendKind, store: &Path, wc: &Path, point: &str, cut: Cut, action: &[&str]) {
-    let before = files_under(store);
-    let journal = store.with_extension("flush-journal");
-    let _ = std::fs::remove_file(&journal);
+/// Runs the child and asserts it died at the kill point (a child that finishes means the point was never reached),
+/// recording what it flushed in `journal`.
+fn run_killed(kind: BackendKind, store: &Path, wc: &Path, point: &str, action: &[&str], journal: &Path) {
     let name = wc.file_name().unwrap().to_str().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_loom-vcs-crash-child"))
         .args([kind_arg(kind), &store.display().to_string(), name, &wc.display().to_string()])
         .args(action)
         .env("LOOM_VCS_KILL_AT", point)
-        .env("LOOM_VCS_FLUSH_LOG", &journal)
+        .env("LOOM_VCS_FLUSH_LOG", journal)
         .output()
         .expect("running the crash child");
     assert!(
@@ -166,9 +177,21 @@ fn crash_child(kind: BackendKind, store: &Path, wc: &Path, point: &str, cut: Cut
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// The child killed at `point`; for a power cut, then everything under `cut_root` it had not made durable undone.
+fn crash_child_in(cut_root: &Path, kind: BackendKind, store: &Path, wc: &Path, point: &str, cut: Cut, action: &[&str]) {
+    let before = tree_under(cut_root);
+    let journal = cut_root.with_extension("flush-journal");
+    let _ = std::fs::remove_file(&journal);
+    run_killed(kind, store, wc, point, action, &journal);
     if cut == Cut::Power {
-        power_cut(store, &before, &journal);
+        power_cut(cut_root, &before, &journal);
     }
+}
+
+fn crash_child(kind: BackendKind, store: &Path, wc: &Path, point: &str, cut: Cut, action: &[&str]) {
+    crash_child_in(store, kind, store, wc, point, cut, action);
 }
 
 fn assert_consistent(store: &Repo, what: &str) {
@@ -255,7 +278,7 @@ fn rebase_crash(point: &str, cut: Cut) {
     assert_consistent(&store, &what);
 }
 
-fn import_crash(cut: Cut) {
+fn import_crash(point: &str, cut: Cut) {
     let env = Env::new(BackendKind::Git);
     let source = loom_vcs_fixtures::git::Repo::init(&env.dir.path().join("clone"));
     source.commit(&[("a.txt", "a\n")], "first");
@@ -263,18 +286,15 @@ fn import_crash(cut: Cut) {
     let wc = env.wc_path("w");
     let src = source.path.display().to_string();
 
-    crash_child(
-        BackendKind::Git,
-        env.store.root(),
-        &wc,
-        "import.fetched",
-        cut,
-        &["import", &src, "refs/heads/main", "t"],
-    );
+    crash_child(BackendKind::Git, env.store.root(), &wc, point, cut, &["import", &src, "refs/heads/main", "t"]);
 
-    let what = format!("import.fetched {cut:?}");
+    let what = format!("{point} {cut:?}");
     let store = env.reopen();
     assert_consistent(&store, &what);
+    if let Ok(published) = store.show(&Rev::Bookmark("t")) {
+        assert_eq!(published.commit_id, tip, "{what}");
+        assert_eq!(store.read_file(&Rev::Bookmark("t"), "a.txt").unwrap().unwrap(), b"a\n", "{what}");
+    }
     let imported = store.import_git_ref(&source.path, "refs/heads/main", "t", &prov("import")).unwrap();
     assert_eq!(imported.commit_id, tip, "{what}");
     assert_consistent(&store, &what);
@@ -298,7 +318,9 @@ fn fold_crash(point: &str, cut: Cut) {
     let store = env.reopen();
     assert_consistent(&store, &what);
     let report = store.fold_keep_refs().unwrap();
-    assert!(report.folded >= 1, "{what}: the interrupted fold is finished by the next one");
+    if point != "fold.done" {
+        assert!(report.folded >= 1, "{what}: the interrupted fold is finished by the next one");
+    }
     assert_eq!(store.keep_ref_count().unwrap(), 0, "{what}");
     assert_consistent(&store, &what);
     for id in &written {
@@ -340,8 +362,11 @@ fn a_crash_at_any_point_of_a_rebase_leaves_a_consistent_store() {
 
 #[test]
 fn a_crash_during_an_import_leaves_a_consistent_store_and_the_import_can_be_redone() {
-    for cut in CUTS {
-        import_crash(*cut);
+    // Before the import's operation is published, and after it, when every object it copied must be durable.
+    for point in ["import.fetched", "tx.publish.after"] {
+        for cut in CUTS {
+            import_crash(point, *cut);
+        }
     }
 }
 
@@ -359,28 +384,47 @@ fn the_power_cut_model_undoes_what_was_not_made_durable() {
     let dir = loom_vcs_fixtures::scratch();
     let root = dir.path().join("s");
     std::fs::create_dir_all(root.join("d")).unwrap();
-    std::fs::write(root.join("d/kept"), "old").unwrap();
-    std::fs::write(root.join("d/changed"), "old").unwrap();
-    std::fs::write(root.join("d/removed"), "old").unwrap();
-    let before = files_under(&root);
+    std::fs::create_dir_all(root.join("e")).unwrap();
+    for name in ["kept", "changed", "removed"] {
+        std::fs::write(root.join("d").join(name), "old").unwrap();
+    }
+    std::fs::write(root.join("e/removed"), "old").unwrap();
+    let before = tree_under(&root);
     std::fs::write(root.join("d/kept"), "new").unwrap();
     std::fs::write(root.join("d/changed"), "new").unwrap();
     std::fs::write(root.join("d/fresh"), "new").unwrap();
     std::fs::write(root.join("d/unflushed"), "new").unwrap();
     std::fs::remove_file(root.join("d/removed")).unwrap();
+    std::fs::remove_file(root.join("e/removed")).unwrap();
+    for new_dir in ["d/n1/n2", "d/m1/m2", "d/k1"] {
+        std::fs::create_dir_all(root.join(new_dir)).unwrap();
+        std::fs::write(root.join(new_dir).join("f"), "new").unwrap();
+    }
     let journal = dir.path().join("journal");
     let d = root.join("d").display().to_string();
     std::fs::write(
         &journal,
-        format!("file\t{d}/kept\nfile\t{d}/fresh\ndir\t{d}\nbarrier\t{d}\nfile\t{d}/changed\ndir\t{d}\n"),
+        format!(
+            "file\t{d}/kept\nfile\t{d}/fresh\ndir\t{d}\n\
+             file\t{d}/n1/n2/f\ndir\t{d}/n1/n2\ndir\t{d}/n1\n\
+             file\t{d}/m1/m2/f\ndir\t{d}/m1/m2\n\
+             file\t{d}/k1/f\ndir\t{d}/k1\n\
+             barrier\t{d}\nfile\t{d}/changed\ndir\t{d}\n"
+        ),
     )
     .unwrap();
     power_cut(&root, &before, &journal);
-    assert_eq!(std::fs::read_to_string(root.join("d/kept")).unwrap(), "new", "flushed before a barrier");
-    assert_eq!(std::fs::read_to_string(root.join("d/fresh")).unwrap(), "new", "flushed before a barrier");
-    assert_eq!(std::fs::read_to_string(root.join("d/changed")).unwrap(), "old", "flushed, but no barrier after");
-    assert!(!root.join("d/unflushed").exists(), "never flushed");
-    assert!(!root.join("d/removed").exists(), "its directory was flushed before a barrier");
+    let read = |p: &str| std::fs::read_to_string(root.join(p)).ok();
+    assert_eq!(read("d/kept").as_deref(), Some("new"), "flushed before a barrier");
+    assert_eq!(read("d/fresh").as_deref(), Some("new"), "flushed before a barrier");
+    assert_eq!(read("d/changed").as_deref(), Some("old"), "flushed, but no barrier after");
+    assert_eq!(read("d/unflushed"), None, "never flushed");
+    assert_eq!(read("d/removed"), None, "a removal sticks once its directory was flushed");
+    assert_eq!(read("e/removed"), None, "and in the worst case without that, too");
+    assert_eq!(read("d/n1/n2/f").as_deref(), Some("new"), "each new directory's entry was flushed in its parent");
+    assert!(root.join("d/m1").exists(), "m1's entry is in d, which was flushed");
+    assert!(!root.join("d/m1/m2").exists(), "m2's entry was never flushed in m1");
+    assert_eq!(read("d/k1/f").as_deref(), Some("new"), "k1's entry is in d, which was flushed");
 }
 
 #[test]
@@ -426,4 +470,117 @@ fn an_import_never_runs_git_on_the_source_clone() {
     source.commit(&[("c.txt", "c\n")], "third");
     let next = env.store.import_git_ref(&source.path, "refs/heads/main", "main2", &prov("import")).unwrap();
     assert_eq!(env.store.read_file(&Rev::Commit(&next.commit_id), "a.txt").unwrap().unwrap(), b"a2\n");
+}
+
+#[test]
+fn a_bundle_import_cut_after_it_publishes_keeps_every_object_it_brought() {
+    let other = Env::with_seed(BackendKind::Git, 11);
+    let p = prov("b");
+    let base =
+        other.store.write_change(&Rev::Commit(&other.store.root_commit_id()), &[("a.txt", Some(b"a\n"))], "a", &p);
+    let tip = other.store.write_change(&Rev::Commit(&base.unwrap().commit_id), &[("b.txt", Some(b"b\n"))], "b", &p);
+    let tip = tip.unwrap();
+    let bundle = other.dir.path().join("changes.bundle");
+    other.store.bundle_export(&Rev::Commit(&tip.commit_id), &[], &bundle).unwrap();
+    let env = Env::new(BackendKind::Git);
+    let wc = env.wc_path("w");
+    let file = bundle.display().to_string();
+
+    crash_child(BackendKind::Git, env.store.root(), &wc, "tx.publish.after", Cut::Power, &["bundle-import", &file]);
+
+    let store = env.reopen();
+    assert_consistent(&store, "bundle import");
+    assert_eq!(store.read_file(&Rev::Commit(&tip.commit_id), "b.txt").unwrap().unwrap(), b"b\n");
+}
+
+#[test]
+fn the_first_keep_ref_and_the_first_archive_ref_survive_a_power_cut() {
+    // A new store has no `refs/jj` yet: the child's write creates it, and the first fold creates `refs/loom`.
+    let env = Env::new(BackendKind::Git);
+    let wc = env.wc_path("w");
+    assert!(!env.store.git_dir().join("refs/jj").exists());
+
+    crash_child(BackendKind::Git, env.store.root(), &wc, "tx.publish.after", Cut::Power, &["add"]);
+    // Checked before the engine reads anything: jj recreates a keep ref when it next reads the commit, which would
+    // hide the loss from a later check while leaving a window with no root.
+    let keep = env.store.git_dir().join("refs/jj/keep");
+    assert!(keep.read_dir().map(|d| d.count()).unwrap_or(0) > 0, "the published commit's keep ref survived");
+    let store = env.reopen();
+    let registered = store.show(&Rev::WorkingCopy("w")).unwrap();
+    assert_consistent(&store, "first write");
+    drop(store);
+
+    assert!(!env.store.git_dir().join("refs/loom").exists());
+    crash_child(BackendKind::Git, env.store.root(), &wc, "fold.done", Cut::Power, &["fold"]);
+    let store = env.reopen();
+    assert_consistent(&store, "first fold");
+    assert_eq!(store.show(&Rev::Commit(&registered.commit_id)).unwrap(), registered);
+}
+
+#[test]
+fn a_fold_after_a_killed_writer_never_archives_objects_that_a_power_cut_loses() {
+    let env = Env::new(BackendKind::Git);
+    let p = prov("a");
+    let wc = env.wc_path("w");
+    env.store.add_working_copy("w", &wc, None, &p).unwrap();
+    write(&wc, "a.txt", "1\n");
+    env.store.snapshot("w", &wc, &p).unwrap();
+    let root = env.store.root();
+    let before = tree_under(root);
+    let journal = root.with_extension("flush-journal");
+    let _ = std::fs::remove_file(&journal);
+
+    // The writer dies with its commit's objects and keep ref written but never flushed; the fold that follows sees
+    // them and archives them; then the power goes.
+    run_killed(BackendKind::Git, root, &wc, "op_heads.flush.before", &["write-snapshot", "b.txt", "2\n"], &journal);
+    run_killed(BackendKind::Git, root, &wc, "fold.done", &["fold"], &journal);
+    power_cut(root, &before, &journal);
+
+    let store = env.reopen();
+    assert_consistent(&store, "fold after a killed writer");
+    assert_eq!(store.read_file(&Rev::WorkingCopy("w"), "a.txt").unwrap().unwrap(), b"1\n");
+}
+
+#[test]
+fn a_power_cut_while_loose_objects_are_packed_loses_no_object() {
+    for point in ["maintain.packed", "maintain.pruned"] {
+        let env = Env::new(BackendKind::Git);
+        let p = prov("a");
+        let wc = env.wc_path("w");
+        env.store.add_working_copy("w", &wc, None, &p).unwrap();
+        let mut saved = vec![];
+        for i in 0..5 {
+            write(&wc, &format!("f{i}.txt"), format!("{i}\n"));
+            saved.push(env.store.snapshot("w", &wc, &p).unwrap().change.commit_id);
+        }
+
+        crash_child(BackendKind::Git, env.store.root(), &wc, point, Cut::Power, &["maintain"]);
+
+        let store = env.reopen();
+        assert_consistent(&store, point);
+        for (i, id) in saved.iter().enumerate() {
+            let name = format!("f{i}.txt");
+            assert_eq!(
+                store.read_file(&Rev::Commit(id), &name).unwrap().unwrap(),
+                format!("{i}\n").as_bytes(),
+                "{point}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_power_cut_after_a_store_is_made_leaves_a_store_that_opens() {
+    let dir = loom_vcs_fixtures::scratch();
+    let parent = dir.path().join("p");
+    std::fs::create_dir_all(&parent).unwrap();
+    let store = parent.join("store");
+    let wc = dir.path().join("w");
+
+    crash_child_in(&parent, BackendKind::Git, &store, &wc, "store.init.after", Cut::Power, &["init"]);
+
+    let opened = Repo::open(&store, &common::opts(1)).expect("a store that finished being made opens");
+    assert_consistent(&opened, "init");
+    let c = opened.write_change(&Rev::Commit(&opened.root_commit_id()), &[("f", Some(b"x"))], "c", &prov("a")).unwrap();
+    assert_eq!(opened.read_file(&Rev::Commit(&c.commit_id), "f").unwrap().unwrap(), b"x");
 }

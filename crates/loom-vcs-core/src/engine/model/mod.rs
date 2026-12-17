@@ -243,6 +243,7 @@ impl Repo {
             #[cfg(feature = "native-store")]
             BackendKind::Native => NativeStore::init(root, &settings)?,
         }
+        kill_point("store.init.after");
         Self::open(root, opts)
     }
 
@@ -296,6 +297,13 @@ impl Repo {
     }
 
     pub(in crate::engine) fn head(&self) -> Result<Arc<ReadonlyRepo>> {
+        // Loading merges divergent operation heads, which can restack commits. A caller that only reads has set no
+        // context, so the merge gets its own and its commits still record who wrote them.
+        let _reconcile = op_context::current().is_none().then(|| {
+            op_context::enter(OperationContext {
+                attributes: [("loom.via".to_string(), "reconcile".to_string())].into(),
+            })
+        });
         block_on(self.loader.load_at_head(None)).ctx("loading the store")
     }
 
@@ -332,7 +340,12 @@ impl Repo {
 
     /// Checks the store's consistency; an empty `problems` list means it is consistent.
     pub fn fsck(&self, depth: FsckDepth) -> Result<FsckReport> {
-        self.store.as_store().fsck(depth)
+        let report = self.store.as_store().fsck(depth)?;
+        if depth == FsckDepth::Reindex {
+            // Rebuilt now, so a rebuild error is reported here and the next caller does not pay for it.
+            self.head()?;
+        }
+        Ok(report)
     }
 
     /// Recovery for the store's owner when it starts: torn tails and locks left by dead processes are set aside.
@@ -1095,5 +1108,83 @@ impl Repo {
         let mut heads: Vec<String> = repo.view().heads().iter().map(to_hex).collect();
         heads.sort();
         Ok(heads)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, Repo) {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = StoreOptions {
+            identity: Identity { name: "T".into(), email: "t@example.com".into() },
+            fixed_time: Some("2026-01-02T03:04:05Z".into()),
+            id_seed: Some(3),
+            keep: Default::default(),
+        };
+        let repo = Repo::init(&dir.path().join("store"), BackendKind::Git, &opts).unwrap();
+        (dir, repo)
+    }
+
+    fn prov() -> Provenance {
+        [("loom.via".to_string(), "test".to_string())].into()
+    }
+
+    #[test]
+    fn a_read_that_merges_divergent_operations_can_restack_commits() {
+        let (_dir, store) = store();
+        let p = prov();
+        let a = store.write_change(&Rev::Commit(&store.root_commit_id()), &[("f", Some(b"a"))], "a", &p).unwrap();
+        let b = store.write_change(&Rev::Commit(&a.commit_id), &[("g", Some(b"b"))], "b", &p).unwrap();
+        let base = store.head().unwrap();
+        let c_change = {
+            let _context = store.enter(&p);
+            // One operation rewrites `a`; a sibling operation from the same starting point adds a child of `b`.
+            let mut tx = base.start_transaction();
+            let a_commit = store.resolve(&base, &Rev::Change(&a.change_id)).unwrap();
+            let builder = block_on(tx.repo_mut().rewrite_commit(&a_commit)).set_description("a2").detach();
+            block_on(write_unique(tx.repo_mut(), builder)).unwrap();
+            store.commit(tx, "rewrite a", &p).unwrap();
+            let mut tx = base.start_transaction();
+            let b_commit = store.resolve(&base, &Rev::Change(&b.change_id)).unwrap();
+            let builder =
+                tx.repo_mut().new_commit(vec![b_commit.id().clone()], b_commit.tree()).set_description("c").detach();
+            let c = block_on(write_unique(tx.repo_mut(), builder)).unwrap();
+            store.commit(tx, "add c", &p).unwrap();
+            c.change_id().reverse_hex()
+        };
+        assert_eq!(store.op_heads().unwrap().len(), 2);
+        // No context here: the merge restacks `c` onto the rewritten `b` on its own.
+        let c = store.show(&Rev::Change(&c_change)).unwrap();
+        assert_ne!(c.parent_commit_ids, vec![b.commit_id.clone()], "restacked onto the rewritten b");
+        assert_eq!(store.op_heads().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_consistency_check_covers_commits_only_an_operation_names_as_predecessors() {
+        let (_dir, store) = store();
+        let p = prov();
+        let repo = store.head().unwrap();
+        let middle = {
+            let _context = store.enter(&p);
+            // Written and rewritten twice within one transaction: the middle commit is in no view.
+            let mut tx = repo.start_transaction();
+            let tree = block_on(repo.store().root_commit()).tree();
+            let root = repo.store().root_commit_id().clone();
+            let first = tx.repo_mut().new_commit(vec![root], tree).set_description("1").detach();
+            let first = block_on(write_unique(tx.repo_mut(), first)).unwrap();
+            let middle = block_on(tx.repo_mut().rewrite_commit(&first)).set_description("2").detach();
+            let middle = block_on(write_unique(tx.repo_mut(), middle)).unwrap();
+            let last = block_on(tx.repo_mut().rewrite_commit(&middle)).set_description("3").detach();
+            block_on(write_unique(tx.repo_mut(), last)).unwrap();
+            store.commit(tx, "write three times", &p).unwrap();
+            middle.id().hex()
+        };
+        let report = store.fsck(FsckDepth::Full).unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        crate::git_cmd::run(&store.git_dir(), ["update-ref", "-d", &format!("refs/jj/keep/{middle}")]).unwrap();
+        let report = store.fsck(FsckDepth::Full).unwrap();
+        assert!(report.problems.iter().any(|p| p.contains(&middle)), "{:?}", report.problems);
     }
 }
