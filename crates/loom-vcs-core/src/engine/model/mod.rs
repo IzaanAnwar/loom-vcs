@@ -33,8 +33,6 @@ pub use self::settings::{Identity, StoreOptions};
 use super::op_context::{self, ContextGuard, OperationContext};
 use super::store::{BackendKind, FsckDepth, FsckReport, Store};
 use super::store_git::{self, FoldReport, GitStore, RecoveryReport, durable};
-#[cfg(feature = "native-store")]
-use super::store_native::{NativeBackend, NativeStore};
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
 
@@ -102,17 +100,6 @@ pub struct StoreStats {
     pub git_loose_objects: u64,
     pub git_pack_files: u64,
     pub op_store_files: u64,
-    pub native_objects: Option<u64>,
-}
-
-/// Imported git objects the native store keeps byte for byte instead of re-encoding them (see
-/// `Store::verbatim_git_objects`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VerbatimObjects {
-    /// The commit itself.
-    pub commit: bool,
-    /// Trees reachable from the commit's root tree.
-    pub trees: usize,
 }
 
 /// A revision named by the caller.
@@ -132,16 +119,12 @@ pub enum Rev<'a> {
 #[derive(Clone, Debug)]
 pub(crate) enum StoreImpl {
     Git(Arc<GitStore>),
-    #[cfg(feature = "native-store")]
-    Native(Arc<NativeStore>),
 }
 
 impl StoreImpl {
     pub(crate) fn as_store(&self) -> &dyn Store {
         match self {
             StoreImpl::Git(s) => s.as_ref(),
-            #[cfg(feature = "native-store")]
-            StoreImpl::Native(s) => s.as_ref(),
         }
     }
 }
@@ -184,10 +167,6 @@ impl Writer<'_> {
     }
 
     fn publish(self, operation: UnpublishedOperation) -> Result<Arc<ReadonlyRepo>> {
-        #[cfg(feature = "native-store")]
-        if let Some(native) = self.repo.native() {
-            native.sync().ctx("syncing objects to disk")?;
-        }
         kill_point("tx.publish.before");
         let repo = block_on(operation.publish()).ctx("publishing the operation")?;
         kill_point("tx.publish.after");
@@ -195,8 +174,6 @@ impl Writer<'_> {
         drop(self);
         match store {
             StoreImpl::Git(store) => store.after_publish(),
-            #[cfg(feature = "native-store")]
-            StoreImpl::Native(_) => {}
         }
         Ok(repo)
     }
@@ -249,8 +226,6 @@ impl Repo {
         let settings = settings::user_settings(opts)?;
         match kind {
             BackendKind::Git => GitStore::init(&stage, &settings)?,
-            #[cfg(feature = "native-store")]
-            BackendKind::Native => NativeStore::init(&stage, &settings)?,
         }
         kill_point("store.init.before");
         // Another process may have been faster. What a rename replaces is an empty directory at most.
@@ -269,8 +244,6 @@ impl Repo {
         let settings = settings::user_settings(opts)?;
         let store = match store_git::recorded_backend(root)?.as_str() {
             "git" => StoreImpl::Git(Arc::new(GitStore::open(root, &settings, opts.keep)?)),
-            #[cfg(feature = "native-store")]
-            NativeBackend::NAME => StoreImpl::Native(Arc::new(NativeStore::open(root)?)),
             other => {
                 return Err(Error::Refused(format!(
                     "{} uses the commit store {other:?}, which this build does not include",
@@ -324,14 +297,6 @@ impl Repo {
         block_on(self.loader.load_at_head(None)).ctx("loading the store")
     }
 
-    #[cfg(feature = "native-store")]
-    pub(crate) fn native(&self) -> Option<&NativeBackend> {
-        match &self.store {
-            StoreImpl::Native(s) => Some(s.native()),
-            StoreImpl::Git(_) => None,
-        }
-    }
-
     /// Takes the right to publish an operation, the only way to do it.
     pub(in crate::engine) fn write<'a>(&'a self, provenance: &'a Provenance) -> Result<Writer<'a>> {
         let _lock = self.lock("operations")?;
@@ -343,8 +308,6 @@ impl Repo {
         let _ = what;
         match &self.store {
             StoreImpl::Git(store) => Ok(store),
-            #[cfg(feature = "native-store")]
-            StoreImpl::Native(_) => Err(Error::Unavailable(format!("{what} is not available on the native store"))),
         }
     }
 
@@ -389,8 +352,6 @@ impl Repo {
     pub fn maintenance_error(&self) -> Option<String> {
         match &self.store {
             StoreImpl::Git(store) => store.maintenance_error(),
-            #[cfg(feature = "native-store")]
-            StoreImpl::Native(_) => None,
         }
     }
 
@@ -503,40 +464,6 @@ impl Repo {
             out.push(self.info(&commit)?);
         }
         Ok(out)
-    }
-
-    /// For the native store: whether a commit, and how many trees under it, are kept as their original git bytes
-    /// because re-encoding them from the engine's fields would not give the same git id. `None` for the git backend,
-    /// whose objects always are the original git objects.
-    pub fn verbatim_git_objects(&self, rev: &Rev<'_>) -> Result<Option<VerbatimObjects>> {
-        #[cfg(feature = "native-store")]
-        if let Some(native) = self.native() {
-            return self.native_verbatim(native, rev).map(Some);
-        }
-        let _ = rev;
-        Ok(None)
-    }
-
-    #[cfg(feature = "native-store")]
-    fn native_verbatim(&self, native: &NativeBackend, rev: &Rev<'_>) -> Result<VerbatimObjects> {
-        let repo = self.head()?;
-        let commit = self.resolve(&repo, rev)?;
-        let stored = native.read_stored_commit(commit.id()).ctx("reading a native commit")?;
-        let mut trees = 0;
-        let mut seen = std::collections::HashSet::new();
-        let mut stack: Vec<jj_lib::backend::TreeId> = stored.commit.root_tree.iter().cloned().collect();
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            let tree = native.read_stored_tree(&id).ctx("reading a native tree")?;
-            trees += usize::from(tree.git_raw.is_some());
-            stack.extend(tree.tree.entries().filter_map(|e| match e.value() {
-                TreeValue::Tree(sub) => Some(sub.clone()),
-                _ => None,
-            }));
-        }
-        Ok(VerbatimObjects { commit: stored.git_raw.is_some(), trees })
     }
 
     /// Reads a file of a revision. `None` when the path is absent; an error when it is conflicted.
@@ -1047,10 +974,6 @@ impl Repo {
             }
         });
         walk(&self.root.join("repo/op_store"), &mut |_, _| stats.op_store_files += 1);
-        #[cfg(feature = "native-store")]
-        if let Some(native) = self.native() {
-            stats.native_objects = Some(native.object_count().ctx("counting objects")? as u64);
-        }
         Ok(stats)
     }
 

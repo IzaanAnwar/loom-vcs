@@ -1,22 +1,22 @@
-//! Spike S1 measurements: the git backend against the native store on a real repository.
+//! Store measurements on real repositories (the storage spike's benches, now on the git-backend store only).
 //!
-//!   engine_bench snapshots <git|native> <source-clone> <workdir> [snapshots] [writers]
+//!   engine_bench snapshots <git> <source-clone> <workdir> [snapshots] [writers]
 //!     import the clone's HEAD, make a working copy, take N snapshots of one-file edits, then run W writer
 //!     processes at once (N/W snapshots each, own working copy each), then crash recovery (needs `test-fault`).
-//!   engine_bench history <git|native> <source-clone> <workdir>
+//!   engine_bench history <git> <source-clone> <workdir>
 //!     import the whole history of HEAD and export it again; every commit must come back with its own git id.
 //!
-//!   engine_bench writeload <git|native> <source-clone> <workdir> <actors> <per-actor> [keep-refs]
+//!   engine_bench writeload <git> <source-clone> <workdir> <actors> <per-actor> [keep-refs]
 //!     threshold 1: A actor processes snapshot at once (own working copy each, P snapshots each); the git backend
 //!     first gets K extra keep refs in packed-refs, runs `git pack-refs --all` every 10 s during the load, and
 //!     fetches from a local bare remote with and without negotiation tips. Snapshot-transaction percentiles, lock
 //!     failures, fetch and pack-refs times.
-//!   engine_bench replay <git|native> <source-clone> <workdir> <snapshots>
+//!   engine_bench replay <git> <source-clone> <workdir> <snapshots>
 //!     threshold 2: import the whole history of HEAD, then N one-file snapshots (a change sealed every 100), then the
 //!     store's own maintenance (git: pack-refs and repack keeping unreachable objects); sizes at each step.
 //!   engine_bench synth <workdir> <commits>
 //!     threshold 4: a synthetic linear history of N commits on a 100-file tree, made with `git fast-import`.
-//!   engine_bench readspeed <git|native> <synthetic-repo> <workdir>
+//!   engine_bench readspeed <git> <synthetic-repo> <workdir>
 //!     threshold 4: import it, then time an ancestors revset (count) and a 1,000-entry log, cold and warm.
 //!
 //!   engine_bench foldfetch <workdir> <keep-refs> [snapshots]
@@ -48,14 +48,8 @@ fn prov(who: &str) -> Provenance {
 fn kind(arg: &str) -> BackendKind {
     match arg {
         "git" => BackendKind::Git,
-        #[cfg(feature = "native-store")]
-        "native" => BackendKind::Native,
         other => panic!("unknown backend {other}"),
     }
-}
-
-fn is_native(k: BackendKind) -> bool {
-    k != BackendKind::Git
 }
 
 fn ms(d: Duration) -> f64 {
@@ -99,14 +93,13 @@ fn edit(file: &Path, i: usize) {
 fn print_stats(label: &str, store: &Store) {
     let s = store.stats().unwrap();
     println!(
-        "| {label} | {} files | {:.1} MB | refs {} | loose objects {} | packs {} | op-store files {} | native objects {} |",
+        "| {label} | {} files | {:.1} MB | refs {} | loose objects {} | packs {} | op-store files {} |",
         s.files,
         s.bytes as f64 / 1e6,
         s.git_refs,
         s.git_loose_objects,
         s.git_pack_files,
         s.op_store_files,
-        s.native_objects.map_or("-".to_string(), |n| n.to_string())
     );
 }
 
@@ -277,14 +270,9 @@ fn history(kind_arg: &str, source: &Path, work: &Path) {
     let target = work.join("export.git");
     Command::new("git").args(["init", "--quiet", "--bare"]).arg(&target).status().unwrap();
     let t = Instant::now();
-    let native = is_native(k);
-    let tip = if native {
-        store.export_git_to(&Rev::Bookmark("trunk"), &target).unwrap()
-    } else {
-        store.export_git(&Rev::Bookmark("trunk")).unwrap()
-    };
+    let tip = store.export_git(&Rev::Bookmark("trunk")).unwrap();
     let export = t.elapsed();
-    let check_repo = if native { target.clone() } else { store.git_dir() };
+    let check_repo = store.git_dir();
     let out = Command::new("git").arg("--git-dir").arg(&check_repo).args(["rev-list", &tip]).output().unwrap();
     let back: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(str::to_string).collect();
     println!(
@@ -292,7 +280,7 @@ fn history(kind_arg: &str, source: &Path, work: &Path) {
         ids.len(),
         import.as_secs_f64(),
         export.as_secs_f64(),
-        tip == imported.commit_id || native && tip == ids[0],
+        tip == imported.commit_id,
         back == ids
     );
 }
@@ -848,7 +836,7 @@ fn main() {
         Some("crash") => crash_child(&args[2], Path::new(&args[3]), &args[4], Path::new(&args[5])),
         _ => {
             eprintln!(
-                "usage: engine_bench snapshots|history|writeload|replay|readspeed <git|native> ... | synth <workdir> <commits>"
+                "usage: engine_bench snapshots|history|writeload|replay|readspeed <git> ... | synth <workdir> <commits>"
             );
             std::process::exit(2);
         }

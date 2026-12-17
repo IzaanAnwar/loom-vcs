@@ -20,10 +20,6 @@ use crate::error::Result;
 pub enum BackendKind {
     /// jj's git backend: commits are git objects in the store's bridge repository.
     Git,
-    /// loom vcs's native store, with git as an import and export bridge. Frozen: built only with the
-    /// `native-store` feature.
-    #[cfg(feature = "native-store")]
-    Native,
 }
 
 /// A git object id, as lowercase hex.
