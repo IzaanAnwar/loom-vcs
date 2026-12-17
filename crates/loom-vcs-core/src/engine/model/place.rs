@@ -3,18 +3,21 @@
 //! Files are written in a hidden directory beside the working copy and renamed into it, so nobody ever sees half a
 //! file there, and a process killed while it writes leaves the working copy as it was.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use futures::StreamExt as _;
-use jj_lib::backend::{MergedTreeValue, MergedTreeValueExt as _, TreeValue};
+use jj_lib::backend::{CopyId, MergedTreeValue, MergedTreeValueExt as _, TreeValue};
+use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::conflicts::{
     MaterializedTreeValue, choose_materialized_conflict_marker_len, materialize_tree_value, update_from_content,
 };
 use jj_lib::matchers::EverythingMatcher;
+use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
-use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
+use jj_lib::store::Store;
 
 use super::block_on;
 use crate::engine::store_git::durable;
@@ -48,7 +51,7 @@ pub(super) fn stage(dir: &Path, what: &str) -> Result<PathBuf> {
     Ok(stage)
 }
 
-/// Like `stage`, for files that will be moved one by one with `Update::place`.
+/// Like `stage`, for files that will be moved one by one with `place`.
 pub(super) fn stage_update(dir: &Path) -> Result<PathBuf> {
     let stage = stage(dir, "update")?;
     std::fs::write(stage.join(STAGE_FILE), "").map_err(Error::io(stage.display()))?;
@@ -60,7 +63,7 @@ pub(super) fn is_empty_dir(dir: &Path) -> Result<bool> {
 }
 
 /// What tells one state of a file from any other: a write, a replacement or a change of mode alters it.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 struct Stamp([u64; 8]);
 
 /// The file or symlink at `path`; `None` when there is none, or a directory.
@@ -89,13 +92,13 @@ fn stamp(path: &Path) -> Result<Option<Stamp>> {
 }
 
 /// One difference between two trees.
-struct Difference {
-    path: RepoPathBuf,
-    before: MergedTreeValue,
-    after: MergedTreeValue,
+pub(super) struct Difference {
+    pub path: RepoPathBuf,
+    pub before: MergedTreeValue,
+    pub after: MergedTreeValue,
 }
 
-fn differences(from: &MergedTree, to: &MergedTree) -> Result<Vec<Difference>> {
+pub(super) fn differences(from: &MergedTree, to: &MergedTree) -> Result<Vec<Difference>> {
     let mut stream = from.diff_for_file_system(to, &EverythingMatcher);
     let mut out = vec![];
     while let Some(entry) = block_on(stream.next()) {
@@ -105,181 +108,174 @@ fn differences(from: &MergedTree, to: &MergedTree) -> Result<Vec<Difference>> {
     Ok(out)
 }
 
-fn is_dir_or_absent(value: &MergedTreeValue) -> bool {
-    value.is_absent() || value.is_tree()
-}
-
 fn is_submodule(value: &MergedTreeValue) -> bool {
     matches!(value.as_normal(), Some(TreeValue::GitSubmodule(_)))
+}
+
+fn live(root: &Path, path: &RepoPath) -> Result<PathBuf> {
+    path.to_fs_path(root).ctx("a path on disk")
+}
+
+/// What the working copy at `root` has at `path`, read against what may be there: markers are the conflict
+/// `expected` is, as far as nobody resolved it, and a submodule's files are its own.
+pub(super) fn on_disk(
+    root: &Path,
+    store: &Arc<Store>,
+    path: &RepoPath,
+    expected: &MergedTreeValue,
+) -> Result<MergedTreeValue> {
+    if is_submodule(expected) {
+        return Ok(expected.clone());
+    }
+    let file = live(root, path)?;
+    // A directory reached through a symlink is not the working copy's.
+    let mut above = file.ancestors().skip(1).take_while(|dir| *dir != root);
+    let in_the_copy = above.all(|dir| dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()));
+    let meta = match file.symlink_metadata() {
+        Ok(meta) if in_the_copy && (meta.is_file() || meta.is_symlink()) => meta,
+        _ => return Ok(Merge::absent()),
+    };
+    if meta.is_symlink() {
+        let target = std::fs::read_link(&file).map_err(Error::io(file.display()))?;
+        // A target that is not UTF-8 has no form in the store.
+        let Some(target) = target.to_str() else { return Ok(Merge::absent()) };
+        let id = block_on(store.write_symlink(path, target)).ctx("saving a symlink")?;
+        return Ok(Merge::normal(TreeValue::Symlink(id)));
+    }
+    let text = std::fs::read(&file).map_err(Error::io(file.display()))?;
+    let mut id = None;
+    if !expected.is_resolved() {
+        let labels = ConflictLabels::unlabeled();
+        let conflict = block_on(materialize_tree_value(store, path, expected.clone(), &labels));
+        match conflict.ctx("reading a conflict")? {
+            MaterializedTreeValue::FileConflict(conflict) => {
+                let marker_len = choose_materialized_conflict_marker_len(&conflict.contents);
+                let sides = block_on(update_from_content(&conflict.unsimplified_ids, store, path, &text, marker_len));
+                match sides.ctx("reading a conflict from its file")?.into_resolved() {
+                    Ok(resolved) => id = resolved,
+                    Err(sides) if sides == conflict.unsimplified_ids => return Ok(expected.clone()),
+                    Err(sides) => return Ok(expected.with_new_file_ids(&sides)),
+                }
+            }
+            _ if is_placeholder(&text) => return Ok(expected.clone()),
+            _ => {}
+        }
+    }
+    let id = match id {
+        Some(id) => id,
+        None => block_on(store.write_file(path, &mut text.as_slice())).ctx("saving a file")?,
+    };
+    let executable = is_executable(&meta, expected);
+    Ok(Merge::normal(TreeValue::File { id, executable, copy_id: CopyId::placeholder() }))
+}
+
+/// Whether `text` is what jj writes for a conflict that is not between files: what each side has, and no content.
+fn is_placeholder(text: &[u8]) -> bool {
+    let mut lines = text.split(|byte| *byte == b'\n');
+    lines.next() == Some(b"Conflict:")
+        && lines.all(|line| line.is_empty() || line.starts_with(b"  Removing ") || line.starts_with(b"  Adding "))
+}
+
+#[cfg(unix)]
+fn is_executable(meta: &std::fs::Metadata, _: &MergedTreeValue) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+/// Windows has no such mode, so a file keeps the one it was saved with.
+#[cfg(not(unix))]
+fn is_executable(_: &std::fs::Metadata, saved: &MergedTreeValue) -> bool {
+    matches!(saved.as_normal(), Some(TreeValue::File { executable: true, .. }))
 }
 
 fn in_the_way(path: &RepoPath) -> Error {
     Error::Refused(format!(
         "{0} is in the way: the change has a file there, and the one on disk is not part of it (it is ignored, in a \
-         nested repository, or its name differs only in case). Edits are saved; move it away and snapshot again",
+         nested repository, or its name differs only in case). Edits are saved; move it away and update again",
         path.as_internal_file_string()
     ))
 }
 
-/// An update of a working copy's files to a change that moved, and how the files it may replace looked *before* the
-/// snapshot that saved them: a file that still looks the same was saved as it is.
-pub(super) struct Update<'a> {
-    root: &'a Path,
-    moved: Vec<Difference>,
-    seen: HashMap<RepoPathBuf, Option<Stamp>>,
+/// Refuses an update before it starts while a file that is not saved is where one has to go.
+pub(super) fn check_room(root: &Path, moves: &[Difference]) -> Result<()> {
+    for Difference { path, .. } in moves.iter().filter(|d| d.before.is_absent()) {
+        if stamp(&live(root, path)?)?.is_some() {
+            return Err(in_the_way(path));
+        }
+    }
+    Ok(())
 }
 
-impl<'a> Update<'a> {
-    /// To be called before the snapshot. `base` is the change as the working copy last had it, `current` as it is.
-    pub(super) fn prepare(root: &'a Path, base: &MergedTree, current: &MergedTree) -> Result<Self> {
-        let moved = differences(base, current)?;
-        let mut paths: Vec<_> = moved.iter().map(|d| d.path.clone()).collect();
-        // A conflict whose sides were only named anew is written again too.
-        let mut conflicts = current.conflicts();
-        while let Some((path, _)) = block_on(conflicts.next()) {
-            paths.push(path);
+/// Moves the files of `stage` into the working copy at `root` and removes the ones that go, as `moves` says. A file
+/// that does not hold what was saved of it stops this. Only a write in the few system calls between that check and
+/// the rename is not seen.
+pub(super) fn place(root: &Path, store: &Arc<Store>, stage: &Path, moves: &[Difference]) -> Result<()> {
+    durable::sync_tree(stage)?;
+    let mut touched = BTreeSet::new();
+    for change @ Difference { path, before, .. } in moves.iter().filter(|d| d.after.is_absent()) {
+        let live = live(root, path)?;
+        if is_submodule(before) {
+            // Its files are its own; only an empty directory goes.
+            let _ = std::fs::remove_dir(&live);
+            continue;
         }
-        let mut seen = HashMap::new();
-        for path in paths {
-            let found = stamp(&path.to_fs_path(root).ctx("a path on disk")?)?;
-            seen.insert(path, found);
+        if check_saved(root, store, change)? {
+            std::fs::remove_file(&live).map_err(Error::io(live.display()))?;
         }
-        Ok(Self { root, moved, seen })
+        let mut dir = live.parent();
+        while let Some(parent) = dir.filter(|d| *d != root && std::fs::remove_dir(d).is_ok()) {
+            dir = parent.parent();
+        }
+        touched.extend(dir.map(Path::to_path_buf));
+        kill_point("wc.placed");
     }
-
-    /// The snapshot without what an update that was cut short had already done. A file it wrote reads back as the one
-    /// in the change, but two things would look like edits nobody made: a conflict, whose file is full of markers, and
-    /// a removal that makes room for a directory or comes from one.
-    pub(super) fn edits_only(&self, disk: &MergedTree, current: &MergedTree) -> Result<MergedTree> {
-        let mut builder = MergedTreeBuilder::new(disk.clone());
-        let on_disk = |path: &RepoPath| block_on(disk.path_value(path)).ctx("reading a path");
-        for Difference { path, before, after } in &self.moved {
-            let found = on_disk(path)?;
-            let done = if after.is_absent() {
-                let mut above = path.ancestors().skip(1).filter(|dir| !dir.is_root());
-                found.is_absent() && above.try_fold(true, |free, dir| Ok(free && is_dir_or_absent(&on_disk(dir)?)))?
-            } else {
-                let is_file = matches!(found.as_resolved(), Some(Some(TreeValue::File { .. })));
-                is_file && !after.is_resolved() && self.is_written_conflict(path, after, current)?
-            };
-            if done {
-                // A conflict of another shape than the snapshot's tree cannot be put in it. It then counts as an edit,
-                // which adds sides to the conflict and loses nothing.
-                let _ = builder.set_or_remove_merge(path.clone(), before.clone());
-            }
+    for change @ Difference { path, after, .. } in moves.iter().filter(|d| d.after.is_present()) {
+        let live = live(root, path)?;
+        make_parents(root, path, &mut touched)?;
+        if is_submodule(after) {
+            let _ = std::fs::create_dir(&live);
+            continue;
         }
-        block_on(builder.write_tree()).ctx("writing a tree")
-    }
-
-    /// Whether the file at `path` is the conflict `value` as it is written to disk, untouched.
-    fn is_written_conflict(&self, path: &RepoPath, value: &MergedTreeValue, current: &MergedTree) -> Result<bool> {
-        let store = current.store();
-        let written = block_on(materialize_tree_value(store, path, value.clone(), current.labels()));
-        let MaterializedTreeValue::FileConflict(conflict) = written.ctx("reading a conflict")? else {
-            return Ok(false);
-        };
-        let file = path.to_fs_path(self.root).ctx("a path on disk")?;
-        let text = std::fs::read(&file).map_err(Error::io(file.display()))?;
-        let marker_len = choose_materialized_conflict_marker_len(&conflict.contents);
-        let ids = &conflict.unsimplified_ids;
-        let read_back = block_on(update_from_content(ids, store, path, &text, marker_len));
-        Ok(&read_back.ctx("reading a conflict from its file")? == ids)
-    }
-
-    /// Refuses the update while a file the snapshot did not save is where one has to go.
-    pub(super) fn check_room(&self, disk: &MergedTree, target: &MergedTree) -> Result<()> {
-        for Difference { path, before, .. } in differences(disk, target)? {
-            if before.is_absent() && matches!(self.seen.get(&path), Some(Some(_))) {
-                return Err(in_the_way(&path));
-            }
+        check_saved(root, store, change)?;
+        if live.is_dir() && !live.is_symlink() && std::fs::remove_dir(&live).is_err() {
+            return Err(in_the_way(path));
         }
-        Ok(())
+        std::fs::rename(path.to_fs_path(stage).ctx("a staged path")?, &live).map_err(Error::io(live.display()))?;
+        kill_point("wc.placed");
     }
+    touched.iter().try_for_each(|dir| durable::sync_dir(dir))
+}
 
-    /// Moves the files of `stage`, written to turn `disk` into `target`, into the working copy and removes what
-    /// `target` no longer has. Stops at the first file that changed since `prepare`, and returns it.
-    pub(super) fn place(&self, stage: &Path, disk: &MergedTree, target: &MergedTree) -> Result<Option<String>> {
-        durable::sync_tree(stage)?;
-        let mut touched = BTreeSet::new();
-        let differences = differences(disk, target)?;
-        for Difference { path, before, .. } in differences.iter().filter(|d| d.after.is_absent()) {
-            let live = path.to_fs_path(self.root).ctx("a path on disk")?;
-            if is_submodule(before) {
-                // Its files are its own; only an empty directory goes.
-                let _ = std::fs::remove_dir(&live);
-                continue;
-            }
-            kill_point("wc.place.before");
-            if self.changed(path, &live)? {
-                return Ok(Some(path.as_internal_file_string().to_string()));
-            }
-            if self.seen.get(path).is_some_and(|seen| seen.is_some()) {
-                std::fs::remove_file(&live).map_err(Error::io(live.display()))?;
-            }
-            let mut dir = live.parent();
-            while let Some(parent) = dir.filter(|d| *d != self.root && std::fs::remove_dir(d).is_ok()) {
-                dir = parent.parent();
-            }
-            touched.extend(dir.map(Path::to_path_buf));
-            kill_point("wc.placed");
-        }
-        let mut staged = vec![];
-        list_files(stage, &mut staged)?;
-        for file in &staged {
-            let path = RepoPathBuf::from_relative_path(file.strip_prefix(stage).expect("a staged file"))
-                .ctx("a staged file's path")?;
-            let live = path.to_fs_path(self.root).ctx("a path on disk")?;
-            self.make_parents(&path, &mut touched)?;
-            kill_point("wc.place.before");
-            if self.changed(&path, &live)? {
-                return Ok(Some(path.as_internal_file_string().to_string()));
-            }
-            if live.is_dir() && !live.is_symlink() && std::fs::remove_dir(&live).is_err() {
-                return Err(in_the_way(&path));
-            }
-            std::fs::rename(file, &live).map_err(Error::io(live.display()))?;
-            kill_point("wc.placed");
-        }
-        for Difference { path, .. } in differences.iter().filter(|d| is_submodule(&d.after)) {
-            self.make_parents(path, &mut touched)?;
-            let _ = std::fs::create_dir(path.to_fs_path(self.root).ctx("a path on disk")?);
-        }
-        touched.iter().try_for_each(|dir| durable::sync_dir(dir))?;
-        Ok(None)
+/// Whether there is a file at the path; refused when it is not the one that was saved.
+fn check_saved(root: &Path, store: &Arc<Store>, change: &Difference) -> Result<bool> {
+    let live = live(root, &change.path)?;
+    let found = stamp(&live)?;
+    let unexpected = change.before.is_absent() && found.is_some();
+    let saved = !unexpected && on_disk(root, store, &change.path, &change.before)? == change.before;
+    kill_point("wc.place.before");
+    if saved && stamp(&live)? == found {
+        return Ok(found.is_some());
     }
+    Err(Error::Refused(format!(
+        "{} changed while the working copy was updated, and is left as it is. Nothing is lost; update again when \
+         nobody is working in it",
+        change.path.as_internal_file_string()
+    )))
+}
 
-    fn changed(&self, path: &RepoPath, live: &Path) -> Result<bool> {
-        Ok(stamp(live)? != self.seen.get(path).cloned().flatten())
-    }
-
-    /// Makes the directories `path` is in. They are never reached through a symlink, which could lead out of the
-    /// working copy.
-    fn make_parents(&self, path: &RepoPath, touched: &mut BTreeSet<PathBuf>) -> Result<()> {
-        let mut dir = self.root.to_path_buf();
+/// Makes the directories `path` is in. They are never reached through a symlink, which could lead out of the working
+/// copy.
+fn make_parents(root: &Path, path: &RepoPath, touched: &mut BTreeSet<PathBuf>) -> Result<()> {
+    let mut dir = root.to_path_buf();
+    touched.insert(dir.clone());
+    for component in path.parent().unwrap_or(RepoPath::root()).components() {
+        dir.push(component.to_fs_name().ctx("a path on disk")?);
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(in_the_way(path)),
+            Err(_) => std::fs::create_dir(&dir).map_err(Error::io(dir.display()))?,
+        }
         touched.insert(dir.clone());
-        let parent = path.parent().unwrap_or(RepoPath::root());
-        for component in parent.components() {
-            dir.push(component.to_fs_name().ctx("a path on disk")?);
-            match dir.symlink_metadata() {
-                Ok(meta) if meta.is_dir() => {}
-                Ok(_) => return Err(in_the_way(path)),
-                Err(_) => std::fs::create_dir(&dir).map_err(Error::io(dir.display()))?,
-            }
-            touched.insert(dir.clone());
-        }
-        Ok(())
-    }
-}
-
-/// The files and symlinks under `dir`, without the one that keeps a stage in place.
-fn list_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in std::fs::read_dir(dir).map_err(Error::io(dir.display()))? {
-        let entry = entry.map_err(Error::io(dir.display()))?;
-        if entry.file_type().map_err(Error::io(entry.path().display()))?.is_dir() {
-            list_files(&entry.path(), out)?;
-        } else if entry.file_name() != STAGE_FILE {
-            out.push(entry.path());
-        }
     }
     Ok(())
 }

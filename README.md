@@ -45,7 +45,7 @@ Early development. Spikes and the core library are being built; nothing here is 
 The toolchain is pinned in `rust-toolchain.toml` to jj-lib's minimum supported Rust.
 
 ```sh
-cargo test --locked --workspace
+cargo test --locked --workspace --features loom-vcs-core/test-fault
 scripts/check-neutral.sh
 scripts/check-no-skips.sh
 ```

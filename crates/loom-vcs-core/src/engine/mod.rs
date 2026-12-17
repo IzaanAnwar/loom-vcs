@@ -13,7 +13,7 @@
 //! <store>/git/      a bare git repository: the commit store itself (git backend) or the export target (native)
 //! <store>/wc/<wc>/  each working copy's state; the working copy's own tree holds nothing but files
 //! <store>/wc-aside/ state of working copies whose making was cut short
-//! <store>/locks/    who may make, save or move a working copy now
+//! <store>/locks/    who may publish an operation, and who may make, save or update a working copy, now
 //! ```
 
 pub(crate) mod bridge;

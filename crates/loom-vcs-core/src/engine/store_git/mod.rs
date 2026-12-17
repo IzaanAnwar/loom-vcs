@@ -5,7 +5,6 @@ pub(crate) mod durable;
 pub(crate) mod object_copy;
 pub(crate) mod op_heads;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -26,10 +25,7 @@ use jj_lib::submodule_store::SubmoduleStore;
 use jj_lib::workspace_store::WorkspaceStore;
 
 use self::op_heads::LoomOpHeadsStore;
-use super::store::{
-    BackendKind, FetchSource, FsckDepth, FsckReport, GitId, GitObjectSource, ImportRef, ImportReport, LeftHow,
-    RecordStream, Shared, Store, StoreCursor,
-};
+use super::store::{BackendKind, GitId, GitObjectSource, ImportRef, ImportReport, Shared, Store};
 use crate::error::{EngineContext as _, Error, Result};
 use crate::git_cmd;
 
@@ -148,10 +144,6 @@ impl GitStore {
     }
 }
 
-fn unavailable(what: &str) -> Error {
-    Error::Unavailable(format!("{what} is not available on this store yet"))
-}
-
 impl Store for GitStore {
     fn kind(&self) -> BackendKind {
         BackendKind::Git
@@ -215,31 +207,6 @@ impl Store for GitStore {
     fn git_dir(&self) -> &Path {
         &self.git_dir
     }
-
-    fn mark_left(&self, _commit: &CommitId, _how: LeftHow) -> Result<()> {
-        // Export is the identity here, so an export that left is frozen by construction.
-        Ok(())
-    }
-
-    fn ensure_present(&self, _ids: &[GitId], _from: &FetchSource) -> Result<()> {
-        Err(unavailable("fetching absent objects"))
-    }
-
-    fn provenance(&self, _commit: &CommitId) -> Result<BTreeMap<String, String>> {
-        Err(unavailable("commit provenance"))
-    }
-
-    fn records_since(&self, _cursor: &StoreCursor) -> Result<RecordStream> {
-        Err(unavailable("sync records"))
-    }
-
-    fn apply_records(&self, _records: RecordStream) -> Result<StoreCursor> {
-        Err(unavailable("sync records"))
-    }
-
-    fn fsck(&self, _depth: FsckDepth) -> Result<FsckReport> {
-        Err(unavailable("fsck"))
-    }
 }
 
 #[cfg(test)]
@@ -270,19 +237,9 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_this_store_lacks_are_refused_by_name() {
-        let (_dir, store) = store();
-        let remote = FetchSource::Remote("origin".into());
-        assert!(matches!(store.ensure_present(&[], &remote), Err(Error::Unavailable(_))));
-        assert!(matches!(store.records_since(&StoreCursor::default()), Err(Error::Unavailable(_))));
-        assert!(matches!(store.apply_records(RecordStream::default()), Err(Error::Unavailable(_))));
-    }
-
-    #[test]
     fn export_is_the_identity_on_the_git_backend() {
         let (_dir, store) = store();
         let id = CommitId::from_hex("0123456789abcdef0123456789abcdef01234567");
         assert_eq!(store.export_git(&id).unwrap(), GitId("0123456789abcdef0123456789abcdef01234567".into()));
-        assert!(store.mark_left(&id, LeftHow::Fetched).is_ok());
     }
 }
