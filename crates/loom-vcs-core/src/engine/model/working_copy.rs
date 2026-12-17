@@ -18,6 +18,7 @@ use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
+use jj_lib::settings::SignBehavior;
 use jj_lib::transaction::UnpublishedOperation;
 use jj_lib::working_copy::SnapshotOptions;
 
@@ -160,7 +161,11 @@ impl Repo {
         let mut tx = writer.head.start_transaction();
         let mut change = current.clone();
         if tree.tree_ids() != current.tree().tree_ids() {
-            let builder = block_on(tx.repo_mut().rewrite_commit(&current)).set_tree(tree).detach();
+            // Never signed: signing happens when a change is sealed.
+            let builder = block_on(tx.repo_mut().rewrite_commit(&current))
+                .set_tree(tree)
+                .set_sign_behavior(SignBehavior::Drop)
+                .detach();
             change = block_on(write_unique(tx.repo_mut(), builder)).ctx("writing the snapshot")?;
         }
         self.back_up_nested(&mut tx, name, &change, &nested)?;

@@ -38,6 +38,7 @@ fn opts() -> StoreOptions {
         fixed_time: None,
         id_seed: None,
         keep: Default::default(),
+        signer: None,
     }
 }
 
