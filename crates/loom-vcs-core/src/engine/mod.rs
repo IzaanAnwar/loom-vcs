@@ -1,9 +1,8 @@
-//! The history engine: jj-lib embedded behind loom vcs's own types. Only this module imports jj-lib.
+//! The history engine: jj-lib embedded behind loom-vcs's own types. Only this module imports jj-lib.
 //!
-//! - `store`: the store contract every commit store implements.
-//! - `store_git`: the store on jj's git backend.
+//! - `store_git`: the store, on jj's git backend. `store`: its types that callers see.
 //! - `bridge`: moving commits between a store and git repositories, and between stores as bundles.
-//! - `model`: changes, working copies, snapshots, rebase, conflicts and the operation log, over any store.
+//! - `model`: changes, working copies, snapshots, rebase, conflicts and the operation log.
 //!
 //! A store lives in one directory that no agent can write:
 //!

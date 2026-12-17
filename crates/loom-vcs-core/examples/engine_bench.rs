@@ -43,7 +43,7 @@ fn opts() -> StoreOptions {
 }
 
 fn prov(who: &str) -> Provenance {
-    [("loom.agent".to_string(), who.to_string()), ("loom.via".to_string(), "bench".to_string())].into()
+    [("loom-vcs.agent".to_string(), who.to_string()), ("loom-vcs.via".to_string(), "bench".to_string())].into()
 }
 
 fn kind(arg: &str) -> BackendKind {
@@ -334,7 +334,7 @@ fn add_keep_refs(git_dir: &Path, base: &str, n: usize) {
             let msg = format!("snapshot {i}\n");
             write!(
                 w,
-                "commit refs/loom/bench/keep-source\nmark :{i}\ncommitter Bench <bench@example.com> {} +0000\ndata {}\n{msg}from {base}\n\n",
+                "commit refs/loom-vcs/bench/keep-source\nmark :{i}\ncommitter Bench <bench@example.com> {} +0000\ndata {}\n{msg}from {base}\n\n",
                 1_700_000_000 + i,
                 msg.len()
             )

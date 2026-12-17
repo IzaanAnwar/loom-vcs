@@ -21,7 +21,7 @@ use super::provenance::ProvenanceLog;
 use crate::engine::op_context;
 
 #[derive(Debug)]
-pub(crate) struct LoomGitBackend {
+pub(crate) struct VcsGitBackend {
     inner: GitBackend,
     durability: Arc<Durability>,
     provenance: Arc<ProvenanceLog>,
@@ -31,7 +31,7 @@ fn other(message: impl Into<String>) -> BackendError {
     BackendError::Other(message.into().into())
 }
 
-impl LoomGitBackend {
+impl VcsGitBackend {
     pub(crate) fn new(inner: GitBackend, durability: Arc<Durability>, provenance: Arc<ProvenanceLog>) -> Self {
         Self { inner, durability, provenance }
     }
@@ -59,7 +59,7 @@ impl LoomGitBackend {
 }
 
 #[async_trait]
-impl Backend for LoomGitBackend {
+impl Backend for VcsGitBackend {
     fn name(&self) -> &str {
         self.inner.name()
     }

@@ -1,7 +1,7 @@
-//! The only way loom vcs runs the `git` program: on a store it owns, with every code-running setting switched off.
+//! The only way loom-vcs runs the `git` program: on a store it owns, with every code-running setting switched off.
 //!
 //! git runs hooks, fsmonitor commands, filters, pagers, editors, credential helpers and `ssh` commands named in its
-//! configuration. A store's configuration is written by loom vcs alone, but system and global configuration are not,
+//! configuration. A store's configuration is written by loom-vcs alone, but system and global configuration are not,
 //! so they are ignored entirely and each risky setting is forced off on the command line.
 
 use std::ffi::OsStr;

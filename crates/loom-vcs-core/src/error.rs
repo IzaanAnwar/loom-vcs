@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-/// Errors from loom vcs. Engine errors carry the engine's message as text, so no engine type leaks into the API.
+/// Errors from loom-vcs. Engine errors carry the engine's message as text, so no engine type leaks into the API.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{context}: {message}")]
