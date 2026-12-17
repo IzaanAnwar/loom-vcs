@@ -40,7 +40,8 @@ use jj_lib::operation::Operation;
 use jj_lib::ref_name::{GitRefNameBuf, RefName, WorkspaceNameBuf};
 use jj_lib::repo::{MutableRepo, ReadonlyRepo, Repo as _, RepoLoader};
 use jj_lib::repo_path::RepoPathBuf;
-use jj_lib::rewrite::{MoveCommitsLocation, MoveCommitsTarget, RebaseOptions, move_commits};
+use jj_lib::revset::RevsetExpression;
+use jj_lib::rewrite::{CommitRewriter, RewriteRefsOptions};
 use jj_lib::settings::UserSettings;
 use jj_lib::signing::Signer;
 use jj_lib::simple_op_store::SimpleOpStore;
@@ -682,19 +683,36 @@ impl Store {
         let source = self.resolve(&repo, source)?;
         let dest = self.resolve(&repo, dest)?;
         let mut tx = repo.start_transaction();
-        let loc = MoveCommitsLocation {
-            new_parent_ids: vec![dest.id().clone()],
-            new_child_ids: vec![],
-            target: MoveCommitsTarget::Roots(vec![source.id().clone()]),
-        };
-        let stats = block_on(move_commits(tx.repo_mut(), &loc, &RebaseOptions::default())).ctx("rebasing")?;
+        // jj's `move_commits` writes each rebased commit itself, and refuses one whose id already exists, which is
+        // what moving a stack back onto a parent it had within the same second produces. The same walk is done here
+        // so every rewritten commit goes through `write_unique`.
+        let new_parents = std::collections::HashMap::from([(source.id().clone(), vec![dest.id().clone()])]);
+        let mut rebased: Vec<CommitId> = vec![];
+        block_on(tx.repo_mut().transform_descendants_with_options(
+            vec![source.id().clone()],
+            &RevsetExpression::none(),
+            &new_parents,
+            &RewriteRefsOptions::default(),
+            async |mut rewriter| {
+                if !rewriter.parents_changed() {
+                    return Ok(());
+                }
+                let old = rewriter.old_commit().clone();
+                let parents = rewriter.new_parents().to_vec();
+                let builder = CommitRewriter::new(rewriter.repo_mut(), old.clone(), parents).rebase().await?.detach();
+                write_unique(rewriter.repo_mut(), builder).await?;
+                rebased.push(old.id().clone());
+                Ok(())
+            },
+        ))
+        .ctx("rebasing")?;
         let repo = self.commit(
             tx,
             &format!("rebase change {} onto {}", source.change_id().reverse_hex(), to_hex(dest.id())),
             provenance,
         )?;
         let mut out = vec![];
-        for old in stats.rebased_commits.keys() {
+        for old in &rebased {
             let old_commit = repo.store().get_commit(old).ctx("reading a rebased commit")?;
             let now = self.resolve(&repo, &Rev::Change(&old_commit.change_id().reverse_hex()))?;
             out.push(self.info(&now)?);
