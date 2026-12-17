@@ -9,8 +9,8 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_heads_store::OpHeadsStore as _;
 use jj_lib::op_store::{OperationId, RefTarget, View};
 
-use super::GitStore;
 use super::provenance;
+use super::{GitStore, import_check};
 use crate::engine::model::block_on;
 use crate::engine::store::{FsckDepth, FsckReport};
 use crate::error::{EngineContext as _, Result};
@@ -99,15 +99,19 @@ pub(crate) fn fsck(store: &GitStore, depth: FsckDepth) -> Result<FsckReport> {
     }
     if depth != FsckDepth::Sample {
         let out = git_cmd::command(&store.git_dir)?
-            // Full verification reads every object, so a damaged blob whose file still exists is found too. Tree
-            // entries git itself frowns on are exactly what imports refuse and keep under `refs/loom/refused/`;
-            // they never reach the engine, so they are not damage.
-            .args(["-c", "fsck.duplicateEntries=ignore", "-c", "fsck.hasDot=ignore", "-c", "fsck.hasDotdot=ignore"])
-            .args(["-c", "fsck.emptyName=ignore", "-c", "fsck.fullPathname=ignore"])
+            // Full verification reads every object, so a damaged blob whose file still exists is found too.
             .args(["fsck", "--no-dangling", "--no-progress"])
             .output()
             .map_err(crate::Error::io("running git fsck"))?;
         report.problems.extend(damage(&out).map(|d| format!("git fsck: {d}")));
+        if depth == FsckDepth::Full {
+            // git's format rules are not the engine's. A tree the engine cannot read is refused before it gets here,
+            // and stays under its refused ref; one in history the engine sees is a problem.
+            match import_check::check_all_trees(&store.git_dir) {
+                Ok(bad) => report.problems.extend(bad.map(|bad| format!("the engine cannot read {bad}"))),
+                Err(e) => report.problems.push(format!("the trees cannot be checked: {e}")),
+            }
+        }
         if let Ok(buf) = std::fs::read(store.provenance.path()) {
             let scanned = provenance::scan(&buf);
             for range in scanned.torn {
