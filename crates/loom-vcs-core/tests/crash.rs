@@ -31,6 +31,7 @@ const CHECKOUT_POINTS: &[&str] = &["wc.check_out.before", "wc.check_out.after"];
 fn kind_arg(kind: BackendKind) -> &'static str {
     match kind {
         BackendKind::Git => "git",
+        #[cfg(feature = "native-store")]
         BackendKind::Native => "native",
     }
 }

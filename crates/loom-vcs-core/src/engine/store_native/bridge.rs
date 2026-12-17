@@ -130,11 +130,14 @@ fn canonical_git_commit(commit: &Commit, tree: ObjectId, parents: Vec<ObjectId>)
     }
 }
 
+/// Native id to git id, for exports into a repository other than the store's own.
+type FreshMap = HashMap<(Kind, Vec<u8>), Vec<u8>>;
+
 pub(crate) struct Bridge<'a> {
     native: &'a NativeBackend,
     repo: &'a gix::Repository,
     /// For an export that must not reuse the store's recorded git ids: ids are computed afresh and kept here.
-    fresh: Option<RefCell<HashMap<(Kind, Vec<u8>), Vec<u8>>>>,
+    fresh: Option<RefCell<FreshMap>>,
 }
 
 impl<'a> Bridge<'a> {
@@ -229,7 +232,7 @@ impl<'a> Bridge<'a> {
             Some(raw) => write_raw(self.repo, GitKind::Tree, raw)?,
             None => self
                 .repo
-                .write_object(&canonical_git_tree(&stored.tree, &ids))
+                .write_object(canonical_git_tree(&stored.tree, &ids))
                 .map(|id| id.detach())
                 .map_err(|e| git_err("writing a git tree")(&e))?,
         };

@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use loom_vcs_core::engine::{Identity, Provenance, Store, StoreOptions};
+use loom_vcs_core::engine::{Identity, Provenance, Repo, StoreOptions};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -21,7 +21,7 @@ fn main() {
         fixed_time: Some("2026-01-02T03:04:05Z".into()),
         id_seed: None,
     };
-    let store = Store::open(Path::new(store), &opts).expect("opening the store");
+    let store = Repo::open(Path::new(store), &opts).expect("opening the store");
     let prov: Provenance = [("loom.via".to_string(), "crash-child".to_string())].into();
     let wc_path = Path::new(wc_path);
     let result = match (action.as_str(), rest) {

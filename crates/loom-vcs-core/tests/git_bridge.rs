@@ -8,8 +8,12 @@ mod common;
 
 use std::path::Path;
 
-use common::{Env, opts, prov};
-use loom_vcs_core::engine::{BackendKind, Rev, Store};
+#[cfg(feature = "native-store")]
+use common::opts;
+use common::{Env, prov};
+#[cfg(feature = "native-store")]
+use loom_vcs_core::engine::Repo as Store;
+use loom_vcs_core::engine::{BackendKind, Rev};
 use loom_vcs_fixtures::git::Repo;
 use loom_vcs_fixtures::write;
 
@@ -68,6 +72,7 @@ fn all_objects(repo: &Repo, tip: &str) -> Vec<String> {
 both_backends!(import_from_a_git_clone_then_export_gives_back_every_object_byte_for_byte, |kind| {
     let env = Env::new(kind);
     let (source, refs) = unusual_repo(&env.dir.path().join("clone"));
+    #[cfg(feature = "native-store")]
     let target = Repo::init_bare(&env.dir.path().join("target.git"));
     for (i, git_ref) in refs.iter().enumerate() {
         let want = source.out(&["rev-parse", &format!("{git_ref}^{{commit}}")]);
@@ -75,6 +80,7 @@ both_backends!(import_from_a_git_clone_then_export_gives_back_every_object_byte_
         env.store.import_git_ref(&source.path, git_ref, &bookmark, &prov("import")).unwrap();
         let got = env.store.export_git(&Rev::Bookmark(&bookmark)).unwrap();
         assert_eq!(got, want, "{git_ref} exports to its own git id");
+        #[cfg(feature = "native-store")]
         if kind == BackendKind::Native {
             let fresh = env.store.export_git_to(&Rev::Bookmark(&bookmark), &target.path).unwrap();
             assert_eq!(fresh, want, "{git_ref} exports to the same id into a new repository");
@@ -93,6 +99,7 @@ both_backends!(a_commit_imported_twice_is_one_commit, |kind| {
     assert_eq!(a, b);
 });
 
+#[cfg(feature = "native-store")]
 #[test]
 fn the_same_native_change_always_exports_to_the_same_git_commit() {
     let env = Env::new(BackendKind::Native);
@@ -279,6 +286,7 @@ both_backends!(every_corpus_object_survives_a_rewrite_of_its_descendant, |kind| 
         .map(|(i, (name, id))| (*name, through_a_rewrite(&Env::new(kind), &source, i, id)))
         .collect();
     use Fidelity::*;
+    #[cfg(feature = "native-store")]
     let verbatim = |commit, trees| RoundTripVerbatim { commit, trees };
     let want: Vec<(&str, Fidelity)> = match kind {
         BackendKind::Git => corpus
@@ -294,6 +302,7 @@ both_backends!(every_corpus_object_survives_a_rewrite_of_its_descendant, |kind| 
                 (*name, outcome)
             })
             .collect(),
+        #[cfg(feature = "native-store")]
         BackendKind::Native => vec![
             ("plain git commit", verbatim(true, 0)),
             ("change-id header", RoundTrip),

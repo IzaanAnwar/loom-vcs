@@ -312,3 +312,12 @@ both_backends!(ancestors_are_counted_and_the_log_reads_newest_first, |kind| {
     assert_eq!(log[0].commit_id, tip);
     assert_eq!(env.store.log(&Rev::Commit(&tip), 100).unwrap().len(), 6);
 });
+
+#[test]
+fn a_store_whose_commit_store_this_build_lacks_is_refused_on_open() {
+    let env = common::Env::new(loom_vcs_core::engine::BackendKind::Git);
+    std::fs::write(env.store.root().join("repo/store/type"), "some-other-store").unwrap();
+    let err = loom_vcs_core::engine::Repo::open(env.store.root(), &common::opts(1)).err().expect("refused");
+    assert!(matches!(err, loom_vcs_core::Error::Refused(_)), "{err}");
+    assert!(err.to_string().contains("some-other-store"), "{err}");
+}
