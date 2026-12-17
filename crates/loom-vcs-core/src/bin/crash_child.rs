@@ -28,6 +28,7 @@ fn main() {
         fixed_time: Some("2026-01-02T03:04:05Z".into()),
         id_seed: None,
         keep: Default::default(),
+        signer: None,
     };
     if action == "init" {
         if let Err(e) = Repo::init(Path::new(store), BackendKind::Git, &opts) {

@@ -12,6 +12,7 @@ pub fn opts(seed: u64) -> StoreOptions {
         fixed_time: Some(TIME.into()),
         id_seed: Some(seed),
         keep: Default::default(),
+        signer: None,
     }
 }
 

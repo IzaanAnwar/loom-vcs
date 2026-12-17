@@ -3,6 +3,7 @@
 
 mod nested;
 pub(crate) mod settings;
+pub(crate) mod signing;
 mod working_copy;
 
 use std::collections::BTreeMap;
@@ -26,12 +27,14 @@ use jj_lib::repo::{MutableRepo, ReadonlyRepo, Repo as _, RepoLoader};
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::revset::RevsetExpression;
 use jj_lib::rewrite::{CommitRewriter, RewriteRefsOptions};
+use jj_lib::settings::SignBehavior;
 use jj_lib::settings::UserSettings;
-use jj_lib::signing::Signer;
+use jj_lib::signing::{Signer, SigningBackend};
 use jj_lib::transaction::Transaction;
 use jj_lib::working_copy::{SnapshotOptions, WorkingCopyFactory as _};
 
 pub use self::settings::{Identity, StoreOptions};
+pub use self::signing::{SignCallback, SignFn};
 use self::working_copy::LoomWorkingCopyFactory;
 use super::op_context::{self, ContextGuard, OperationContext};
 use super::store::{BackendKind, FsckDepth, FsckReport, Store};
@@ -135,6 +138,8 @@ pub struct Repo {
     settings: UserSettings,
     store: StoreImpl,
     loader: RepoLoader,
+    /// Whether the person's signing callback is set: then sealed changes are signed.
+    signs: bool,
 }
 
 pub(crate) fn block_on<F: std::future::Future>(f: F) -> F::Output {
@@ -198,7 +203,10 @@ impl Repo {
         let s = store.as_store();
         let jj_store = jj_lib::store::Store::new(
             s.backend(),
-            Signer::new(None, vec![]),
+            Signer::new(
+                opts.signer.clone().map(|f| Box::new(signing::LoomSigner(f)) as Box<dyn SigningBackend>),
+                vec![],
+            ),
             settings.merge_options().ctx("reading merge options")?,
         );
         let loader = RepoLoader::new(
@@ -210,7 +218,7 @@ impl Repo {
             s.index_store(),
             s.submodule_store(),
         );
-        Ok(Self { root: root.to_path_buf(), settings, store, loader })
+        Ok(Self { root: root.to_path_buf(), settings, store, loader, signs: opts.signer.is_some() })
     }
 
     pub fn kind(&self) -> BackendKind {
@@ -654,7 +662,11 @@ impl Repo {
         let mut tx = None;
         if new_tree.tree_ids() != current.tree().tree_ids() {
             let t = tx.get_or_insert_with(|| repo.start_transaction());
-            let builder = block_on(t.repo_mut().rewrite_commit(&current)).set_tree(new_tree).detach();
+            // Snapshot commits are never signed: signing happens when a change is sealed.
+            let builder = block_on(t.repo_mut().rewrite_commit(&current))
+                .set_tree(new_tree)
+                .set_sign_behavior(SignBehavior::Drop)
+                .detach();
             target = block_on(write_unique(t.repo_mut(), builder)).ctx("writing the snapshot")?;
         }
         if !nested.files.is_empty() {
@@ -783,7 +795,11 @@ impl Repo {
         let repo = self.head()?;
         let commit = self.resolve(&repo, &Rev::WorkingCopy(name))?;
         let mut tx = repo.start_transaction();
-        let builder = block_on(tx.repo_mut().rewrite_commit(&commit)).set_description(message).detach();
+        let behavior = if self.signs { SignBehavior::Own } else { SignBehavior::Drop };
+        let builder = block_on(tx.repo_mut().rewrite_commit(&commit))
+            .set_description(message)
+            .set_sign_behavior(behavior)
+            .detach();
         let new = block_on(write_unique(tx.repo_mut(), builder)).ctx("describing the change")?;
         self.commit(tx, &format!("describe change {}", commit.change_id().reverse_hex()), provenance)?;
         self.info(&new)
@@ -795,9 +811,34 @@ impl Repo {
         let repo = self.head()?;
         let commit = self.resolve(&repo, &Rev::WorkingCopy(name))?;
         let mut tx = repo.start_transaction();
-        let new = block_on(tx.repo_mut().check_out(WorkspaceNameBuf::from(name), &commit)).ctx("starting a change")?;
+        // Starting the next change seals this one: with a signing callback set, it is signed first.
+        let parent = if self.signs && commit.store_commit().secure_sig.is_none() {
+            let builder = block_on(tx.repo_mut().rewrite_commit(&commit)).set_sign_behavior(SignBehavior::Own).detach();
+            let sealed = block_on(write_unique(tx.repo_mut(), builder)).ctx("signing the sealed change")?;
+            block_on(tx.repo_mut().rebase_descendants()).ctx("rebasing descendants")?;
+            sealed
+        } else {
+            commit
+        };
+        let new = block_on(tx.repo_mut().check_out(WorkspaceNameBuf::from(name), &parent)).ctx("starting a change")?;
         self.commit(tx, "new change", provenance)?;
         self.info(&new)
+    }
+
+    /// Signs a revision's commit as a store rewrite, for a commit that must be signed after it was made (protection
+    /// turned on later). Its descendants are restacked onto the signed commit; those already signed stay signed.
+    pub fn sign(&self, rev: &Rev<'_>, provenance: &Provenance) -> Result<ChangeInfo> {
+        let _context = self.enter(provenance);
+        if !self.signs {
+            return Err(Error::Unavailable("signing needs a signing callback in the store options".into()));
+        }
+        let repo = self.head()?;
+        let commit = self.resolve(&repo, rev)?;
+        let mut tx = repo.start_transaction();
+        let builder = block_on(tx.repo_mut().rewrite_commit(&commit)).set_sign_behavior(SignBehavior::Force).detach();
+        let signed = block_on(write_unique(tx.repo_mut(), builder)).ctx("signing the commit")?;
+        self.commit(tx, &format!("sign change {}", commit.change_id().reverse_hex()), provenance)?;
+        self.info(&signed)
     }
 
     /// Writes a commit on top of `parent` with the given file contents, outside any working copy. Used for imports,
@@ -1072,6 +1113,7 @@ mod tests {
             fixed_time: Some("2026-01-02T03:04:05Z".into()),
             id_seed: Some(3),
             keep: Default::default(),
+            signer: None,
         };
         let repo = Repo::init(&dir.path().join("store"), BackendKind::Git, &opts).unwrap();
         (dir, repo)
