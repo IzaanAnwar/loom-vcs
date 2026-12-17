@@ -18,7 +18,7 @@
 pub(crate) mod backend;
 pub(crate) mod durable;
 mod fsck;
-mod import_check;
+pub(crate) mod import_check;
 mod incoming;
 pub(crate) mod keep;
 pub(crate) mod object_copy;
