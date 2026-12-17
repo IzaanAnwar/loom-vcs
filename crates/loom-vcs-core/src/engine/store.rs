@@ -1,10 +1,7 @@
-//! The store contract. Everything above the store (the model, adopt, sync, publish) is written against this trait,
-//! so the commit store can change without touching them.
-//!
-//! A store provides the six stores jj's repository loader needs, the git edge (import, export and the bridge
-//! repository used for views and transport), provenance for commits, sync units and a consistency check.
+//! The store contract: the stores jj's repository loader needs, and the git edge (import, export and the bridge
+//! repository used for views and transport). The model is written against this trait, so the commit store can change
+//! without touching it.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -58,47 +55,6 @@ pub struct ImportReport {
     pub refs: Vec<(ImportRef, CommitId)>,
 }
 
-/// How a commit's git form left the store, which freezes its export.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LeftHow {
-    Pushed { remote: String },
-    Fetched,
-    Synced,
-}
-
-/// Where objects that are absent locally are fetched from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FetchSource {
-    Remote(String),
-}
-
-/// A position in a store's sync stream, opaque to everything but the store.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct StoreCursor(pub Vec<u8>);
-
-/// Sync units in storage form, opaque to everything but the store.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RecordStream(pub Vec<u8>);
-
-/// How much a consistency check reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FsckDepth {
-    /// Operation heads, the newest operations and the commits their views name.
-    Sample,
-    /// Every operation, every view, and every object reachable from them.
-    Full,
-    /// As `Full`, and the commit index is rebuilt from the operation log.
-    Reindex,
-}
-
-/// What a consistency check found. An empty `problems` list means the store is consistent.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FsckReport {
-    pub operations: u64,
-    pub commits: u64,
-    pub problems: Vec<String>,
-}
-
 pub trait Store: Send + Sync + std::fmt::Debug {
     fn kind(&self) -> BackendKind;
     /// The store's directory.
@@ -115,23 +71,10 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// Copies the commits the refs name, with all their ancestors, into the store, and keeps each under its
     /// `store_ref`. The source is only read.
     fn import_git(&self, source: &GitObjectSource, refs: &[ImportRef]) -> Result<ImportReport>;
-    /// The git commit a store commit exports to. Frozen once it has left the store.
+    /// The git commit a store commit exports to, always the same one.
     fn export_git(&self, commit: &CommitId) -> Result<GitId>;
     /// The bridge repository, for views and transport.
     fn git_dir(&self) -> &Path;
-    /// Records that a commit's export left the store; from then on its export never changes.
-    fn mark_left(&self, commit: &CommitId, how: LeftHow) -> Result<()>;
-
-    /// Fetches objects that may be absent locally (partial clone, lazy ingest).
-    fn ensure_present(&self, ids: &[GitId], from: &FetchSource) -> Result<()>;
-    /// The provenance attributes recorded when the commit was written.
-    fn provenance(&self, commit: &CommitId) -> Result<BTreeMap<String, String>>;
-
-    /// Sync units: everything written since a cursor, in storage form.
-    fn records_since(&self, cursor: &StoreCursor) -> Result<RecordStream>;
-    fn apply_records(&self, records: RecordStream) -> Result<StoreCursor>;
-
-    fn fsck(&self, depth: FsckDepth) -> Result<FsckReport>;
 }
 
 /// Hands jj a backend the store keeps a handle to: jj's repository loader takes ownership of a boxed backend, while

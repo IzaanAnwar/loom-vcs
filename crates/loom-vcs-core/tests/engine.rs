@@ -137,8 +137,8 @@ both_backends!(stack_rebase_records_conflicts_resolve_clears_and_undo_reaches_ev
         vec![env.store.show(&Rev::Change(&c2.change_id)).unwrap().commit_id]
     );
 
-    // The working copy picks up the move at its next snapshot; the conflict is in the file as markers.
-    let out = env.store.snapshot("w", &wc, &p).unwrap();
+    // An update brings the move to the working copy; the conflict is in the file as markers.
+    let out = env.store.update("w", &wc, &p).unwrap();
     assert!(out.updated_files);
     let markers = file(&wc, "f.txt").unwrap();
     assert!(markers.contains("trunk") && markers.contains("one"), "{markers}");
@@ -156,7 +156,7 @@ both_backends!(stack_rebase_records_conflicts_resolve_clears_and_undo_reaches_ev
     let c1_back = env.store.show(&Rev::Change(&c1.change_id)).unwrap();
     assert_eq!(c1_back.parent_commit_ids, vec![trunk0.commit_id.clone()]);
     assert!(c1_back.conflicted_paths.is_empty());
-    env.store.snapshot("w", &wc, &p).unwrap();
+    env.store.update("w", &wc, &p).unwrap();
     assert_eq!(file(&wc, "f.txt").unwrap(), "one\n");
 
     env.store.restore(&after_rebase, &p).unwrap();
@@ -164,7 +164,7 @@ both_backends!(stack_rebase_records_conflicts_resolve_clears_and_undo_reaches_ev
 
     env.store.restore(&after_resolve, &p).unwrap();
     assert!(env.store.show(&Rev::Change(&c1.change_id)).unwrap().conflicted_paths.is_empty());
-    env.store.snapshot("w", &wc, &p).unwrap();
+    env.store.update("w", &wc, &p).unwrap();
     assert_eq!(file(&wc, "f.txt").unwrap(), "one\n");
     assert_eq!(file(&wc, "g.txt").unwrap(), "two\n");
 });
@@ -186,7 +186,9 @@ both_backends!(unsaved_edits_survive_their_change_moving_underneath, |kind| {
     env.store.rebase(&Rev::WorkingCopy("w"), &Rev::Commit(&trunk.commit_id), &p).unwrap();
     write(&wc, "unsaved.txt", "typed after the move\n");
     let out = env.store.snapshot("w", &wc, &p).unwrap();
-    assert!(out.updated_files);
+    assert!(out.behind.unwrap().contains("loom-vcs update") && !out.updated_files);
+    assert_eq!(file(&wc, "t.txt").unwrap(), "t0\n", "saving never touches a file");
+    assert!(env.store.update("w", &wc, &p).unwrap().updated_files);
     assert_eq!(file(&wc, "t.txt").unwrap(), "t1\n");
     assert_eq!(file(&wc, "mine.txt").unwrap(), "saved\n");
     assert_eq!(file(&wc, "unsaved.txt").unwrap(), "typed after the move\n");
@@ -284,7 +286,7 @@ both_backends!(a_stack_rebased_away_and_back_within_one_second_gets_new_commits,
     assert_eq!(env.store.read_file(&Rev::Change(&c2.change_id), "x.txt").unwrap(), None);
 
     // The working copy follows the stack back and loses nothing.
-    env.store.snapshot("w", &wc, &p).unwrap();
+    env.store.update("w", &wc, &p).unwrap();
     assert_eq!(file(&wc, "f.txt").unwrap(), "one\n");
     assert_eq!(file(&wc, "g.txt").unwrap(), "two\n");
     assert_eq!(file(&wc, "x.txt"), None);

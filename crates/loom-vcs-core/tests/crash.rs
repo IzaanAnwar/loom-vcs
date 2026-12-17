@@ -103,10 +103,10 @@ fn checkout_crash(kind: BackendKind, point: &str) {
     env.store.rebase(&Rev::WorkingCopy("w"), &Rev::Commit(&trunk.commit_id), &p).unwrap();
     write(&wc, "unsaved.txt", "typed\n");
 
-    crash_child(kind, env.store.root(), &wc, point, &["snapshot"]);
+    crash_child(kind, env.store.root(), &wc, point, &["update"]);
 
     let store = env.reopen();
-    store.snapshot("w", &wc, &p).unwrap();
+    store.update("w", &wc, &p).unwrap();
     for (path, want) in [("t.txt", "t1\n"), ("mine.txt", "saved\n"), ("unsaved.txt", "typed\n")] {
         assert_eq!(file(&wc, path).as_deref(), Some(want), "{point}: {path} on disk");
         assert_eq!(

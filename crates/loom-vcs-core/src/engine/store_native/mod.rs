@@ -517,40 +517,6 @@ impl crate::engine::store::Store for NativeStore {
     fn git_dir(&self) -> &Path {
         &self.git_dir
     }
-
-    fn mark_left(&self, _commit: &CommitId, _how: crate::engine::store::LeftHow) -> crate::Result<()> {
-        Err(crate::Error::Unavailable("the native store is frozen".into()))
-    }
-
-    fn ensure_present(
-        &self,
-        _ids: &[crate::engine::store::GitId],
-        _from: &crate::engine::store::FetchSource,
-    ) -> crate::Result<()> {
-        Err(crate::Error::Unavailable("the native store is frozen".into()))
-    }
-
-    fn provenance(&self, _commit: &CommitId) -> crate::Result<std::collections::BTreeMap<String, String>> {
-        Err(crate::Error::Unavailable("the native store is frozen".into()))
-    }
-
-    fn records_since(
-        &self,
-        _cursor: &crate::engine::store::StoreCursor,
-    ) -> crate::Result<crate::engine::store::RecordStream> {
-        Err(crate::Error::Unavailable("the native store is frozen".into()))
-    }
-
-    fn apply_records(
-        &self,
-        _records: crate::engine::store::RecordStream,
-    ) -> crate::Result<crate::engine::store::StoreCursor> {
-        Err(crate::Error::Unavailable("the native store is frozen".into()))
-    }
-
-    fn fsck(&self, _depth: crate::engine::store::FsckDepth) -> crate::Result<crate::engine::store::FsckReport> {
-        Err(crate::Error::Unavailable("the native store is frozen".into()))
-    }
 }
 
 /// Bundles carry native objects between stores unchanged, so a change keeps its commit ids on every device.

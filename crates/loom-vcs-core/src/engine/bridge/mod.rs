@@ -38,12 +38,12 @@ impl Repo {
             .as_store()
             .import_git(&GitObjectSource::Repository(git_path.to_path_buf()), std::slice::from_ref(&import))?;
         let (_, commit_id) = report.refs.into_iter().next().ok_or_else(|| Error::NotFound(git_ref.to_string()))?;
-        let repo = self.head()?;
-        let commit = repo.store().get_commit(&commit_id).ctx("reading the imported commit")?;
-        let mut tx = repo.start_transaction();
+        let writer = self.write(provenance)?;
+        let commit = writer.head.store().get_commit(&commit_id).ctx("reading the imported commit")?;
+        let mut tx = writer.head.start_transaction();
         block_on(tx.repo_mut().add_head(&commit)).ctx("adding the imported commit")?;
         tx.repo_mut().set_local_bookmark_target(RefName::new(bookmark), RefTarget::normal(commit_id));
-        self.commit(tx, &format!("import {git_ref} from git"), provenance)?;
+        writer.commit(tx, &format!("import {git_ref} from git"))?;
         self.info(&commit)
     }
 
@@ -138,14 +138,14 @@ impl Repo {
                 ids
             }
         };
-        let repo = self.head()?;
-        let mut tx = repo.start_transaction();
+        let writer = self.write(provenance)?;
+        let mut tx = writer.head.start_transaction();
         let mut commits = vec![];
         for id in &ids {
-            commits.push(repo.store().get_commit(id).ctx("reading a bundled commit")?);
+            commits.push(writer.head.store().get_commit(id).ctx("reading a bundled commit")?);
         }
         block_on(tx.repo_mut().add_heads(&commits)).ctx("adding the bundle's commits")?;
-        self.commit(tx, "import bundle", provenance)?;
+        writer.commit(tx, "import bundle")?;
         commits.iter().map(|c| self.info(c)).collect()
     }
 }

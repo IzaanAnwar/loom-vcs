@@ -55,7 +55,7 @@ The toolchain is pinned in `rust-toolchain.toml`, and rustup installs it on firs
 
 ```sh
 cargo build --locked --workspace
-cargo test --locked --workspace
+cargo test --locked --workspace --features loom-vcs-core/test-fault
 scripts/check-no-skips.sh
 scripts/check-neutral.sh   # needs NEUTRAL_PATTERNS or $XDG_CONFIG_HOME/loom-vcs/neutral-names (default ~/.config); skips without them
 ```
