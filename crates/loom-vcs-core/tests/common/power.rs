@@ -8,6 +8,10 @@
 //!
 //! What another program flushes before it gives a file its name is not in the journal: jj's operations, metadata
 //! tables, index and working-copy states.
+//!
+//! A copy (`copies/` under the cut) is on a disk of its own: an `order` or a `barrier` reaches only the disk it was
+//! issued on. `Reordered` is one of the outcomes macOS allows without a barrier, where later work reaches the disk
+//! and earlier work does not. Not modelled: any other such order, and removals in the store outside `wc/`, which stick.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,9 +27,20 @@ pub enum Unflushed {
     Empty,
     /// Its name, with the first half of its content.
     Half,
+    /// As `Gone`, and in an order the disks chose. On a copy's disk, new directories stay and new files do not;
+    /// removed files stay removed and removed directories come back empty. In a working copy's state in the store, a
+    /// removal its directory was not flushed and fenced after is undone.
+    Reordered,
 }
 
-pub const UNFLUSHED: &[Unflushed] = &[Unflushed::Gone, Unflushed::Empty, Unflushed::Half];
+pub const UNFLUSHED: &[Unflushed] = &[Unflushed::Gone, Unflushed::Empty, Unflushed::Half, Unflushed::Reordered];
+
+/// The disk of a path under the cut: a copy's, or the store's.
+fn disk_of(root: &Path, path: &Path) -> &'static str {
+    let plain = |p: &Path| PathBuf::from(p.to_string_lossy().trim_start_matches("/private"));
+    let on_copy = plain(path).strip_prefix(plain(root)).is_ok_and(|rel| rel.starts_with("copies"));
+    if on_copy { "copies" } else { "store" }
+}
 
 struct FileNow {
     key: String,
@@ -68,23 +83,25 @@ struct Durable {
     entries: HashMap<String, HashMap<String, String>>,
 }
 
-fn durable(journal: &Path) -> Durable {
-    let (mut out, mut contents, mut entries) = (Durable::default(), vec![], vec![]);
+fn durable(journal: &Path, root: &Path) -> Durable {
+    let mut out = Durable::default();
+    let (mut contents, mut entries): (HashMap<_, Vec<_>>, HashMap<_, Vec<_>>) = Default::default();
     for line in std::fs::read_to_string(journal).unwrap_or_default().lines() {
         let mut fields = line.split('\t').map(str::to_string);
-        let (tag, _path) = (fields.next().unwrap(), fields.next().unwrap());
+        let (tag, path) = (fields.next().unwrap(), fields.next().unwrap());
+        let disk = disk_of(root, Path::new(&path));
         match tag.as_str() {
-            "file" => contents.extend(fields.next()),
+            "file" => contents.entry(disk).or_default().extend(fields.next()),
             "dir" => {
                 let Some(dir) = fields.next() else { continue };
                 let entry = |e: String| e.rsplit_once('=').map(|(name, key)| (name.to_string(), key.to_string()));
-                entries.push((dir, fields.filter_map(entry).collect()));
+                entries.entry(disk).or_default().push((dir, fields.filter_map(entry).collect()));
             }
             // Content that reaches the disk before anything later is there wherever a later name is.
-            "order" => out.contents.extend(contents.drain(..)),
+            "order" => out.contents.extend(contents.entry(disk).or_default().drain(..)),
             "barrier" => {
-                out.contents.extend(contents.drain(..));
-                out.entries.extend(entries.drain(..));
+                out.contents.extend(contents.entry(disk).or_default().drain(..));
+                out.entries.extend(entries.entry(disk).or_default().drain(..));
             }
             other => panic!("unknown journal entry {other}"),
         }
@@ -101,9 +118,11 @@ fn flushed_by_others(path: &Path) -> bool {
 }
 
 /// Takes from `root` everything written since `before` that the journal does not show as durable. A removal sticks,
-/// flushed or not: the worst case for anything that relied on the file.
+/// flushed or not, the worst case for anything that relied on the file, except as `Reordered` says.
 pub fn power_cut(root: &Path, before: &Tree, journal: &Path, unflushed: Unflushed) {
-    let durable = durable(journal);
+    let durable = durable(journal, root);
+    let lost_names = matches!(unflushed, Unflushed::Gone | Unflushed::Reordered);
+    let on_copy = |path: &Path| unflushed == Unflushed::Reordered && disk_of(root, &root.join(path)) == "copies";
     let after = tree_under(root);
     let parent = |p: &Path| p.parent().map(Path::to_path_buf).unwrap_or_default();
     let named = |path: &Path, key: &str| {
@@ -128,7 +147,7 @@ pub fn power_cut(root: &Path, before: &Tree, journal: &Path, unflushed: Unflushe
             continue;
         }
         let same_file = was.is_some_and(|was| was.key == now.key);
-        if unflushed == Unflushed::Gone && !same_file && !(named(path, &now.key) && dir_stays(&parent(path))) {
+        if lost_names && !same_file && !(named(path, &now.key) && (on_copy(path) || dir_stays(&parent(path)))) {
             let moved_from = old_names.get(now.key.as_str()).filter(|from| !after.files.contains_key(**from));
             if let Some(from) = moved_from {
                 std::fs::create_dir_all(root.join(from).parent().unwrap()).unwrap();
@@ -153,11 +172,30 @@ pub fn power_cut(root: &Path, before: &Tree, journal: &Path, unflushed: Unflushe
         std::fs::write(&left, &now.bytes[..kept]).unwrap();
         std::fs::rename(&left, &file).unwrap();
     }
-    if unflushed == Unflushed::Gone {
-        let gone: BTreeSet<&PathBuf> = after.dirs.keys().filter(|dir| !dir_stays(dir)).collect();
+    if lost_names {
+        let gone: BTreeSet<&PathBuf> = after.dirs.keys().filter(|dir| !on_copy(dir) && !dir_stays(dir)).collect();
         for dir in gone.into_iter().rev() {
             if root.join(dir).exists() {
                 std::fs::remove_dir_all(root.join(dir)).unwrap();
+            }
+        }
+    }
+    if unflushed == Unflushed::Reordered {
+        for dir in before.dirs.keys().filter(|dir| !after.dirs.contains_key(*dir) && on_copy(dir)) {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let in_state = |path: &Path| {
+            let mut parts = path.components().map(|part| part.as_os_str().to_string_lossy().into_owned());
+            parts.any(|part| part == "wc") && !on_copy(path)
+        };
+        for (path, was) in before.files.iter().filter(|(path, _)| !after.files.contains_key(*path) && in_state(path)) {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let dir_key = before.dirs.get(&parent(path));
+            let removed_for_good = dir_key
+                .and_then(|key| durable.entries.get(key))
+                .is_some_and(|entries| !entries.contains_key(name.as_ref()));
+            if !removed_for_good && root.join(parent(path)).is_dir() {
+                std::fs::write(root.join(path), &was.bytes).unwrap();
             }
         }
     }
