@@ -392,7 +392,9 @@ impl World {
                 let rewritten = moved.iter().any(|path| path == name || path.starts_with(&format!("{name}/")));
                 assert!(
                     before.get(name) == after.get(name) || rewritten,
-                    "w{n}: {name} moved though nothing was behind"
+                    "w{n}: {name} moved though nothing was behind: {:?} is now {:?}",
+                    before.get(name),
+                    after.get(name)
                 );
             }
             assert_eq!(self.change(&format!("w{n}")), change, "w{n}: the change moved though nothing was behind");
