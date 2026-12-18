@@ -249,8 +249,8 @@ fn maintenance_packs_loose_objects_and_loses_nothing() {
 
 #[test]
 fn a_lost_backend_metadata_table_is_rebuilt_from_the_commits() {
-    // A power cut can lose jj's newest metadata table file even where its head marker survived; the store must still
-    // read every commit, with its change id, from the git commits themselves.
+    // With jj's newest metadata table file gone and its head marker still there, the store must still read every
+    // commit, with its change id, from the git commits themselves.
     let env = Env::new(BackendKind::Git);
     let p = prov("a");
     let wc = env.wc_path("w");
@@ -281,7 +281,7 @@ fn table_parent(file: &std::path::Path) -> Option<String> {
 
 #[test]
 fn a_metadata_table_whose_older_file_was_lost_is_rebuilt_from_the_commits() {
-    // A power cut can keep the newest table file of a chain and lose an older one it names.
+    // The newest table file of a chain is there, and an older one it names is gone.
     let env = Env::new(BackendKind::Git);
     let p = prov("a");
     let extra = env.store.root().join("repo/store/extra");

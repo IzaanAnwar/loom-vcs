@@ -36,7 +36,8 @@ const SNAPSHOT_POINTS: &[&str] = &[
 ];
 
 /// Kill points while a moved change's files are written into the working copy.
-const CHECKOUT_POINTS: &[&str] = &["wc.check_out.before", "wc.check_out.after"];
+const CHECKOUT_POINTS: &[&str] =
+    &["wc.check_out.before", "wc.check_out.after", "wc.place.before", "wc.placed", "wc.finish.before", "wc.updated"];
 
 /// Kill points of a transaction that touches no working copy (a rebase).
 const TRANSACTION_POINTS: &[&str] = &[
@@ -190,17 +191,23 @@ fn checkout_crash(kind: BackendKind, point: &str, cut: Cut) {
     let env = Env::new(kind);
     let p = prov("a");
     let root = env.store.root_commit_id();
-    let base = env.store.write_change(&Rev::Commit(&root), &[("t.txt", Some(b"t0\n"))], "trunk", &p).unwrap();
+    let base = env
+        .store
+        .write_change(&Rev::Commit(&root), &[("t.txt", Some(b"t0\n")), ("gone.txt", Some(b"g\n"))], "trunk", &p)
+        .unwrap();
     let wc = env.wc_path("w");
     env.store.add_working_copy("w", &wc, Some(&Rev::Commit(&base.commit_id)), &p).unwrap();
     write(&wc, "mine.txt", "saved\n");
     env.store.snapshot("w", &wc, &p).unwrap();
-    let trunk =
-        env.store.write_change(&Rev::Commit(&base.commit_id), &[("t.txt", Some(b"t1\n"))], "moves", &p).unwrap();
+    let trunk = env
+        .store
+        .write_change(&Rev::Commit(&base.commit_id), &[("t.txt", Some(b"t1\n")), ("gone.txt", None)], "moves", &p)
+        .unwrap();
     env.store.rebase(&Rev::WorkingCopy("w"), &Rev::Commit(&trunk.commit_id), &p).unwrap();
     write(&wc, "unsaved.txt", "typed\n");
 
-    crash_child(kind, env.store.root(), &wc, point, cut, &["update"]);
+    // The cut takes in the copy and the update's stage beside it as well as the store.
+    crash_child_in(env.dir.path(), kind, env.store.root(), &wc, point, cut, &["update"]);
 
     let what = format!("{point} {cut:?}");
     let store = env.reopen();
@@ -213,6 +220,8 @@ fn checkout_crash(kind: BackendKind, point: &str, cut: Cut) {
             "{what}: {path} saved"
         );
     }
+    assert_eq!(file(&wc, "gone.txt"), None, "{what}: gone.txt on disk");
+    assert_eq!(store.read_file(&Rev::WorkingCopy("w"), "gone.txt").unwrap(), None, "{what}: gone.txt saved");
     assert_eq!(store.op_heads().unwrap().len(), 1, "{what}");
     if kind == BackendKind::Git {
         assert_consistent(&store, &what);
@@ -307,6 +316,35 @@ both_backends!(a_crash_while_files_are_updated_loses_nothing, |kind| {
         checkout_crash(kind, point, *cut)
     });
 });
+
+#[test]
+fn a_file_an_update_took_away_stays_away_once_a_later_save_is_durable() {
+    each(UNFLUSHED, |&&left| {
+        let env = Env::new(BackendKind::Git);
+        let p = prov("a");
+        let root = env.store.root_commit_id();
+        let files: &[(&str, Option<&[u8]>)] = &[("t.txt", Some(b"t0\n")), ("gone.txt", Some(b"g\n"))];
+        let base = env.store.write_change(&Rev::Commit(&root), files, "trunk", &p).unwrap();
+        let wc = env.wc_path("w");
+        env.store.add_working_copy("w", &wc, Some(&Rev::Commit(&base.commit_id)), &p).unwrap();
+        let moves: &[(&str, Option<&[u8]>)] = &[("gone.txt", None)];
+        let trunk = env.store.write_change(&Rev::Commit(&base.commit_id), moves, "moves", &p).unwrap();
+        env.store.rebase(&Rev::WorkingCopy("w"), &Rev::Commit(&trunk.commit_id), &p).unwrap();
+
+        // An update ends; a later save makes everything before it durable, then the power goes.
+        let cut_root = env.dir.path();
+        let (before, journal) = (tree_under(cut_root), cut_root.with_extension("flush-journal"));
+        run_killed(BackendKind::Git, env.store.root(), &wc, "wc.updated", &["update"], &journal);
+        let later = ["write-snapshot", "later.txt", "l\n"];
+        run_killed(BackendKind::Git, env.store.root(), &wc, "tx.publish.after", &later, &journal);
+        power_cut(cut_root, &before, &journal, left);
+
+        let store = env.reopen();
+        store.update("w", &wc, &p).unwrap();
+        assert_eq!(file(&wc, "gone.txt"), None, "{left:?}");
+        assert_eq!(store.read_file(&Rev::WorkingCopy("w"), "gone.txt").unwrap(), None, "{left:?}");
+    });
+}
 
 #[test]
 fn a_crash_at_any_point_of_a_rebase_leaves_a_consistent_store() {
@@ -731,7 +769,7 @@ fn the_power_cut_model_undoes_what_was_not_made_durable() {
         for left in UNFLUSHED {
             let root = dir.path().join(format!("{left:?}"));
             create_dir_all(root.join("d")).unwrap();
-            for name in ["kept", "changed", "grown", "removed", "replaced"] {
+            for name in ["kept", "changed", "grown", "removed", "replaced", "renamed"] {
                 write(root.join("d").join(name), "old.").unwrap();
             }
             let (before, journal) = (tree_under(&root), root.with_extension("journal"));
@@ -763,6 +801,13 @@ fn the_power_cut_model_undoes_what_was_not_made_durable() {
             assert_eq!(read("d/n1/n2/f").as_deref(), Some("new."), "{left:?}: every directory above was flushed");
             let lost = if *left == Unflushed::Gone { None } else { Some("new.") };
             assert_eq!(read("d/m1/m2/f").as_deref(), lost, "{left:?}: the entry of m2 in m1 was not");
+            let (old_name, new_name) =
+                if *left == Unflushed::Gone { (Some("old."), None) } else { (None, Some("old.")) };
+            assert_eq!(
+                (read("d/renamed").as_deref(), read("d/elsewhere").as_deref()),
+                (old_name, new_name),
+                "{left:?}"
+            );
         }
         return;
     }
@@ -791,6 +836,7 @@ fn the_power_cut_model_undoes_what_was_not_made_durable() {
     dir("");
     journal_flush(Flushed::Barrier, &d);
     write(d.join("unflushed"), "new.").unwrap();
+    rename(d.join("renamed"), d.join("elsewhere")).unwrap();
     write(d.join("other"), "new.").unwrap();
     rename(d.join("other"), d.join("replaced")).unwrap();
     std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(d.join("grown")).unwrap(), b"new.")
