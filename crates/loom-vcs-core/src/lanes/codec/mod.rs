@@ -59,6 +59,7 @@ pub fn decode_lane(bytes: &[u8]) -> Result<Lane> {
 pub fn encode_retired(retired: &Retired) -> Vec<u8> {
     let mut w = header();
     put_gen(&mut w, &retired.generation);
+    w.u64(retired.slot.0);
     w.bytes(retired.change.as_bytes()).fixed(&retired.boot.0).u8(u8::from(retired.unlinking));
     w.bytes(retired.last_capture.as_bytes());
     w.finish()
@@ -67,6 +68,7 @@ pub fn encode_retired(retired: &Retired) -> Vec<u8> {
 pub fn decode_retired(bytes: &[u8]) -> Result<Retired> {
     let mut r = open(bytes, "a retired generation")?;
     let generation = get_gen(&mut r)?;
+    let slot = GenId(r.u64()?);
     let change = ChangeId::new(r.bytes()?)?;
     let boot = BootId(r.fixed()?);
     let unlinking = match r.u8()? {
@@ -76,7 +78,7 @@ pub fn decode_retired(bytes: &[u8]) -> Result<Retired> {
     };
     let last_capture = TreeId::new(r.bytes()?)?;
     r.end()?;
-    Ok(Retired { generation, change, boot, unlinking, last_capture })
+    Ok(Retired { generation, slot, change, boot, unlinking, last_capture })
 }
 
 pub fn encode_binding(binding: &Binding) -> Vec<u8> {

@@ -1,0 +1,204 @@
+//! The memory backend's state, and what the outside world can do to it (see `Outside`): write into a generation through its name or
+//! through a held directory, take a copy's name, plant an entry in loom's area, hold a generation, and reboot.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use super::trees::tree_of;
+use crate::lanes::backend::{HeldBy, Holder};
+use crate::lanes::history::{FileBytes, Trees};
+use crate::lanes::ids::{BootId, GenId, TreeId};
+use crate::lanes::lane::{BackendKind, Binding};
+use crate::{Error, Result};
+
+/// The memory backend's format version in bindings.
+const BINDING_VERSION: u16 = 1;
+
+/// What occupies a place: one of loom's generations by identity, or something loom did not make.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Entry {
+    Generation(u64),
+    Foreign(u64),
+}
+
+impl Entry {
+    pub(super) fn binding(self) -> Binding {
+        match self {
+            Entry::Generation(identity) | Entry::Foreign(identity) => binding(identity),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Area {
+    pub name: Option<Entry>,
+    pub slots: BTreeMap<GenId, Entry>,
+    pub reclaim: BTreeMap<GenId, Entry>,
+    /// The build log: each build's number and the identity it was made with.
+    pub log: BTreeMap<GenId, u64>,
+}
+
+/// A generation, or an entry loom did not make: a base tree that is never enumerated, and what was written over it.
+pub(super) struct Generation {
+    pub base: TreeId,
+    /// Paths written (`Some`) or deleted (`None`) since the generation was built.
+    pub files: BTreeMap<String, Option<FileBytes>>,
+    pub holders: Vec<Holder>,
+}
+
+/// Generations in memory, and every copy's area.
+pub(super) struct State {
+    pub(super) boot: BootId,
+    pub(super) areas: BTreeMap<u64, Area>,
+    pub(super) generations: BTreeMap<u64, Generation>,
+    pub(super) next_identity: u64,
+    pub(super) ignored: Vec<String>,
+    pub(super) caches: Vec<String>,
+    pub(super) locked: Rc<RefCell<BTreeSet<u64>>>,
+}
+
+impl State {
+    pub fn new(boot: BootId) -> Self {
+        Self {
+            boot,
+            areas: BTreeMap::new(),
+            generations: BTreeMap::new(),
+            next_identity: 1,
+            ignored: vec![],
+            caches: vec![],
+            locked: Rc::default(),
+        }
+    }
+
+    /// Paths under `prefix` are ignored: carried to new generations, never put in the change's tree.
+    pub fn ignore(&mut self, prefix: &str) {
+        self.ignored.push(prefix.into());
+    }
+
+    /// Paths under `prefix` are a declared cache: ignored, and freed from retired generations at once.
+    pub fn cache(&mut self, prefix: &str) {
+        self.caches.push(prefix.into());
+    }
+
+    /// The generation at a copy's name, as a binding, if one of loom's is there.
+    pub fn at_name(&self, place: &Binding) -> Result<Option<Binding>> {
+        Ok(match self.area_of(place)?.name {
+            Some(Entry::Generation(identity)) => Some(binding(identity)),
+            _ => None,
+        })
+    }
+
+    /// What a reader of the copy's name sees at `path`.
+    pub fn read_at_name(&self, trees: &dyn Trees, place: &Binding, path: &str) -> Result<Option<FileBytes>> {
+        match self.at_name(place)? {
+            Some(at) => self.read(trees, &at, path),
+            None => Ok(None),
+        }
+    }
+
+    /// What a reader holding `generation` sees at `path`, wherever the generation now is.
+    pub fn read(&self, trees: &dyn Trees, generation: &Binding, path: &str) -> Result<Option<FileBytes>> {
+        let generation = self.generation(generation)?;
+        match generation.files.get(path) {
+            Some(written) => Ok(written.clone()),
+            None => trees.file(&generation.base, path),
+        }
+    }
+
+    /// A writer writing into whatever is at the copy's name.
+    pub fn write_at_name(&mut self, place: &Binding, path: &str, bytes: Option<&[u8]>) -> Result<()> {
+        let at = self.at_name(place)?.ok_or_else(|| Error::NotFound("no generation at the name".into()))?;
+        self.write(&at, path, bytes)
+    }
+
+    /// A writer writing into a generation it holds, wherever that generation now is.
+    pub fn write(&mut self, generation: &Binding, path: &str, bytes: Option<&[u8]>) -> Result<()> {
+        let generation = self.generation_mut(generation)?;
+        generation.files.insert(path.into(), bytes.map(Into::into));
+        Ok(())
+    }
+
+    /// Another process moves the copy away and puts its own entry, holding `files`, at the name.
+    pub fn take_name(&mut self, place: &Binding, files: &[(&str, &[u8])]) -> Result<()> {
+        let identity = self.foreign_entry(files);
+        self.area_of_mut(place)?.name = Some(Entry::Foreign(identity));
+        Ok(())
+    }
+
+    /// Another process makes an entry holding `files` at a slot path, such as one it held before the slot was
+    /// reclaimed. Nothing happens if the path is taken.
+    pub fn plant_slot(&mut self, place: &Binding, generation: GenId, files: &[(&str, &[u8])]) -> Result<()> {
+        let identity = self.foreign_entry(files);
+        self.area_of_mut(place)?.slots.entry(generation).or_insert(Entry::Foreign(identity));
+        Ok(())
+    }
+
+    fn foreign_entry(&mut self, files: &[(&str, &[u8])]) -> u64 {
+        let identity = self.new_identity();
+        let files = files.iter().map(|(path, bytes)| (path.to_string(), Some(FileBytes::from(*bytes)))).collect();
+        self.generations.insert(identity, Generation { base: tree_of(None), files, holders: vec![] });
+        identity
+    }
+
+    pub fn hold(&mut self, generation: &Binding, how: HeldBy) -> Result<()> {
+        let holder = Holder { pid: 1, command: "writer".into(), how };
+        self.generation_mut(generation)?.holders.push(holder);
+        Ok(())
+    }
+
+    pub fn release(&mut self, generation: &Binding) -> Result<()> {
+        self.generation_mut(generation)?.holders.clear();
+        Ok(())
+    }
+
+    /// A reboot: every process ends, so only mounts still hold generations.
+    pub fn reboot(&mut self, boot: BootId) {
+        self.boot = boot;
+        for generation in self.generations.values_mut() {
+            generation.holders.retain(|h| h.how == HeldBy::Mount);
+        }
+    }
+
+    pub(super) fn new_identity(&mut self) -> u64 {
+        let identity = self.next_identity;
+        self.next_identity += 1;
+        identity
+    }
+
+    pub(super) fn area_of(&self, place: &Binding) -> Result<&Area> {
+        self.areas.get(&number_of(place)?).ok_or_else(|| Error::NotFound(format!("area of {place:?}")))
+    }
+
+    pub(super) fn area_of_mut(&mut self, place: &Binding) -> Result<&mut Area> {
+        self.areas.get_mut(&number_of(place)?).ok_or_else(|| Error::NotFound(format!("area of {place:?}")))
+    }
+
+    pub(super) fn generation(&self, generation: &Binding) -> Result<&Generation> {
+        let identity = number_of(generation)?;
+        self.generations.get(&identity).ok_or_else(|| Error::NotFound(format!("generation {identity}")))
+    }
+
+    pub(super) fn generation_mut(&mut self, generation: &Binding) -> Result<&mut Generation> {
+        let identity = number_of(generation)?;
+        self.generations.get_mut(&identity).ok_or_else(|| Error::NotFound(format!("generation {identity}")))
+    }
+
+    /// Whether a path is ignored or a declared cache, and so never part of the change's tree.
+    pub(super) fn is_ignored(&self, path: &str) -> bool {
+        self.ignored.iter().chain(&self.caches).any(|prefix| path.starts_with(prefix.as_str()))
+    }
+}
+
+pub(super) fn binding(number: u64) -> Binding {
+    Binding { backend: BackendKind::Memory, version: BINDING_VERSION, bytes: number.to_be_bytes().into() }
+}
+
+pub(super) fn number_of(binding: &Binding) -> Result<u64> {
+    let bytes: [u8; 8] = match (binding.backend, binding.version) {
+        (BackendKind::Memory, BINDING_VERSION) => binding.bytes.as_ref().try_into().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| Error::Refused(format!("{binding:?} is not a memory binding")))?;
+    Ok(u64::from_be_bytes(bytes))
+}

@@ -60,6 +60,81 @@ pub fn entries(store: &dyn NodeStore, root: Root) -> Result<Vec<Entry>> {
     Ok(out)
 }
 
+/// The map holding `entries`, built in one pass: no node is written that the result does not use. A key given twice
+/// is refused.
+pub fn from_entries(store: &mut dyn NodeStore, mut entries: Vec<Entry>) -> Result<Root> {
+    entries.sort();
+    if let Some(pair) = entries.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(crate::Error::Refused(format!("key {:?} given twice", pair[0].0)));
+    }
+    if entries.is_empty() { Ok(None) } else { Ok(Some(build(store, entries, 0)?)) }
+}
+
+/// A key whose value differs between two maps: the value in the first, and in the second.
+pub type Change = (Box<[u8]>, Option<Box<[u8]>>, Option<Box<[u8]>>);
+
+/// Every key whose value differs between `a` and `b`. Equal maps share equal subtrees, which are skipped without being
+/// read, so the cost follows the differences, not the size of the maps.
+pub fn diff(store: &dyn NodeStore, a: Root, b: Root) -> Result<Vec<Change>> {
+    let mut out = vec![];
+    diff_at(store, a, b, 0, &mut out)?;
+    Ok(out)
+}
+
+fn diff_at(store: &dyn NodeStore, a: Root, b: Root, depth: usize, out: &mut Vec<Change>) -> Result<()> {
+    if a == b {
+        return Ok(());
+    }
+    let (na, nb) =
+        (a.map(|id| load_at(store, &id, depth)).transpose()?, b.map(|id| load_at(store, &id, depth)).transpose()?);
+    if let (Some(Node::Branch { children: ca, .. }), Some(Node::Branch { children: cb, .. })) = (&na, &nb) {
+        let child = |children: &[(u8, NodeId)], n: u8| children.iter().find(|(c, _)| *c == n).map(|(_, id)| *id);
+        for n in 0..16u8 {
+            diff_at(store, child(ca, n), child(cb, n), depth + 1, out)?;
+        }
+        return Ok(());
+    }
+    let (mut ea, mut eb) = (vec![], vec![]);
+    for (node, entries) in [(na, &mut ea), (nb, &mut eb)] {
+        if let Some(node) = node {
+            collect_node(store, node, entries)?;
+        }
+    }
+    ea.sort();
+    eb.sort();
+    merge_changes(ea, eb, out);
+    Ok(())
+}
+
+/// The changes between two key-sorted entry lists.
+fn merge_changes(a: Vec<Entry>, b: Vec<Entry>, out: &mut Vec<Change>) {
+    let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
+    loop {
+        let order = match (a.peek(), b.peek()) {
+            (None, None) => return,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) => x.0.cmp(&y.0),
+        };
+        match order {
+            std::cmp::Ordering::Less => {
+                let (k, v) = a.next().expect("peeked");
+                out.push((k, Some(v), None));
+            }
+            std::cmp::Ordering::Greater => {
+                let (k, v) = b.next().expect("peeked");
+                out.push((k, None, Some(v)));
+            }
+            std::cmp::Ordering::Equal => {
+                let ((k, va), (_, vb)) = (a.next().expect("peeked"), b.next().expect("peeked"));
+                if va != vb {
+                    out.push((k, Some(va), Some(vb)));
+                }
+            }
+        }
+    }
+}
+
 /// The number of entries.
 pub fn len(store: &dyn NodeStore, root: Root) -> Result<u64> {
     Ok(match root {

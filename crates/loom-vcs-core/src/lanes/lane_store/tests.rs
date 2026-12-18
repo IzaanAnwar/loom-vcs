@@ -23,6 +23,7 @@ fn retired(generation: u64) -> Retired {
     let seen = TreeId::new(&[2; 20]).unwrap();
     Retired {
         generation: Gen { id: GenId(generation), binding: binding(generation), seen: seen.clone() },
+        slot: GenId(generation + 1),
         change: ChangeId::new(&[1; 16]).unwrap(),
         boot: BootId([3; 16]),
         unlinking: false,

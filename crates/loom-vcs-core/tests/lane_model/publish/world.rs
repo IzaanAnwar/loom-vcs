@@ -38,12 +38,19 @@ pub struct Lane {
     pub state: LaneState,
     pub live: Option<Recorded>,
     pub pending: Option<Pending>,
-    pub retired: BTreeMap<Num, u8>,
+    pub retired: BTreeMap<Num, RetiredAt>,
     /// The change's tracked file.
     pub tree: u8,
     pub obstruction: Option<Obstruction>,
     pub build_log: BTreeSet<Num>,
     pub foreign_found: BTreeSet<Place>,
+}
+
+/// A retired generation: its tracked file as last read, and the slot it is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RetiredAt {
+    pub seen: u8,
+    pub slot: Num,
 }
 
 /// One generation's tracked file.
@@ -113,17 +120,17 @@ pub struct World {
 }
 
 impl World {
-    /// Every generation a lane names: live, pending, or retired.
-    pub fn named(&self, with_pending_next: bool) -> BTreeSet<Num> {
-        let mut named: BTreeSet<Num> = self.lane.retired.keys().copied().collect();
-        named.extend(self.lane.live.map(|(g, _)| g));
+    /// The slots the lane names: each retired generation's, and the one a pending publish builds in or archives into.
+    pub fn named_slots(&self, with_pending_build: bool) -> BTreeSet<Num> {
+        let mut slots: BTreeSet<Num> = self.lane.retired.values().map(|r| r.slot).collect();
         if let Some(p) = &self.lane.pending {
-            named.extend(p.prior.map(|(g, _)| g));
-            if with_pending_next {
-                named.extend(p.next.map(|(g, _)| g));
+            match p.kind {
+                PendingKind::Archive => slots.extend(p.prior.map(|(g, _)| g)),
+                _ if with_pending_build => slots.extend(p.next.map(|(g, _)| g)),
+                _ => {}
             }
         }
-        named
+        slots
     }
 
     pub fn foreign_at_home(&self) -> bool {

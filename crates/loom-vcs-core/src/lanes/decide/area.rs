@@ -46,11 +46,20 @@ pub enum Disposition {
     Foreign,
 }
 
-/// The disposition of an entry. `named` holds every generation a lane names: live, pending or retired.
-pub fn disposition(entry: AreaEntry, named: &BTreeSet<GenId>) -> Disposition {
+/// What a copy's lane names in its area.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Named {
+    /// Slots in use: each retired generation's slot, and the slot a pending publish builds in or archives into.
+    pub slots: BTreeSet<GenId>,
+    /// Retired generations, whose reclaim may have moved them to `reclaim/<generation>`.
+    pub retired: BTreeSet<GenId>,
+}
+
+/// The disposition of an entry.
+pub fn disposition(entry: AreaEntry, named: &Named) -> Disposition {
     match entry {
-        AreaEntry::Slot { generation, logged } => slot_disposition(generation, logged, named),
-        AreaEntry::Reclaim(generation) if named.contains(&generation) => Disposition::Keep,
+        AreaEntry::Slot { generation, logged } => slot_disposition(generation, logged, &named.slots),
+        AreaEntry::Reclaim(generation) if named.retired.contains(&generation) => Disposition::Keep,
         AreaEntry::Reclaim(_) | AreaEntry::Unknown => Disposition::Foreign,
         AreaEntry::Own => Disposition::Keep,
     }
@@ -69,8 +78,9 @@ fn slot_disposition(generation: GenId, logged: Logged, named: &BTreeSet<GenId>) 
 mod tests {
     use super::*;
 
-    fn named(ids: &[u64]) -> BTreeSet<GenId> {
-        ids.iter().map(|n| GenId(*n)).collect()
+    fn named(ids: &[u64]) -> Named {
+        let ids: BTreeSet<GenId> = ids.iter().map(|n| GenId(*n)).collect();
+        Named { slots: ids.clone(), retired: ids }
     }
 
     #[test]
