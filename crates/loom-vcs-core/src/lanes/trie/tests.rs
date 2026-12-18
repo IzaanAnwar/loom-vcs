@@ -96,3 +96,36 @@ fn a_corrupt_branch_is_refused_not_followed() {
     let id = store.put(tiny).unwrap();
     assert!(get(&store, Some(id), b"k").is_err());
 }
+
+#[test]
+fn a_map_built_at_once_equals_one_built_entry_by_entry() {
+    let mut store = MemoryNodes::default();
+    let model: BTreeMap<Vec<u8>, Vec<u8>> = (0..300u64).map(|n| (key(n), vec![n as u8])).collect();
+    let entries = model.iter().map(|(k, v)| (k.clone().into(), v.clone().into())).collect();
+    assert_eq!(from_entries(&mut store, entries).unwrap(), built_fresh(&mut store, &model));
+    assert_eq!(from_entries(&mut store, vec![]).unwrap(), None);
+}
+
+#[test]
+fn diff_names_exactly_the_keys_that_differ() {
+    let mut store = MemoryNodes::default();
+    let mut a = None;
+    for n in 0..500 {
+        a = Some(insert(&mut store, a, &key(n), b"same").unwrap());
+    }
+    let mut b = remove(&mut store, a, &key(7)).unwrap();
+    b = Some(insert(&mut store, b, &key(8), b"changed").unwrap());
+    b = Some(insert(&mut store, b, &key(900), b"new").unwrap());
+    let mut changes = diff(&store, a, b).unwrap();
+    changes.sort();
+    let expected: Vec<Change> = vec![
+        (key(7).into(), Some(b"same".as_slice().into()), None),
+        (key(8).into(), Some(b"same".as_slice().into()), Some(b"changed".as_slice().into())),
+        (key(900).into(), None, Some(b"new".as_slice().into())),
+    ];
+    let mut expected = expected;
+    expected.sort();
+    assert_eq!(changes, expected);
+    assert!(diff(&store, a, a).unwrap().is_empty());
+    assert_eq!(diff(&store, None, b).unwrap().len(), 500, "every key of a map differs from the empty map");
+}

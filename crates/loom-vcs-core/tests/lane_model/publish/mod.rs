@@ -5,7 +5,9 @@
 //! Properties:
 //! - `honest`: a live generation at the name holds what its lane says it holds, unless the writer changed it (I2).
 //! - `foreign kept`: nothing loom did not make is ever removed (I7).
-//! - `no leak`: once the process is done, every generation in loom's area is named by the lane, so it will be freed.
+//! - `no leak`: once the process is done, every generation in loom's area is in a slot the lane names, so it will be
+//!   freed.
+//! - `retired in place`: once the process is done, every retired generation is in the slot its entry records.
 //! - examples the checker must find, so the properties are not met by never reaching the cases: a fault the copy
 //!   recovers from, and an obstruction.
 //! - `settles`: once the process is done, the copy is live at its name with the change's tree, archived, or obstructed
@@ -181,6 +183,7 @@ impl Model for PublishModel {
             Property::always("foreign kept", |_, w: &World| !w.foreign_removed),
             Property::always("settles", |_, w: &World| !is_done(w) || settled(w)),
             Property::always("no leak", |_, w: &World| !is_done(w) || !leaks(w)),
+            Property::always("retired in place", |_, w: &World| !is_done(w) || retired_in_place(w)),
             Property::sometimes("recovers from a fault", |_, w: &World| {
                 w.faults_left == 0 && is_done(w) && settled(w) && w.lane.obstruction.is_none()
             }),
@@ -238,13 +241,19 @@ fn is_done(w: &World) -> bool {
     w.process.is_none() && (w.lane.obstruction.is_some() || w.queue.is_empty())
 }
 
-/// Whether a generation of loom's is left in its area with no lane naming it, so no reclaim would ever free it.
+/// Whether a generation of loom's is left in a slot its lane does not name, so no reclaim would ever free it.
 fn leaks(w: &World) -> bool {
-    let named = w.named(true);
-    w.names.now().into_iter().any(|(place, entry)| match entry {
-        Entry::Gen(g) => place != Place::Name && place != Place::Away && !named.contains(&g),
-        Entry::Foreign(_) => false,
+    let named = w.named_slots(true);
+    w.names.now().into_iter().any(|(place, entry)| match (place, entry) {
+        (Place::Slot(n), Entry::Gen(_)) => !named.contains(&n),
+        (Place::Name | Place::Away, _) | (_, Entry::Foreign(_)) => false,
+        (_, Entry::Gen(_)) => true,
     })
+}
+
+/// Whether every retired generation is in the slot its entry records, where a reclaim looks for it.
+fn retired_in_place(w: &World) -> bool {
+    w.lane.retired.iter().all(|(g, r)| w.names.at(Place::Slot(r.slot)) == Some(Entry::Gen(*g)))
 }
 
 /// A process that took the copy's name excuses only what is at the name: an open after it refuses the copy and names

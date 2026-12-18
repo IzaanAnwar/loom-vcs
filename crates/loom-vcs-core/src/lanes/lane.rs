@@ -87,6 +87,9 @@ impl Pending {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Retired {
     pub generation: Gen,
+    /// The slot it is in: the slot of the generation that replaced it at the name, or its own after an archive or a
+    /// publish that did not happen.
+    pub slot: GenId,
     /// The change the copy followed when this generation retired; late writes into it are carried there.
     pub change: ChangeId,
     /// The boot current when it retired, never the boot it was built in: a process of this boot may still hold it.

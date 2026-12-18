@@ -37,4 +37,8 @@ pub enum Obstruction {
     PendingPublish,
     /// The copy is not active: it is being made, or it is archived.
     NotActive,
+    /// The copy's change has several visible commits, from a fetch of rewritten history; a person picks one.
+    ChangeDivergent,
+    /// The copy's change has no visible commit: it was abandoned.
+    ChangeGone,
 }

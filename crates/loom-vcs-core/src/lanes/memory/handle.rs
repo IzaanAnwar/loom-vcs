@@ -1,0 +1,187 @@
+//! The memory backend as loom uses it, and the outside world acting on the same state while loom runs: writers,
+//! processes that take a copy's name or plant entries in its area, holders, reboots.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use super::world::State;
+use crate::Result;
+use crate::lanes::backend::{AreaItem, CopyBackend, CopyLock, HeldBy, Holder};
+use crate::lanes::decide::Found;
+use crate::lanes::decide::proof;
+use crate::lanes::decide::reclaim::Here;
+use crate::lanes::decide::recovery::Evidence;
+use crate::lanes::history::{FileBytes, Trees};
+use crate::lanes::ids::{BootId, CopyId, GenId, TreeId};
+use crate::lanes::lane::{Binding, Gen, Pending, Retired};
+
+/// Generations in memory over base trees that are never enumerated, published by swapping entries between places.
+pub struct MemoryBackend {
+    state: Rc<RefCell<State>>,
+}
+
+impl MemoryBackend {
+    pub fn new(boot: BootId) -> Self {
+        Self { state: Rc::new(RefCell::new(State::new(boot))) }
+    }
+
+    /// Paths under `prefix` are ignored: carried to new generations, never put in the change's tree.
+    pub fn ignore(&mut self, prefix: &str) {
+        self.state.borrow_mut().ignore(prefix);
+    }
+
+    /// Paths under `prefix` are a declared cache: ignored, and freed from retired generations before reclaim.
+    pub fn cache(&mut self, prefix: &str) {
+        self.state.borrow_mut().cache(prefix);
+    }
+
+    /// The world outside loom, acting on this backend's state.
+    pub fn outside(&self) -> Outside {
+        Outside { state: self.state.clone() }
+    }
+}
+
+/// Other processes and readers. They act between any two of loom's steps.
+#[derive(Clone)]
+pub struct Outside {
+    state: Rc<RefCell<State>>,
+}
+
+impl Outside {
+    /// The generation at a copy's name, if one of loom's is there.
+    pub fn at_name(&self, place: &Binding) -> Result<Option<Binding>> {
+        self.state.borrow().at_name(place)
+    }
+
+    /// What a reader of the copy's name sees at `path`.
+    pub fn read_at_name(&self, trees: &dyn Trees, place: &Binding, path: &str) -> Result<Option<FileBytes>> {
+        self.state.borrow().read_at_name(trees, place, path)
+    }
+
+    /// What a reader holding `generation` sees at `path`, wherever the generation now is.
+    pub fn read(&self, trees: &dyn Trees, generation: &Binding, path: &str) -> Result<Option<FileBytes>> {
+        self.state.borrow().read(trees, generation, path)
+    }
+
+    /// A writer writing into whatever is at the copy's name.
+    pub fn write_at_name(&self, place: &Binding, path: &str, bytes: Option<&[u8]>) -> Result<()> {
+        self.state.borrow_mut().write_at_name(place, path, bytes)
+    }
+
+    /// A writer writing into a generation it holds, wherever that generation now is.
+    pub fn write(&self, generation: &Binding, path: &str, bytes: Option<&[u8]>) -> Result<()> {
+        self.state.borrow_mut().write(generation, path, bytes)
+    }
+
+    /// Another process moves the copy away and puts its own entry, holding `files`, at the name.
+    pub fn take_name(&self, place: &Binding, files: &[(&str, &[u8])]) -> Result<()> {
+        self.state.borrow_mut().take_name(place, files)
+    }
+
+    /// Another process makes an entry holding `files` at a slot path. Nothing happens if the path is taken.
+    pub fn plant_slot(&self, place: &Binding, generation: GenId, files: &[(&str, &[u8])]) -> Result<()> {
+        self.state.borrow_mut().plant_slot(place, generation, files)
+    }
+
+    pub fn hold(&self, generation: &Binding, how: HeldBy) -> Result<()> {
+        self.state.borrow_mut().hold(generation, how)
+    }
+
+    pub fn release(&self, generation: &Binding) -> Result<()> {
+        self.state.borrow_mut().release(generation)
+    }
+
+    /// A reboot: every process ends, so only mounts still hold generations.
+    pub fn reboot(&self, boot: BootId) {
+        self.state.borrow_mut().reboot(boot);
+    }
+}
+
+impl CopyBackend for MemoryBackend {
+    fn boot(&self) -> Result<BootId> {
+        self.state.borrow().boot()
+    }
+
+    fn place_for(&mut self, copy: CopyId, name: &str) -> Result<Binding> {
+        self.state.borrow_mut().place_for(copy, name)
+    }
+
+    fn lock_copy(&mut self, place: &Binding) -> Result<Box<dyn CopyLock>> {
+        self.state.borrow_mut().lock_copy(place)
+    }
+
+    fn build(
+        &mut self,
+        trees: &mut dyn Trees,
+        place: &Binding,
+        generation: GenId,
+        target: &TreeId,
+        from: Option<&Gen>,
+    ) -> Result<Option<Binding>> {
+        self.state.borrow_mut().build(trees, place, generation, target, from)
+    }
+
+    fn act(&mut self, place: &Binding, pending: &Pending) -> Result<()> {
+        self.state.borrow_mut().act(place, pending)
+    }
+
+    fn swap_back(&mut self, place: &Binding, next: &Gen) -> Result<()> {
+        self.state.borrow_mut().swap_back(place, next)
+    }
+
+    fn rename_back(&mut self, place: &Binding, archived: &Gen) -> Result<()> {
+        self.state.borrow_mut().rename_back(place, archived)
+    }
+
+    fn observe(&mut self, place: &Binding, pending: &Pending) -> Result<Evidence> {
+        self.state.borrow_mut().observe(place, pending)
+    }
+
+    fn observe_name(&mut self, place: &Binding, live: Option<&Gen>) -> Result<Found> {
+        self.state.borrow_mut().observe_name(place, live)
+    }
+
+    fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, deletions: bool) -> Result<TreeId> {
+        self.state.borrow_mut().capture(trees, generation, since, deletions)
+    }
+
+    fn free_caches(&mut self, trees: &dyn Trees, generation: &Gen, tracked: &TreeId) -> Result<()> {
+        self.state.borrow_mut().free_caches(trees, generation, tracked)
+    }
+
+    fn area(&mut self, place: &Binding) -> Result<Vec<AreaItem>> {
+        self.state.borrow_mut().area(place)
+    }
+
+    fn capture_entry(&mut self, trees: &mut dyn Trees, entry: &Binding) -> Result<TreeId> {
+        self.state.borrow_mut().capture_entry(trees, entry)
+    }
+
+    fn remove_build(&mut self, place: &Binding, generation: GenId) -> Result<()> {
+        self.state.borrow_mut().remove_build(place, generation)
+    }
+
+    fn find_retired(&mut self, place: &Binding, retired: &Retired) -> Result<(Here, Here)> {
+        self.state.borrow_mut().find_retired(place, retired)
+    }
+
+    fn move_to_reclaim(&mut self, place: &Binding, retired: &Retired) -> Result<()> {
+        self.state.borrow_mut().move_to_reclaim(place, retired)
+    }
+
+    fn move_back_from_reclaim(&mut self, place: &Binding, retired: &Retired) -> Result<()> {
+        self.state.borrow_mut().move_back_from_reclaim(place, retired)
+    }
+
+    fn holders(&mut self, generation: &Gen) -> Result<Vec<Holder>> {
+        self.state.borrow_mut().holders(generation)
+    }
+
+    fn prove(&mut self, generation: &Gen, retired: &Retired) -> Result<proof::Evidence> {
+        self.state.borrow_mut().prove(generation, retired)
+    }
+
+    fn unlink(&mut self, place: &Binding, generation: &Gen) -> Result<()> {
+        self.state.borrow_mut().unlink(place, generation)
+    }
+}

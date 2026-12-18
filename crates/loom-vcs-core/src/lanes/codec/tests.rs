@@ -38,6 +38,7 @@ fn every_lane_shape_reads_back_as_written() {
 fn retired_and_foreign_records_read_back_as_written() {
     let retired = Retired {
         generation: generation(3),
+        slot: GenId(4),
         change: ChangeId::new(&[1; 16]).unwrap(),
         boot: BootId([8; 16]),
         unlinking: true,

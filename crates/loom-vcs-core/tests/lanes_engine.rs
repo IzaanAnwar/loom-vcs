@@ -1,0 +1,153 @@
+//! The lane engine over the memory backend and history: what a person and a writer in the copy see through create,
+//! update and archive, interrupted runs, foreign entries, reclaim, and a store at scale.
+
+#[path = "lanes_engine/fixture.rs"]
+mod fixture;
+#[path = "lanes_engine/reclaim.rs"]
+mod reclaim;
+#[path = "lanes_engine/recovery.rs"]
+mod recovery;
+#[path = "lanes_engine/scale.rs"]
+mod scale;
+
+use loom_vcs_core::Error;
+use loom_vcs_core::lanes::decide::Obstruction;
+use loom_vcs_core::lanes::engine::{Op, Step};
+use loom_vcs_core::lanes::history::{ChangeTree, History};
+use loom_vcs_core::lanes::lane::LaneState;
+
+use self::fixture::{Store, run_to};
+
+#[test]
+fn a_new_copy_shows_its_change_and_an_update_publishes_where_the_change_moved() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    assert_eq!(store.read(copy, "a.txt").as_deref(), Some("1"));
+
+    store.move_change(&[("a.txt", "2")]);
+    let report = store.lanes().update(copy).unwrap();
+    assert!(report.published && report.obstruction.is_none(), "{report:?}");
+    assert_eq!(store.read(copy, "a.txt").as_deref(), Some("2"));
+    assert_eq!(store.retired(copy).len(), 1, "the replaced generation retires");
+    store.assert_no_leak(copy);
+}
+
+#[test]
+fn edits_in_the_copy_reach_the_change_before_the_copy_moves_on() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    store.write(copy, "b.txt", "mine");
+    store.move_change(&[("a.txt", "2")]);
+
+    store.lanes().update(copy).unwrap();
+    assert_eq!(store.change_file("b.txt").as_deref(), Some("mine"));
+    assert_eq!(store.read(copy, "a.txt").as_deref(), Some("2"));
+    assert_eq!(store.read(copy, "b.txt").as_deref(), Some("mine"));
+}
+
+#[test]
+fn an_update_with_nothing_new_publishes_nothing() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let live = store.lane(copy).live;
+
+    let report = store.lanes().update(copy).unwrap();
+    assert!(!report.published, "{report:?}");
+    assert_eq!(store.lane(copy).live, live);
+}
+
+#[test]
+fn untracked_and_ignored_files_move_to_the_new_generation() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    store.backend.ignore("target/");
+    let copy = store.create("main");
+    store.write(copy, "target/out", "built");
+    store.move_change(&[("a.txt", "2")]);
+
+    store.lanes().update(copy).unwrap();
+    assert_eq!(store.read(copy, "target/out").as_deref(), Some("built"));
+    assert_eq!(store.change_file("target/out"), None, "ignored files never enter the change");
+}
+
+#[test]
+fn a_write_through_the_old_generation_during_the_publish_is_carried_and_published() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let old = store.lane(copy).live.unwrap().binding;
+    store.move_change(&[("a.txt", "2")]);
+
+    let outside = store.outside.clone();
+    let mut lanes = store.lanes();
+    let mut run = lanes.start(copy, Op::Update).unwrap();
+    run_to(&mut run, Step::WindowCapture);
+    outside.write(&old, "late.txt", Some(b"written while the copy moved")).unwrap();
+    let report = run.finish().unwrap();
+
+    assert!(report.chained, "{report:?}");
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("written while the copy moved"));
+    assert_eq!(store.read(copy, "late.txt").as_deref(), Some("written while the copy moved"));
+    assert_eq!(store.read(copy, "a.txt").as_deref(), Some("2"));
+}
+
+#[test]
+fn archiving_frees_the_name_for_a_new_copy_and_names_are_unique_by_their_folded_form() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("Main");
+    let change = store.change.clone();
+    let taken = store.lanes().create("MAIN", &change).unwrap_err();
+    assert!(matches!(taken, Error::Refused(_)), "{taken:?}");
+
+    store.write(copy, "notes.txt", "kept");
+    store.lanes().archive(copy).unwrap();
+    assert_eq!(store.lane(copy).state, LaneState::Archived);
+    assert_eq!(store.read(copy, "a.txt"), None, "the copy left its name");
+    assert_eq!(store.change_file("notes.txt").as_deref(), Some("kept"), "an archive carries the copy's edits");
+
+    let again = store.create("main");
+    assert_ne!(again, copy);
+    assert_eq!(store.read(again, "notes.txt").as_deref(), Some("kept"));
+}
+
+#[test]
+fn a_divergent_change_stops_the_copy_and_its_edits_are_kept_whole() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    store.write(copy, "mine.txt", "edit");
+    let change = store.change.clone();
+    store.history.set_change(&change, ChangeTree::Divergent);
+
+    let report = store.lanes().update(copy).unwrap();
+    assert_eq!(report.obstruction, Some(Obstruction::ChangeDivergent));
+    assert_eq!(store.read(copy, "mine.txt").as_deref(), Some("edit"), "the copy is left as it is");
+    let trees = store.history.trees();
+    let kept = store.history.backups().iter().any(|t| trees.file(t, "mine.txt").unwrap().is_some());
+    assert!(kept, "no commit could take the edits, so a backup holds them");
+}
+
+#[test]
+fn a_copy_whose_change_was_abandoned_can_still_be_archived() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let change = store.change.clone();
+    store.history.set_change(&change, ChangeTree::Gone);
+
+    let report = store.lanes().update(copy).unwrap();
+    assert_eq!(report.obstruction, Some(Obstruction::ChangeGone));
+    let report = store.lanes().archive(copy).unwrap();
+    assert_eq!(report.obstruction, None);
+    assert_eq!(store.lane(copy).state, LaneState::Archived);
+}
+
+#[test]
+fn a_save_takes_the_publisher_lock_after_three_lost_compares_so_busy_writers_cannot_starve_it() {
+    for (others, longest) in [(2, 2), (50, 3)] {
+        let mut store = Store::with(&[("a.txt", "1")]);
+        let copy = store.create("main");
+        store.move_change(&[("a.txt", "2")]);
+        store.history.interfere(others);
+        let report = store.lanes().update(copy).unwrap();
+        assert!(report.published, "{others} other writers: {report:?}");
+        assert_eq!(store.history.longest_losing(), longest, "{others} other writers");
+        assert_eq!(store.read(copy, "a.txt").as_deref(), Some("2"));
+    }
+}

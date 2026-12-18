@@ -1,7 +1,7 @@
 //! What each step of create, update, archive and recovery does, in the engine's order. Decisions come from the
 //! library's `decide` functions; a weakening removes one guard to show the guard is needed.
 
-use loom_vcs_core::lanes::decide::area::{self, AreaEntry, Disposition, Logged};
+use loom_vcs_core::lanes::decide::area::{self, AreaEntry, Disposition, Logged, Named};
 use loom_vcs_core::lanes::decide::recovery::{self, Evidence, Recovery};
 use loom_vcs_core::lanes::decide::{Found, publish};
 use loom_vcs_core::lanes::ids::GenId;
@@ -9,7 +9,7 @@ use loom_vcs_core::lanes::lane::PendingKind;
 
 use super::Weakening;
 use super::real_lane::as_lane;
-use super::world::{CONFLICT, Content, LaneState, Op, Pending, Process, Step, World};
+use super::world::{CONFLICT, Content, LaneState, Op, Pending, Process, RetiredAt, Step, World};
 use crate::ns::{Entry, Num, Place};
 
 /// The step after `step` in the forward order of a publish of `kind`.
@@ -74,8 +74,11 @@ fn done(w: &mut World) {
 }
 
 fn cleanup(w: &mut World, weak: Weakening) -> Option<Step> {
-    let named = w.named(weak != Weakening::NoNamedBuildRule);
-    let named: std::collections::BTreeSet<GenId> = named.into_iter().map(|g| GenId(g.into())).collect();
+    let ids = |nums: &mut dyn Iterator<Item = Num>| nums.map(|g| GenId(g.into())).collect();
+    let named = Named {
+        slots: ids(&mut w.named_slots(weak != Weakening::NoNamedBuildRule).into_iter()),
+        retired: ids(&mut w.lane.retired.keys().copied()),
+    };
     for (place, entry) in w.names.now() {
         let Place::Slot(n) = place else { continue };
         let logged = match (w.lane.build_log.contains(&n), entry == Entry::Gen(n)) {
@@ -245,7 +248,8 @@ fn finish(w: &mut World, p: &Process) -> Option<Step> {
     let pending = w.lane.pending.take().expect("pending");
     w.lane.obstruction = p.finish_with;
     if let Some((g, seen)) = pending.prior {
-        w.lane.retired.insert(g, seen);
+        let slot = if pending.kind == PendingKind::Archive { g } else { pending.next.expect("an update's next").0 };
+        w.lane.retired.insert(g, RetiredAt { seen, slot });
     }
     match pending.kind {
         PendingKind::Create => {
@@ -268,15 +272,15 @@ fn finish(w: &mut World, p: &Process) -> Option<Step> {
 /// Captures the retired generation once more: writes that landed during the publish window go into the change, and
 /// one more update is chained, at most once.
 fn window_capture(w: &mut World) -> Option<Step> {
-    let changed: Vec<(Num, u8, u8)> = w
+    let changed: Vec<(Num, RetiredAt, u8)> = w
         .lane
         .retired
         .iter()
-        .filter_map(|(g, seen)| w.content.get(g).filter(|c| c.value != *seen).map(|c| (*g, *seen, c.value)))
+        .filter_map(|(g, r)| w.content.get(g).filter(|c| c.value != r.seen).map(|c| (*g, *r, c.value)))
         .collect();
-    for (g, seen, value) in changed {
-        w.lane.tree = carry(w.lane.tree, seen, value);
-        w.lane.retired.insert(g, value);
+    for (g, retired, value) in changed {
+        w.lane.tree = carry(w.lane.tree, retired.seen, value);
+        w.lane.retired.insert(g, RetiredAt { seen: value, ..retired });
         w.content.get_mut(&g).expect("read").written = false;
         if !w.chained {
             w.chained = true;
@@ -289,7 +293,7 @@ fn window_capture(w: &mut World) -> Option<Step> {
 fn retire_next(w: &mut World, p: &Process) -> Option<Step> {
     let pending = w.lane.pending.take().expect("pending");
     if let Some((g, seen)) = pending.next {
-        w.lane.retired.insert(g, seen);
+        w.lane.retired.insert(g, RetiredAt { seen, slot: g });
     }
     w.lane.obstruction = p.finish_with;
     None
