@@ -244,7 +244,7 @@ fn read_files(root: &Path, files: &mut TreeState) -> Result<bool> {
     while let Some((path, conflict)) = block_on(stream.next()) {
         conflicts.push((path, conflict.ctx("reading a conflict")?));
     }
-    let mut changed = drop_conflicts_gone_from_disk(root, files, &base, &conflicts)?;
+    let mut changed = record_conflicts_jj_misreads(root, files, &base, &conflicts)?;
     let options = SnapshotOptions {
         base_ignores: GitIgnoreFile::empty(),
         progress: None,
@@ -260,7 +260,7 @@ fn read_files(root: &Path, files: &mut TreeState) -> Result<bool> {
 /// jj keeps a conflict that is not between files whatever is typed over it, and one in a directory that became a
 /// file; and it fails on a side typed into one between files that also has other terms. It is told first what is there
 /// instead. Returns whether it was told anything.
-fn drop_conflicts_gone_from_disk(
+fn record_conflicts_jj_misreads(
     root: &Path,
     files: &mut TreeState,
     base: &MergedTree,

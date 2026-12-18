@@ -87,7 +87,7 @@ impl Cell {
                         Some(entry) => tree.insert(name.clone(), entry.clone()),
                         None => tree.remove(name),
                     };
-                    Some(Entry::Dir(tree)).filter(|dir| *dir != Entry::Dir(Tree::new()))
+                    (!tree.is_empty()).then(|| Entry::Dir(tree))
                 };
                 let mut terms = vec![((!base.is_empty()).then(|| Entry::Dir(base.clone())), 1)];
                 for (name, sides) in &children {
@@ -248,7 +248,7 @@ pub(super) fn conflicts_in(dir: &str, cells: &Cells, out: &mut Vec<String>) {
     }
 }
 
-/// Whether two accounts agree where both are worked out.
+/// Whether two accounts are the same, a conflict that mixes files with directories compared as a merge.
 pub(super) fn agree(one: &Cell, other: &Cell) -> bool {
     match (one, other) {
         (Cell::Dir(_), _) | (_, Cell::Dir(_)) => match (one.children(), other.children()) {
@@ -312,7 +312,7 @@ pub(super) fn is_half_resolved(new: &Entry, old: Option<&Entry>) -> bool {
     }
 }
 
-/// What the files in `new` stand for, when those in `old` stood for `of`. A line typed above a conflict's marks is in
+/// What the files in `new` stand for, when those in `old` stood for `of`. A line typed above a conflict's markers is in
 /// every one of its sides, and an absent side becomes a file of just that line.
 pub(super) fn stands_for(new: Option<&Entry>, old: Option<&Entry>, of: &Cell) -> Cell {
     if new == old {
@@ -327,7 +327,7 @@ pub(super) fn stands_for(new: Option<&Entry>, old: Option<&Entry>, of: &Cell) ->
         return Cell::dir(stands_for_all(&new, &old, &of));
     }
     match (new, of) {
-        (Some(Entry::File { text, .. }), Cell::Conflict(terms)) if is_half_resolved(new.unwrap(), old) => {
+        (Some(typed_over @ Entry::File { text, .. }), Cell::Conflict(terms)) if is_half_resolved(typed_over, old) => {
             let typed = &text[..text.len() - entry_text(old).len()];
             let with_line = |entry: &Option<Entry>| match entry {
                 Some(Entry::File { text, executable }) => {
@@ -342,6 +342,7 @@ pub(super) fn stands_for(new: Option<&Entry>, old: Option<&Entry>, of: &Cell) ->
     }
 }
 
+/// The text of a file, and nothing for anything else.
 fn entry_text(entry: Option<&Entry>) -> &str {
     match entry {
         Some(Entry::File { text, .. }) => text,
@@ -364,6 +365,7 @@ impl Seen {
     }
 }
 
+/// `disk` and what it stands for, `of`, once an update turned `before` into `after`, at any depth.
 fn moved(disk: &Tree, of: &Cells, before: &Tree, after: &Tree, change: &Cells) -> (Tree, Cells) {
     let (mut disk, mut of) = (disk.clone(), of.clone());
     let as_dir = |entry: Option<&Entry>| match entry {

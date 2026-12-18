@@ -465,7 +465,10 @@ impl World {
                 if update || behind == Some(false) {
                     // The marks of a conflict stand for it. Everything else has to be there as it is.
                     if !current {
-                        panic!("w{n} is up to date, but its files are {of:?}\nand its change {change:?}");
+                        panic!(
+                            "w{n} is up to date, but its files are {of:?}\nand its change {change:?}\non disk {:?}",
+                            copy.disk()
+                        );
                     }
                     let marks = |entry: Option<&Entry>, cell: &Cell| match entry {
                         Some(Entry::File { text, .. }) => match cell.shown_text() {
