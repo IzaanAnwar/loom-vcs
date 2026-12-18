@@ -1,0 +1,135 @@
+use super::*;
+use crate::lanes::ids::{BootId, ChangeId, TreeId};
+use crate::lanes::lane::{BackendKind, Gen};
+use crate::lanes::trie::MemoryNodes;
+
+fn binding(n: u64) -> Binding {
+    Binding { backend: BackendKind::Memory, version: 1, bytes: n.to_be_bytes().into() }
+}
+
+fn lane(id: u64, name: &str, state: LaneState) -> Lane {
+    Lane {
+        id: CopyId(id),
+        name_key: NameKey::of(name).unwrap(),
+        place: binding(id),
+        state,
+        change: ChangeId::new(&[1; 16]).unwrap(),
+        live: None,
+        pending: None,
+    }
+}
+
+fn retired(generation: u64) -> Retired {
+    let seen = TreeId::new(&[2; 20]).unwrap();
+    Retired {
+        generation: Gen { id: GenId(generation), binding: binding(generation), seen: seen.clone() },
+        change: ChangeId::new(&[1; 16]).unwrap(),
+        boot: BootId([3; 16]),
+        unlinking: false,
+        last_capture: seen,
+    }
+}
+
+#[test]
+fn a_lane_reads_back_and_holds_its_name() {
+    let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+    let a = lane(1, "Feature", LaneState::Active);
+    root.put_lane(&mut nodes, &a).unwrap();
+    assert_eq!(root.lane(&nodes, CopyId(1)).unwrap(), Some(a));
+    assert_eq!(root.copy_named(&nodes, &NameKey::of("FEATURE").unwrap()).unwrap(), Some(CopyId(1)));
+    assert_eq!(root.lane(&nodes, CopyId(2)).unwrap(), None);
+}
+
+#[test]
+fn a_second_copy_with_a_name_a_volume_would_confuse_is_refused() {
+    let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+    root.put_lane(&mut nodes, &lane(1, "Feature", LaneState::Reserved)).unwrap();
+    let err = root.put_lane(&mut nodes, &lane(2, "feature", LaneState::Reserved)).unwrap_err();
+    assert!(err.to_string().contains("already has the name"), "{err}");
+}
+
+#[test]
+fn archiving_frees_the_name_for_a_new_copy() {
+    let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+    root.put_lane(&mut nodes, &lane(1, "a", LaneState::Active)).unwrap();
+    root.put_lane(&mut nodes, &lane(1, "a", LaneState::Archived)).unwrap();
+    root.put_lane(&mut nodes, &lane(2, "A", LaneState::Reserved)).unwrap();
+    assert_eq!(root.copy_named(&nodes, &NameKey::of("a").unwrap()).unwrap(), Some(CopyId(2)));
+    root.put_lane(&mut nodes, &lane(1, "a", LaneState::Archived)).unwrap();
+    assert_eq!(root.copy_named(&nodes, &NameKey::of("a").unwrap()).unwrap(), Some(CopyId(2)));
+}
+
+#[test]
+fn a_copy_name_never_changes() {
+    let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+    root.put_lane(&mut nodes, &lane(1, "a", LaneState::Active)).unwrap();
+    assert!(root.put_lane(&mut nodes, &lane(1, "b", LaneState::Active)).is_err());
+}
+
+fn ids(nodes: &MemoryNodes, root: &LaneRoot, copy: u64) -> Vec<u64> {
+    root.retired(nodes, CopyId(copy)).unwrap().iter().map(|r| r.generation.id.0).collect()
+}
+
+#[test]
+fn retired_generations_are_kept_per_copy_oldest_first() {
+    let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+    for generation in [5, 2, 9] {
+        root.put_retired(&mut nodes, CopyId(1), &retired(generation)).unwrap();
+    }
+    root.put_retired(&mut nodes, CopyId(2), &retired(4)).unwrap();
+    assert_eq!(ids(&nodes, &root, 1), [2, 5, 9]);
+    root.remove_retired(&mut nodes, CopyId(1), GenId(5)).unwrap();
+    assert_eq!(ids(&nodes, &root, 1), [2, 9]);
+    assert_eq!(ids(&nodes, &root, 2), [4]);
+}
+
+#[test]
+fn removing_the_last_retired_generation_leaves_no_trace() {
+    let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+    let empty = root;
+    root.put_retired(&mut nodes, CopyId(1), &retired(1)).unwrap();
+    root.remove_retired(&mut nodes, CopyId(1), GenId(1)).unwrap();
+    assert_eq!(root, empty);
+}
+
+#[test]
+fn foreign_entries_keep_the_order_they_were_found_in() {
+    let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+    for n in [30, 10, 20] {
+        root.add_foreign(&mut nodes, CopyId(1), &binding(n)).unwrap();
+    }
+    assert_eq!(root.foreign(&nodes, CopyId(1)).unwrap(), [binding(30), binding(10), binding(20)]);
+}
+
+#[test]
+fn the_root_reads_back_as_written() {
+    let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+    root.put_lane(&mut nodes, &lane(1, "a", LaneState::Active)).unwrap();
+    root.put_retired(&mut nodes, CopyId(1), &retired(1)).unwrap();
+    root.allocate();
+    assert_eq!(LaneRoot::decode(&root.encode()).unwrap(), root);
+}
+
+/// A save rewrites its own lane's path and nothing else: other lanes and every copy's retired generations are in
+/// tries it does not touch. So its cost at 10,000 lanes, one of them with 1,000 retired generations, is the cost of
+/// one trie path of 10,000 entries.
+#[test]
+fn a_lane_save_costs_the_same_however_many_lanes_and_retired_generations_exist() {
+    let save_cost = |lanes: u64, retired_of_one: u64| {
+        let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+        for id in 0..lanes {
+            root.put_lane(&mut nodes, &lane(id, &format!("copy-{id}"), LaneState::Active)).unwrap();
+        }
+        for generation in 0..retired_of_one {
+            root.put_retired(&mut nodes, CopyId(0), &retired(generation)).unwrap();
+        }
+        let before = nodes.bytes_written();
+        let mut saved = lane(lanes / 2, &format!("copy-{}", lanes / 2), LaneState::Active);
+        saved.change = ChangeId::new(&[9; 16]).unwrap();
+        root.put_lane(&mut nodes, &saved).unwrap();
+        nodes.bytes_written() - before
+    };
+    let (small, large) = (save_cost(100, 0), save_cost(10_000, 1_000));
+    assert!(large <= 2 * small, "100 lanes: {small} bytes; 10,000 lanes and 1,000 retired: {large} bytes");
+    assert!(large <= 4_096, "a save wrote {large} bytes");
+}

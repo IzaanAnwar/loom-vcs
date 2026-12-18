@@ -6,6 +6,7 @@ pub mod engine;
 mod error;
 pub mod fault;
 pub mod git_cmd;
+pub mod lanes;
 pub mod wc;
 
 pub use error::{Error, Result};
