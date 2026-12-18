@@ -5,7 +5,7 @@
 2. Nothing is ever deleted: no branches (local or remote), commits, stashes, worktrees, uncommitted files or working
    copies. "Remove" means archived and recoverable through the operation log. Garbage collection and purge are explicit
    owner commands, never automatic.
-3. A force push may drop only commits loom-vcs wrote, on a branch it has recorded pushing to. It is
+3. A force push may replace a branch only while the branch is exactly where this store last put it. It is
    `--force-with-lease` against the remote head read just before, and the old head is kept as a ref. Never push to a
    trunk or protected branch directly. Never delete a remote branch.
 4. An existing clone and its `.git` are never written, except by an explicit `adopt` or `detach` the person runs.

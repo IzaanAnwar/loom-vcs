@@ -361,8 +361,9 @@ impl Repo {
         let id = match rev {
             Rev::Commit(hex) => {
                 let id = CommitId::try_from_hex(hex).ok_or_else(|| Error::NotFound(format!("commit {hex}")))?;
-                // The bridge also holds commits the engine never took in (a refused import keeps its objects); their
-                // trees may be ones jj cannot read, so only commits in the engine's history resolve.
+                // The bridge also holds commits the engine never took in: a refused import keeps its objects, and
+                // their trees may be ones jj cannot read. Whoever wrote a commit that no operation names may have been
+                // killed first, and what it lacks is not known. Only commits in the engine's history resolve.
                 if !block_on(repo.index().has_id(&id)).ctx("looking up a commit")? {
                     return Err(Error::NotFound(format!("commit {hex} is not in this store's history")));
                 }
@@ -397,10 +398,6 @@ impl Repo {
                 .cloned()
                 .ok_or_else(|| Error::NotFound(format!("bookmark {name}")))?,
         };
-        // Whoever wrote a commit that no operation names may have been killed first, and what it lacks is not known.
-        if matches!(rev, Rev::Commit(_)) && !block_on(repo.index().has_id(&id)).ctx("looking up a commit")? {
-            return Err(Error::NotFound(format!("commit {}", id.hex())));
-        }
         store.get_commit(&id).ctx("reading a commit")
     }
 

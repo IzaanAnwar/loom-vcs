@@ -35,7 +35,7 @@ use crate::fault::kill_point;
 use crate::git_cmd;
 
 /// Branches loom-vcs never pushes to, whatever the caller asks.
-pub const ALWAYS_PROTECTED: &[&str] = &["main", "master", "trunk", "release", "desktop-app"];
+pub const ALWAYS_PROTECTED: &[&str] = &["main", "master", "trunk", "release"];
 
 /// Bare repositories on this disk the store may fetch from and push to, one canonical path per line.
 const LOCAL_REMOTES_FILE: &str = "local-remotes";

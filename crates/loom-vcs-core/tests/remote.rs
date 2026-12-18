@@ -221,7 +221,7 @@ fn protected_branches_and_conflicted_changes_are_refused_before_any_network_call
     let c = s.env.store.write_change(&Rev::Commit(&root), &[("x", Some(b"x"))], "x", &p).unwrap();
     // A remote that does not exist: any attempt to reach it would fail with git's own error instead.
     let nowhere = s.env.dir.path().join("no-such-remote.git").display().to_string();
-    for branch in ["main", "desktop-app", "release", "guarded"] {
+    for branch in ["main", "master", "release", "guarded"] {
         let err = s.env.store.push("origin", &nowhere, branch, &Rev::Commit(&c.commit_id), &["guarded"], &p);
         assert!(err.expect_err(branch).to_string().contains("protected"), "{branch}");
     }
