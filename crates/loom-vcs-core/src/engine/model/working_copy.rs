@@ -224,7 +224,8 @@ impl Repo {
     }
 
     /// Refuses a change that is on no disk as it is now: the store put it together, and nobody could try it. Asked of
-    /// the copies that edit it or the change `new_change` started on it.
+    /// the copies that edit it or the change `new_change` started on it. A change further down a stack is not asked
+    /// about: its copy may be gone for good, and the push would then be refused for ever.
     pub(in crate::engine) fn check_on_disk(&self, repo: &ReadonlyRepo, change: &Commit) -> Result<()> {
         let mut behind = vec![];
         for (name, id) in repo.view().wc_commit_ids() {

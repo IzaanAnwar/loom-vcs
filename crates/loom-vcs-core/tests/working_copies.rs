@@ -711,7 +711,7 @@ fn files_a_stopped_update_never_wrote_are_not_taken_for_its_own_when_its_stage_i
     let (env, wc) = behind_by_eight_files();
     let moved = change(&env);
     kill(&env, "w", &wc, &["update"], "wc.placed#1");
-    let stage = env.dir.path().join("copies").join(".w.loom-update");
+    let stage = env.dir.path().join("copies").join(".w.loom-vcs-update");
     std::fs::remove_dir_all(&stage).unwrap();
     // Files the update had not written yet are trunk's. One it had taken away now reads as deleted by the agent.
     let saved = env.store.snapshot("w", &wc, &prov("a")).unwrap();
