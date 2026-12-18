@@ -493,7 +493,7 @@ fn a_file_the_store_does_not_know_is_never_replaced_and_blocks_only_the_update()
 /// Every point of an update of eight files a process can die at.
 fn update_points() -> impl Iterator<Item = String> {
     let placed = (1..=8).map(|n| format!("wc.placed#{n}"));
-    let points = ["wc.check_out.before", "wc.check_out.after", "wc.place.before", "wc.finish.before"];
+    let points = ["wc.check_out.before", "wc.check_out.after", "wc.place.before", "wc.finish.before", "wc.updated"];
     points.into_iter().map(String::from).chain(placed)
 }
 
@@ -636,6 +636,290 @@ fn what_is_typed_over_a_conflict_with_a_link_is_its_resolution() {
     write(&wc, "guide.md", "my resolution\n");
     assert!(env.store.snapshot("w", &wc, &p).unwrap().change.conflicted_paths.is_empty());
     assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), "guide.md").unwrap().unwrap(), b"my resolution\n");
+}
+
+#[test]
+fn an_update_that_empties_a_directory_takes_it_away() {
+    let (env, wc) = behind(&[("d/x.txt", "x\n"), ("d/y.txt", "y\n")], &[("d/x.txt", None), ("d/y.txt", None)]);
+    env.store.update("w", &wc, &prov("a")).unwrap();
+    assert!(!wc.join("d").exists());
+    assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), "d/x.txt").unwrap(), None);
+}
+
+#[test]
+fn a_directory_where_a_file_or_a_conflict_was_is_saved_the_first_time() {
+    let p = prov("a");
+    let (env, wc) = behind(&[("a", "a0\n")], &[("a", None), ("a/u.txt", Some("u\n"))]);
+    write(&wc, "a", "mine\n");
+    env.store.update("w", &wc, &p).unwrap();
+    assert_eq!(change(&env).conflicted_paths, vec!["a"]);
+    std::fs::remove_file(wc.join("a")).unwrap();
+    write(&wc, "a/u.txt", "u\n");
+    write(&wc, "a/new.txt", "new\n");
+    let saved = env.store.snapshot("w", &wc, &p).unwrap();
+    assert!(saved.change.conflicted_paths.is_empty() && saved.behind.is_none(), "{saved:?}");
+    for (path, text) in [("a/u.txt", "u\n"), ("a/new.txt", "new\n")] {
+        assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), path).unwrap().unwrap(), text.as_bytes());
+    }
+
+    let (env, wc) = behind(&[("c", "c0\n")], &[("c", None), ("c/x.txt", Some("x\n"))]);
+    kill(&env, "w", &wc, &["update"], "wc.placed#1");
+    assert!(!wc.join("c").exists());
+    write(&wc, "c/agent.txt", "first\n");
+    env.store.snapshot("w", &wc, &p).unwrap();
+    assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), "c/agent.txt").unwrap().unwrap(), b"first\n");
+}
+
+#[test]
+fn a_file_where_a_directory_with_a_conflict_in_it_was_is_saved() {
+    let p = prov("a");
+    let (env, wc) = behind(&[("d/x.txt", "x0\n")], &[("d/x.txt", Some("theirs\n"))]);
+    write(&wc, "d/x.txt", "mine\n");
+    env.store.update("w", &wc, &p).unwrap();
+    assert_eq!(change(&env).conflicted_paths, vec!["d/x.txt"]);
+    std::fs::remove_dir_all(wc.join("d")).unwrap();
+    write(&wc, "d", "a file now\n");
+    let saved = env.store.snapshot("w", &wc, &p).unwrap();
+    assert!(saved.change.conflicted_paths.is_empty() && saved.behind.is_none(), "{saved:?}");
+    assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), "d").unwrap().unwrap(), b"a file now\n");
+}
+
+/// The copy `w`, behind by a change to `a.txt`, a conflict in `mine.txt` and a new file `zbuild`, where it has an ignored
+/// directory: an update stops before that.
+fn behind_and_blocked() -> (Env, std::path::PathBuf) {
+    let base = [(".gitignore", "zbuild/\n"), ("a.txt", "a0\n"), ("mine.txt", "m0\n")];
+    let trunk = [("a.txt", Some("a1\n")), ("mine.txt", Some("theirs\n")), ("zbuild", Some("z\n"))];
+    let (env, wc) = behind(&base, &trunk);
+    write(&wc, "mine.txt", "mine\n");
+    env.store.snapshot("w", &wc, &prov("a")).unwrap();
+    write(&wc, "zbuild/out.o", "built\n");
+    (env, wc)
+}
+
+#[test]
+fn what_is_done_to_files_a_stopped_update_wrote_is_an_edit() {
+    for stop in ["refused", "killed"] {
+        let (env, wc) = behind_and_blocked();
+        let p = prov("a");
+        if stop == "refused" {
+            let err = env.store.update("w", &wc, &p).unwrap_err().to_string();
+            assert!(err.contains("zbuild is in the way"), "{err}");
+        } else {
+            kill(&env, "w", &wc, &["update"], "wc.placed#2");
+        }
+        assert_eq!(file(&wc, "a.txt").as_deref(), Some("a1\n"), "{stop}");
+        assert!(file(&wc, "mine.txt").unwrap().contains("<<<<<<<"), "{stop}");
+        write(&wc, "a.txt", "a0\n");
+        write(&wc, "mine.txt", "resolved\n");
+        let saved = env.store.snapshot("w", &wc, &p).unwrap();
+        assert!(saved.change.conflicted_paths.is_empty(), "{stop}: {saved:?}");
+        std::fs::rename(wc.join("zbuild"), env.dir.path().join("zbuild")).unwrap();
+        env.store.update("w", &wc, &p).unwrap();
+        for (path, text) in [("a.txt", "a0\n"), ("mine.txt", "resolved\n"), ("zbuild", "z\n")] {
+            assert_eq!(file(&wc, path).as_deref(), Some(text), "{stop}: {path}");
+            assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), path).unwrap().unwrap(), text.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn files_a_stopped_update_never_wrote_are_not_taken_for_its_own_when_its_stage_is_gone() {
+    let (env, wc) = behind_by_eight_files();
+    let moved = change(&env);
+    kill(&env, "w", &wc, &["update"], "wc.placed#1");
+    let stage = env.dir.path().join("copies").join(".w.loom-update");
+    std::fs::remove_dir_all(&stage).unwrap();
+    // Files the update had not written yet are trunk's. One it had taken away now reads as deleted by the agent.
+    let saved = env.store.snapshot("w", &wc, &prov("a")).unwrap();
+    for path in ["a.txt", "b.txt"] {
+        let want = env.store.read_file(&Rev::Commit(&moved.commit_id), path).unwrap();
+        assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), path).unwrap(), want, "{path}");
+    }
+    assert!(saved.change.conflicted_paths.contains(&"c.txt".to_string()), "{saved:?}");
+    env.store.update("w", &wc, &prov("a")).unwrap();
+    assert_eq!(file(&wc, "a.txt").as_deref(), Some("a1\n"));
+}
+
+/// Every point a save can die at between taking the files in and keeping what it saw of them.
+const AROUND_PUBLISHING: &[&str] =
+    &["wc.finish.before", "tx.publish.before", "op_heads.add.before", "op_heads.remove_old.after", "tx.publish.after"];
+
+#[test]
+fn a_save_killed_around_publishing_counts_each_edit_once() {
+    let p = prov("a");
+    for point in AROUND_PUBLISHING {
+        let (env, wc) = behind(&[("t.txt", "t0\n")], &[]);
+        env.store.update("w", &wc, &p).unwrap();
+        write(&wc, "t.txt", "wrong\n");
+        write(&wc, "made.txt", "made\n");
+        kill(&env, "w", &wc, &["snapshot"], point);
+        write(&wc, "t.txt", "t0\n");
+        std::fs::remove_file(wc.join("made.txt")).unwrap();
+        let saved = env.store.snapshot("w", &wc, &p).unwrap();
+        assert_eq!(saved.behind, None, "{point}");
+        assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), "t.txt").unwrap().unwrap(), b"t0\n", "{point}");
+        assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), "made.txt").unwrap(), None, "{point}");
+
+        write(&wc, "t.txt", "first\n");
+        kill(&env, "w", &wc, &["snapshot"], point);
+        write(&wc, "t.txt", "second\n");
+        // A second save dies too, after the state it began from was put back.
+        kill(&env, "w", &wc, &["snapshot"], "wc.finish.before");
+        let saved = env.store.snapshot("w", &wc, &p).unwrap();
+        assert!(saved.change.conflicted_paths.is_empty() && saved.behind.is_none(), "{point}: {saved:?}");
+        env.store.update("w", &wc, &p).unwrap();
+        assert_eq!(file(&wc, "t.txt").as_deref(), Some("second\n"), "{point}");
+        assert_eq!(file(&wc, "made.txt"), None, "{point}");
+    }
+}
+
+/// The copy `w`, up to date with conflicts in `guide.md`, between a file and a link, and in `notes.md`, between
+/// `mine` and `theirs`; `None` is a deletion.
+#[cfg(unix)]
+fn with_two_conflicts(mine: Option<&str>, theirs: Option<&str>) -> (Env, std::path::PathBuf) {
+    let (env, wc) = behind(&[("guide.md", "0\n"), ("notes.md", "0\n")], &[("notes.md", theirs)]);
+    let p = prov("a");
+    let parent = change(&env).parent_commit_ids.remove(0);
+    let other = env.wc_path("other");
+    env.store.add_working_copy("other", &other, Some(&Rev::Commit(&parent)), &p).unwrap();
+    std::fs::remove_file(other.join("guide.md")).unwrap();
+    std::os::unix::fs::symlink("notes.md", other.join("guide.md")).unwrap();
+    let link = env.store.snapshot("other", &other, &p).unwrap().change;
+    write(&wc, "guide.md", "edited\n");
+    match mine {
+        Some(mine) => write(&wc, "notes.md", mine),
+        None => std::fs::remove_file(wc.join("notes.md")).unwrap(),
+    }
+    env.store.snapshot("w", &wc, &p).unwrap();
+    env.store.rebase(&Rev::WorkingCopy("w"), &Rev::Commit(&link.commit_id), &p).unwrap();
+    let updated = env.store.update("w", &wc, &p).unwrap();
+    assert_eq!(updated.change.conflicted_paths, vec!["guide.md", "notes.md"]);
+    (env, wc)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_conflict_stays_one_whatever_its_text_holds_and_whatever_else_is_resolved() {
+    let long = format!("<<<<<<< mine\n3\n=======\n{}\n{} x\n", "-".repeat(30), "<".repeat(20));
+    for theirs in ["theirs\n", "<<<<<<< mine\n3\n=======\n", &long] {
+        for typed in ["", "------\n", "typed\n------\n======\n"] {
+            for resolve in [false, true] {
+                let what = format!("{theirs:?}, {typed:?} typed, the other one resolved: {resolve}");
+                let (env, wc) = with_two_conflicts(Some("mine\n"), Some(theirs));
+                let save = |left: &[&str], above: &str| {
+                    let saved = env.store.snapshot("w", &wc, &prov("a")).unwrap();
+                    assert_eq!(saved.change.conflicted_paths, left, "{what}");
+                    assert_eq!(saved.behind, None, "{what}");
+                    for side in [theirs, "mine\n"] {
+                        assert!(holds(&env, "notes.md", &format!("{above}{side}")), "{side:?} of {what}");
+                    }
+                };
+                write(&wc, "notes.md", format!("{typed}{}", file(&wc, "notes.md").unwrap()));
+                save(&["guide.md", "notes.md"], typed);
+                if resolve {
+                    write(&wc, "guide.md", "my resolution\n");
+                }
+                let left: &[&str] = if resolve { &["notes.md"] } else { &["guide.md", "notes.md"] };
+                (0..3).for_each(|_| save(left, typed));
+                // Typed again, once the sides hold what was typed first.
+                write(&wc, "notes.md", format!("again\n{}", file(&wc, "notes.md").unwrap()));
+                (0..2).for_each(|_| save(left, &format!("again\n{typed}")));
+            }
+        }
+    }
+}
+
+/// What happens today, kept as a test until such markers are reported: a line as long as the markers, typed between
+/// them, makes them unreadable. The file is then saved as typed, markers included, and the conflict's sides are gone;
+/// nothing typed is lost.
+#[cfg(unix)]
+#[test]
+fn a_line_as_long_as_the_markers_typed_between_them_is_saved_as_typed() {
+    let (env, wc) = with_two_conflicts(Some("mine\n"), Some("theirs\n"));
+    let marked = file(&wc, "notes.md").unwrap();
+    let (head, tail) = marked.split_at(marked.find("\n").unwrap() + 1);
+    let typed = format!("{head}----------\n{tail}");
+    write(&wc, "notes.md", &typed);
+    let saved = env.store.snapshot("w", &wc, &prov("a")).unwrap();
+    assert_eq!(saved.change.conflicted_paths, vec!["guide.md"]);
+    assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), "notes.md").unwrap().unwrap(), typed.as_bytes());
+    env.store.update("w", &wc, &prov("a")).unwrap();
+    assert_eq!(file(&wc, "notes.md").unwrap(), typed);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_conflict_with_a_deleted_side_keeps_its_sides_when_another_is_resolved() {
+    // A side with lines like markers makes the markers longer than jj reads them once another conflict goes.
+    let marked = "<<<<<<< mine\n3\n=======\n";
+    for (mine, theirs) in [(Some(marked), None), (None, Some(marked)), (Some("mine\n"), None)] {
+        let (env, wc) = with_two_conflicts(mine, theirs);
+        write(&wc, "guide.md", "my resolution\n");
+        for _ in 0..3 {
+            let saved = env.store.snapshot("w", &wc, &prov("a")).unwrap();
+            assert_eq!(saved.change.conflicted_paths, vec!["notes.md"], "{mine:?}");
+            let mut sides = env.store.conflict_sides(&Rev::WorkingCopy("w"), "notes.md").unwrap();
+            let mut want = vec![mine.map(|t| t.as_bytes().to_vec()), theirs.map(|t| t.as_bytes().to_vec())];
+            sides.sort();
+            want.sort();
+            assert_eq!(sides, want, "{mine:?}: the deleted side is no empty file");
+        }
+    }
+}
+
+/// The text of a conflict between `first` and `second` over `base` in git's style, `None` being a deletion.
+fn git_style(first: Option<&str>, base: &str, second: Option<&str>) -> String {
+    let side = |text: Option<&str>| text.unwrap_or_default().to_string();
+    format!("<<<<<<< a\n{}||||||| base\n{base}=======\n{}>>>>>>> b\n", side(first), side(second))
+}
+
+#[test]
+fn a_conflict_whose_file_shows_its_sides_in_another_order_is_the_same_conflict() {
+    for (mine, theirs) in [(Some("mine\n"), Some("theirs\n")), (None, Some("theirs\n")), (Some("mine\n"), None)] {
+        let what = format!("{mine:?} against {theirs:?}");
+        let trunk = [("notes.md", theirs)];
+        let (env, wc) = behind(&[("notes.md", "0\n")], &trunk);
+        match mine {
+            Some(mine) => write(&wc, "notes.md", mine),
+            None => std::fs::remove_file(wc.join("notes.md")).unwrap(),
+        }
+        env.store.update("w", &wc, &prov("a")).unwrap();
+        let conflict = change(&env);
+        assert_eq!(conflict.conflicted_paths, vec!["notes.md"], "{what}");
+        let sides = |env: &Env| {
+            let mut sides = env.store.conflict_sides(&Rev::WorkingCopy("w"), "notes.md").unwrap();
+            sides.sort();
+            sides
+        };
+        let before = sides(&env);
+        // Both orders: one of them is the other way round from how the file was written.
+        for (first, second) in [(mine, theirs), (theirs, mine)] {
+            write(&wc, "notes.md", git_style(first, "0\n", second));
+            let saved = env.store.snapshot("w", &wc, &prov("a")).unwrap();
+            assert_eq!((saved.op_id, saved.change), (None, conflict.clone()), "{what}: nothing to save");
+            assert_eq!(sides(&env), before, "{what}: no side became another, nor a deleted one an empty file");
+        }
+        move_on(&env, &[("other.txt", Some(b"o\n"))]);
+        env.store.update("w", &wc, &prov("a")).unwrap();
+        assert_eq!(file(&wc, "other.txt").as_deref(), Some("o\n"), "{what}: updated on the first try");
+        assert_eq!(sides(&env), before, "{what}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_deletion_against_a_change_of_mode_stays_a_conflict_though_its_file_is_empty() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (env, wc) = behind(&[("run.sh", "0\n")], &[("run.sh", None)]);
+    std::fs::set_permissions(wc.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let updated = env.store.update("w", &wc, &prov("a")).unwrap();
+    assert_eq!(updated.change.conflicted_paths, vec!["run.sh"]);
+    assert_eq!(file(&wc, "run.sh").unwrap(), "");
+    for _ in 0..3 {
+        let saved = env.store.snapshot("w", &wc, &prov("a")).unwrap();
+        assert_eq!(saved.change.conflicted_paths, vec!["run.sh"]);
+        assert_eq!(saved.behind, None);
+    }
 }
 
 #[test]
@@ -783,10 +1067,15 @@ fn files_this_disk_cannot_tell_apart_are_refused_never_dropped() {
     if tells_case_apart(&env) {
         assert_eq!(updated.unwrap().change, change);
     } else {
-        assert!(updated.unwrap_err().to_string().contains("X.txt is in the way"));
+        let err = updated.unwrap_err().to_string();
+        assert!(err.contains("X.txt is in the way") && err.contains("renaming it is enough"), "{err}");
         assert_eq!(env.store.snapshot("w", &wc, &p).unwrap().op_id, None);
         assert_eq!(file(&wc, "x.txt").as_deref(), Some("0\n"));
         assert_eq!(env.store.show(&Rev::WorkingCopy("w")).unwrap(), change, "nothing recorded as deleted");
+        std::fs::rename(wc.join("x.txt"), wc.join("renamed")).unwrap();
+        std::fs::rename(wc.join("renamed"), wc.join("X.txt")).unwrap();
+        assert_eq!(env.store.update("w", &wc, &p).unwrap().change, change);
+        assert_eq!(file(&wc, "X.txt").as_deref(), Some("0\n"));
     }
 }
 

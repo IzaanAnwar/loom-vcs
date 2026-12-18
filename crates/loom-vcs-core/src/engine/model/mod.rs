@@ -570,7 +570,7 @@ impl Repo {
         let stage = place::stage(&target, "new")?;
         std::fs::create_dir(&state).map_err(Error::io(state.display()))?;
         durable::write_atomic(&state.join(WC_PATH_FILE), target.as_os_str().as_encoded_bytes())?;
-        let mut files = self.write_files(&state, &stage, &files_of)?;
+        let mut files = self.write_files(&state, &stage, &files_of.tree())?;
         working_copy::save_state(&mut files, &state)?;
         durable::sync_tree(&stage)?;
 
@@ -655,10 +655,15 @@ impl Repo {
     /// Whether the operation that made a working copy is in the operation log, which is what tells a working copy that
     /// was undone from one that never existed.
     fn was_published(&self, repo: &ReadonlyRepo, state: &Path) -> Result<bool> {
-        let Ok(made_by) = std::fs::read_to_string(state.join(WC_OP_FILE)) else { return Ok(false) };
+        let made_by = std::fs::read_to_string(state.join(WC_OP_FILE));
+        made_by.map_or(Ok(false), |operation| self.is_in_log(repo, &operation))
+    }
+
+    /// Whether an operation was published, undone or not.
+    fn is_in_log(&self, repo: &ReadonlyRepo, operation: &str) -> Result<bool> {
         let mut log = Box::pin(jj_lib::op_walk::walk_ancestors(std::slice::from_ref(repo.operation())));
         while let Some(op) = block_on(log.next()) {
-            if op.ctx("walking the operation log")?.id().hex() == made_by {
+            if op.ctx("walking the operation log")?.id().hex() == operation {
                 return Ok(true);
             }
         }
