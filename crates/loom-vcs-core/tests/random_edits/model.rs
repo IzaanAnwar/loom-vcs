@@ -1,7 +1,6 @@
 //! The test's own model of what a commit holds and how jj merges it, and of what loom-vcs last saw in a copy.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{TEXTS, TYPED};
 
@@ -32,16 +31,7 @@ pub(super) enum Cell {
     Plain(Option<Entry>),
     Dir(BTreeMap<String, Cell>),
     Conflict(Vec<(Option<Entry>, i32)>),
-    /// Not worked out exactly: what is known is that the change has this entry, alone or as a side. Left when what an
-    /// agent did meets a value the test could not work out.
-    Holds(Option<Entry>),
-    /// A conflict an agent typed `text` above, saved into a change that had moved: some side starts with `text`.
-    TypedAbove(String),
 }
-
-/// How many checks met a value that was not worked out exactly, and how many there were.
-pub(super) static PARTIAL_CHECKS: AtomicUsize = AtomicUsize::new(0);
-pub(super) static CHECKS: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) type Cells = BTreeMap<String, Cell>;
 
@@ -99,7 +89,7 @@ impl Cell {
                     };
                     Some(Entry::Dir(tree)).filter(|dir| *dir != Entry::Dir(Tree::new()))
                 };
-                let mut terms = vec![(Some(Entry::Dir(base.clone())).filter(|_| !base.is_empty()), 1)];
+                let mut terms = vec![((!base.is_empty()).then(|| Entry::Dir(base.clone())), 1)];
                 for (name, sides) in &children {
                     if sides.len() > 1 {
                         terms.extend(sides.iter().map(|(entry, n)| (with(name, entry), *n)));
@@ -108,7 +98,6 @@ impl Cell {
                 }
                 Some(terms)
             }
-            Cell::Holds(_) | Cell::TypedAbove(_) => None,
         }
     }
 
@@ -150,31 +139,6 @@ impl Cell {
             Cell::Conflict(_) => self.shown_text(),
             _ => None,
         }
-    }
-
-    /// Whether `value`, worked out exactly, has what this partly known value says.
-    fn is_met_by(&self, value: &Cell) -> bool {
-        let adds: Vec<Option<Entry>> = match value {
-            Cell::Plain(entry) => vec![entry.clone()],
-            Cell::Conflict(terms) => terms.iter().filter(|(_, n)| *n > 0).map(|(entry, _)| entry.clone()).collect(),
-            _ => vec![],
-        };
-        match self {
-            Cell::Holds(entry) => adds.contains(entry),
-            Cell::TypedAbove(text) => adds
-                .iter()
-                .any(|entry| matches!(entry, Some(Entry::File { text: side, .. }) if side.starts_with(text.as_str()))),
-            _ => false,
-        }
-    }
-
-    /// Whether a side of the conflict is a file that starts with `text`.
-    pub(super) fn has_side(&self, text: &str) -> bool {
-        let is_one = |(entry, n): &(Option<Entry>, i32)| match entry {
-            Some(Entry::File { text: side, .. }) => *n > 0 && side.starts_with(text),
-            _ => false,
-        };
-        matches!(self, Cell::Conflict(terms) if terms.iter().any(is_one))
     }
 }
 
@@ -241,19 +205,11 @@ pub(super) fn carry(current: &Cell, before: &Cell, after: &Cell) -> Cell {
         return after.clone();
     }
     let parts = [(current, 1), (before, -1), (after, 1)];
-    let terms: Option<Vec<_>> = parts
-        .iter()
-        .map(|(cell, sign)| Some(cell.as_terms()?.into_iter().map(|(entry, n)| (entry, n * sign)).collect::<Vec<_>>()))
-        .collect();
-    if let Some(terms) = terms {
-        return merge(&terms.concat());
-    }
-    let dirs: Option<Vec<Cells>> = parts.iter().map(|(cell, _)| cell.children()).collect();
-    match (dirs, after) {
-        (Some(dirs), _) => Cell::dir(carry_all(&dirs[0], &dirs[1], &dirs[2])),
-        (None, Cell::Plain(entry)) => Cell::Holds(entry.clone()),
-        (None, partial) => partial.clone(),
-    }
+    let terms = parts.iter().map(|(cell, sign)| {
+        let terms = cell.as_terms().expect("every cell is terms");
+        terms.into_iter().map(|(entry, n)| (entry, n * sign)).collect::<Vec<_>>()
+    });
+    merge(&terms.collect::<Vec<_>>().concat())
 }
 
 pub(super) fn carry_all(current: &Cells, before: &Cells, after: &Cells) -> Cells {
@@ -294,13 +250,7 @@ pub(super) fn conflicts_in(dir: &str, cells: &Cells, out: &mut Vec<String>) {
 
 /// Whether two accounts agree where both are worked out.
 pub(super) fn agree(one: &Cell, other: &Cell) -> bool {
-    CHECKS.fetch_add(1, Ordering::Relaxed);
     match (one, other) {
-        (partial @ (Cell::Holds(_) | Cell::TypedAbove(_)), other)
-        | (other, partial @ (Cell::Holds(_) | Cell::TypedAbove(_))) => {
-            PARTIAL_CHECKS.fetch_add(1, Ordering::Relaxed);
-            partial.is_met_by(other)
-        }
         (Cell::Dir(_), _) | (_, Cell::Dir(_)) => match (one.children(), other.children()) {
             (Some(one), Some(other)) => agree_all(&one, &other),
             _ => same_merge(one, other),
@@ -362,9 +312,9 @@ pub(super) fn is_half_resolved(new: &Entry, old: Option<&Entry>) -> bool {
     }
 }
 
-/// What the files in `new` stand for, when those in `old` stood for `of`. `saved` is what a half resolved conflict was
-/// saved as, if that is known.
-pub(super) fn stands_for(new: Option<&Entry>, old: Option<&Entry>, of: &Cell, saved: &Cell) -> Cell {
+/// What the files in `new` stand for, when those in `old` stood for `of`. A line typed above a conflict's marks is in
+/// every one of its sides, and an absent side becomes a file of just that line.
+pub(super) fn stands_for(new: Option<&Entry>, old: Option<&Entry>, of: &Cell) -> Cell {
     if new == old {
         return of.clone();
     }
@@ -373,25 +323,35 @@ pub(super) fn stands_for(new: Option<&Entry>, old: Option<&Entry>, of: &Cell, sa
         Some(Entry::Dir(dir)) => Some(dir.clone()),
         _ => None,
     };
-    if let (Some(new), Some(old), Some(of), Some(saved)) = (tree(new), tree(old), of.children(), saved.children()) {
-        return Cell::dir(stands_for_all(&new, &old, &of, &saved));
+    if let (Some(new), Some(old), Some(of)) = (tree(new), tree(old), of.children()) {
+        return Cell::dir(stands_for_all(&new, &old, &of));
     }
-    match new {
-        Some(new) if is_half_resolved(new, old) => {
-            // Nothing saved yet says nothing. A save that kept no side with the typed line lost the conflict.
-            match saved {
-                saved if saved.has_side(TYPED[0]) => saved.clone(),
-                &NOTHING => Cell::TypedAbove(TYPED[0].to_string()),
-                _ => Cell::Conflict(vec![]),
-            }
+    match (new, of) {
+        (Some(Entry::File { text, .. }), Cell::Conflict(terms)) if is_half_resolved(new.unwrap(), old) => {
+            let typed = &text[..text.len() - entry_text(old).len()];
+            let with_line = |entry: &Option<Entry>| match entry {
+                Some(Entry::File { text, executable }) => {
+                    Some(Entry::File { text: format!("{typed}{text}"), executable: *executable })
+                }
+                None => Some(Entry::File { text: typed.to_string(), executable: false }),
+                other => other.clone(),
+            };
+            merge(&terms.iter().map(|(entry, n)| (with_line(entry), *n)).collect::<Vec<_>>())
         }
         _ => Cell::Plain(new.cloned()),
     }
 }
 
-pub(super) fn stands_for_all(new: &Tree, old: &Tree, of: &Cells, saved: &Cells) -> Cells {
+fn entry_text(entry: Option<&Entry>) -> &str {
+    match entry {
+        Some(Entry::File { text, .. }) => text,
+        _ => "",
+    }
+}
+
+pub(super) fn stands_for_all(new: &Tree, old: &Tree, of: &Cells) -> Cells {
     let names: HashSet<&String> = new.keys().chain(old.keys()).chain(of.keys()).collect();
-    let cell = |name: &String| stands_for(new.get(name), old.get(name), &cell_at(of, name), &cell_at(saved, name));
+    let cell = |name: &String| stands_for(new.get(name), old.get(name), &cell_at(of, name));
     names.into_iter().map(|name| (name.clone(), cell(name))).filter(|(_, cell)| *cell != NOTHING).collect()
 }
 
