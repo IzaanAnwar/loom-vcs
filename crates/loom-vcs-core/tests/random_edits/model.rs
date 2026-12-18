@@ -303,10 +303,43 @@ pub(super) fn agree(one: &Cell, other: &Cell) -> bool {
         }
         (Cell::Dir(_), _) | (_, Cell::Dir(_)) => match (one.children(), other.children()) {
             (Some(one), Some(other)) => agree_all(&one, &other),
-            _ => false,
+            _ => same_merge(one, other),
         },
+        (Cell::Conflict(_), Cell::Conflict(_)) => one == other || same_merge(one, other),
         _ => one == other,
     }
+}
+
+/// Whether two conflicts that mix files with directories are the same merge, however their directories are split into
+/// terms: the same files and links, and the same value at every name inside.
+fn same_merge(one: &Cell, other: &Cell) -> bool {
+    let (Some(one), Some(other)) = (one.as_terms(), other.as_terms()) else { return false };
+    let not_dirs = |terms: &[(Option<Entry>, i32)]| {
+        let mut sums = BTreeMap::new();
+        for (entry, n) in terms.iter().filter(|(entry, _)| matches!(entry, Some(Entry::File { .. } | Entry::Link(_)))) {
+            *sums.entry(entry.clone()).or_insert(0) += n;
+        }
+        sums.retain(|_, n| *n != 0);
+        sums
+    };
+    let names: BTreeSet<&String> = one
+        .iter()
+        .chain(&other)
+        .filter_map(|(entry, _)| match entry {
+            Some(Entry::Dir(dir)) => Some(dir.keys()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let inside = |terms: &[(Option<Entry>, i32)], name: &String| {
+        let at_name = |entry: &Option<Entry>| match entry {
+            Some(Entry::Dir(dir)) => dir.get(name).cloned(),
+            _ => None,
+        };
+        merge(&terms.iter().map(|(entry, n)| (at_name(entry), *n)).collect::<Vec<_>>())
+    };
+    not_dirs(&one) == not_dirs(&other)
+        && names.into_iter().all(|name| agree(&inside(&one, name), &inside(&other, name)))
 }
 
 pub(super) fn agree_all(one: &Cells, other: &Cells) -> bool {
