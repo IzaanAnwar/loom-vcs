@@ -11,7 +11,8 @@ use futures::StreamExt as _;
 use jj_lib::backend::{CopyId, MergedTreeValue, MergedTreeValueExt as _, TreeValue};
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::conflicts::{
-    MaterializedFileConflictValue, MaterializedTreeValue, materialize_tree_value, parse_conflict, update_from_content,
+    MIN_CONFLICT_MARKER_LEN, MaterializedFileConflictValue, MaterializedTreeValue, materialize_tree_value,
+    parse_conflict, update_from_content,
 };
 use jj_lib::matchers::EverythingMatcher;
 use jj_lib::merge::Merge;
@@ -246,7 +247,8 @@ fn marker_len(text: &[u8]) -> usize {
         let len = line.iter().take_while(|byte| **byte == b'<').count();
         line.get(len).is_none_or(u8::is_ascii_whitespace).then_some(len)
     };
-    text.split(|byte| *byte == b'\n').filter_map(opening).filter(|len| *len > 0).max().unwrap_or(usize::MAX)
+    let lens = text.split(|byte| *byte == b'\n').filter_map(opening);
+    lens.filter(|len| *len >= MIN_CONFLICT_MARKER_LEN).max().unwrap_or(usize::MAX)
 }
 
 /// Whether `text` is what jj writes for a conflict that is not between files: what each side has, and no content.
