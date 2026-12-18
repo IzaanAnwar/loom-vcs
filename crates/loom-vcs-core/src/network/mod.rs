@@ -137,20 +137,25 @@ const HTTP_LIMITS: &[&str] = &["http.lowSpeedLimit=1000", "http.lowSpeedTime=60"
 /// unix system. Elsewhere https works for repositories that need no login.
 const HANDS_OVER_LOGINS: bool = cfg!(unix);
 
-/// The descriptor git's credential helper reads the login from. git and its transport programs pass it down without
-/// knowing of it.
+/// The descriptors credential helpers read logins from: the remote's, then the proxy's. git and its transport programs
+/// pass them down without knowing of them.
 #[cfg(unix)]
-const LOGIN_FD: i32 = 3;
+const LOGIN_FDS: [i32; 2] = [3, 4];
 
-/// The credential helper for `LOGIN_FD`. git calls it with `get`, `store` or `erase`; only `get` answers, so nothing
-/// is stored and nothing is erased anywhere.
+/// The credential helper for the login on descriptor `fd`. git calls it with `get`, `store` or `erase`; only `get`
+/// answers, so nothing is stored and nothing is erased anywhere.
 #[cfg(unix)]
-const LOGIN_HELPER: &str = "!f() { test \"$1\" != get || cat <&3; }; f";
+fn login_helper(fd: i32) -> String {
+    format!("!f() {{ test \"$1\" != get || cat <&{fd}; }}; f")
+}
 
-/// What a git command that talks to one remote is given: that remote's transport, and the person's login for it.
+/// What a git command that talks to one remote is given: that remote's transport, and the person's logins for it and
+/// for the proxy in between.
 pub(crate) struct Access {
     endpoint: Endpoint,
     login: Option<Login>,
+    /// The proxy's URL and the password the person keeps for it, when the proxy's URL names only a user.
+    proxy_login: Option<(String, Login)>,
     env: Vec<(OsString, OsString)>,
     ssh_command: Option<String>,
 }
@@ -158,19 +163,24 @@ pub(crate) struct Access {
 impl Access {
     /// Looks up the person's login for an HTTPS endpoint; `git_dir` is the store's own repository.
     pub(crate) fn new(network: &Network, git_dir: &Path, endpoint: Endpoint) -> Result<Self> {
-        let login = match &endpoint {
-            Endpoint::Http { host, path, .. } if HANDS_OVER_LOGINS => {
-                let question = Question { protocol: endpoint.protocol(), host, path };
-                login::find(network, git_dir, &question)?
+        let (mut login, mut proxy_login) = (None, None);
+        if let Endpoint::Http { host, path, .. } = &endpoint
+            && HANDS_OVER_LOGINS
+        {
+            let question = Question { protocol: endpoint.protocol(), host, path: Some(path), username: None };
+            login = login::find(network, git_dir, &question)?;
+            if let Some(proxy) = proxy_user(network, endpoint.protocol()) {
+                let question =
+                    Question { protocol: &proxy.protocol, host: &proxy.host, path: None, username: Some(&proxy.user) };
+                proxy_login = login::find(network, git_dir, &question)?.map(|login| (proxy.url(), login));
             }
-            Endpoint::Local(_) | Endpoint::Http { .. } | Endpoint::Ssh { .. } => None,
-        };
+        }
         let env = PASSED_ON
             .iter()
             .filter_map(|name| network.var(name).map(|value| (OsString::from(name), value.to_os_string())))
             .collect();
         let ssh_command = matches!(endpoint, Endpoint::Ssh { .. }).then(|| ssh_command(network.ssh_config.as_deref()));
-        Ok(Self { endpoint, login, env, ssh_command })
+        Ok(Self { endpoint, login, proxy_login, env, ssh_command })
     }
 
     /// Lets the hardened git command `cmd` use this remote, and only this remote's transport. Called before the
@@ -190,15 +200,18 @@ impl Access {
         }
         cmd.env_remove("HOME").envs(self.env.iter().map(|(k, v)| (k, v)));
         #[cfg(unix)]
-        if let (Some(login), Endpoint::Http { host, .. }) = (&self.login, &self.endpoint) {
-            hand_over(cmd, login, &format!("{protocol}://{host}"))?;
+        if let Endpoint::Http { host, .. } = &self.endpoint {
+            let remote = self.login.as_ref().map(|login| (format!("{protocol}://{host}"), login));
+            let proxy = self.proxy_login.as_ref().map(|(url, login)| (url.clone(), login));
+            hand_over(cmd, remote.into_iter().chain(proxy))?;
         }
         Ok(())
     }
 
     /// `text` with the login taken out, for a message built from what git or a remote said.
     pub(crate) fn redact(&self, text: &str) -> String {
-        self.login.as_ref().map_or_else(|| text.to_string(), |login| login.redact(text))
+        let logins = self.login.iter().chain(self.proxy_login.iter().map(|(_, login)| login));
+        logins.fold(text.to_string(), |text, login| login.redact(&text))
     }
 
     /// What to do about a failure git described in `stderr`, when it is about the login or the host's identity.
@@ -225,30 +238,68 @@ fn shell_quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-/// Gives the login on `LOGIN_FD`, from a pipe filled before git starts, to a credential helper that git asks only
-/// about `url` (`<protocol>://<host>[:<port>]`): never about a proxy, or a host a redirect or a rewrite names.
+/// The proxy git would use for `protocol`, read from the environment in git's own order, when its URL names a user but
+/// no password: then git asks credential helpers for the password.
+fn proxy_user(network: &Network, protocol: &str) -> Option<url::ProxyUser> {
+    // Of each list the last one set wins; an empty one means no proxy.
+    let last_set = |names: &[&str]| names.iter().rev().find_map(|name| network.var(name));
+    let proxy = match protocol {
+        "https" => last_set(&["HTTPS_PROXY", "https_proxy"]),
+        _ => last_set(&["http_proxy"]),
+    };
+    let proxy = proxy.or_else(|| last_set(&["ALL_PROXY", "all_proxy"]))?;
+    url::ProxyUser::parse(proxy.to_str()?)
+}
+
+/// Gives each login, from a pipe filled before git starts, to a credential helper that git asks only about that
+/// login's URL (`<protocol>://<host>[:<port>]`): never about another proxy or host, or one a redirect or a rewrite
+/// names.
 #[cfg(unix)]
-fn hand_over(cmd: &mut Command, login: &Login, url: &str) -> Result<()> {
+fn hand_over<'a>(cmd: &mut Command, logins: impl Iterator<Item = (String, &'a Login)>) -> Result<()> {
     use std::io::Write as _;
     use std::os::fd::{AsRawFd as _, OwnedFd};
     use std::os::unix::process::CommandExt as _;
 
     use crate::error::Error;
 
-    let (reader, mut writer) = std::io::pipe().map_err(Error::io("making a pipe for the login"))?;
-    writer.write_all(login.answer().expose()).map_err(Error::io("handing over the login"))?;
-    drop(writer);
-    let reader = OwnedFd::from(reader);
-    let fd = reader.as_raw_fd();
+    let mut pipes: Vec<OwnedFd> = vec![];
+    let mut moves = [(-1, -1); LOGIN_FDS.len()];
+    // Once, before the scoped helpers: an empty value empties the list of every URL it applies to at that point.
+    cmd.arg("-c").arg("credential.helper=");
+    for ((url, login), (target, slot)) in logins.zip(LOGIN_FDS.into_iter().zip(moves.iter_mut())) {
+        let (reader, mut writer) = std::io::pipe().map_err(Error::io("making a pipe for a login"))?;
+        writer.write_all(login.answer().expose()).map_err(Error::io("handing over a login"))?;
+        drop(writer);
+        let reader = OwnedFd::from(reader);
+        *slot = (reader.as_raw_fd(), target);
+        pipes.push(reader);
+        let helper = login_helper(target);
+        cmd.arg("-c").arg(format!("credential.{url}.helper={helper}"));
+    }
+    if pipes.is_empty() {
+        return Ok(());
+    }
     let inherit = move || {
-        let _owned = &reader;
-        // SAFETY: dup2 and fcntl are async-signal-safe and only touch descriptors of the child.
-        let done = unsafe { if fd == LOGIN_FD { libc::fcntl(fd, libc::F_SETFD, 0) } else { libc::dup2(fd, LOGIN_FD) } };
-        if done < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+        let _owned = &pipes;
+        // Every source is copied out of the way first, so placing one cannot overwrite another.
+        let mut copies = [-1; LOGIN_FDS.len()];
+        for ((source, _), copy) in moves.iter().zip(copies.iter_mut()).filter(|((source, _), _)| *source >= 0) {
+            // SAFETY: fcntl is async-signal-safe and only touches descriptors of the child.
+            *copy = unsafe { libc::fcntl(*source, libc::F_DUPFD_CLOEXEC, 64) };
+            if *copy < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        for ((_, target), copy) in moves.iter().zip(copies).filter(|(_, copy)| *copy >= 0) {
+            // SAFETY: dup2 is async-signal-safe; the copy it leaves at `target` is open across exec.
+            if unsafe { libc::dup2(copy, *target) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
     };
-    // SAFETY: the closure only calls async-signal-safe functions between fork and exec.
+    // SAFETY: the closure allocates nothing and only calls async-signal-safe functions between fork and exec.
     unsafe { cmd.pre_exec(inherit) };
-    cmd.arg("-c").arg("credential.helper=").arg("-c").arg(format!("credential.{url}.helper={LOGIN_HELPER}"));
     Ok(())
 }
 
@@ -268,12 +319,13 @@ mod tests {
         let password = "tok-never-in-argv";
         let login = Login::new(b"someone", Secret(password.as_bytes().to_vec()));
         let endpoint = Endpoint::parse("https://git.example.com:8443/o/r.git").unwrap();
-        let access = Access { endpoint, login: Some(login.unwrap()), env: vec![], ssh_command: None };
+        let access =
+            Access { endpoint, login: Some(login.unwrap()), proxy_login: None, env: vec![], ssh_command: None };
         let mut cmd = Command::new("git");
         access.configure(&mut cmd).unwrap();
         let args = args(&cmd);
         let helpers: Vec<&String> = args.iter().filter(|a| a.starts_with("credential.")).collect();
-        let scoped = format!("credential.https://git.example.com:8443.helper={LOGIN_HELPER}");
+        let scoped = format!("credential.https://git.example.com:8443.helper={}", login_helper(3));
         assert_eq!(helpers, [&"credential.helper=".to_string(), &scoped], "a helper any host may ask");
         for setting in ["http.followRedirects=false", "http.sslVerify=true", "http.lowSpeedTime=60"] {
             assert!(args.contains(&setting.to_string()), "{setting}: {args:?}");

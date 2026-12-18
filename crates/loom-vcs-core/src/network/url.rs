@@ -157,6 +157,37 @@ fn percent_decoded(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A proxy whose URL names a user but no password: git asks credential helpers for the password, at the proxy's own
+/// URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProxyUser {
+    pub(crate) protocol: String,
+    pub(crate) host: String,
+    pub(crate) user: String,
+}
+
+impl ProxyUser {
+    /// Reads a proxy URL as git does (`http://` when it names no scheme). `None` when it names no user, already has a
+    /// password, or is not one git and a credential helper would read the same way.
+    pub(crate) fn parse(url: &str) -> Option<Self> {
+        let (protocol, rest) = url.split_once("://").unwrap_or(("http", url));
+        let authority = rest.split(['/', '?', '#']).next()?;
+        let (user, host_port) = authority.rsplit_once('@')?;
+        let user = percent_decoded(user);
+        let valid = |text: &str| !text.is_empty() && !text.chars().any(char::is_control);
+        let protocol_ok = protocol.chars().all(|c| c.is_ascii_alphanumeric());
+        if user.contains(':') || !valid(&user) || !protocol_ok || protocol.is_empty() {
+            return None;
+        }
+        Some(Self { protocol: protocol.to_ascii_lowercase(), host: host(host_port).ok()?, user })
+    }
+
+    /// The URL git matches a credential helper against for this proxy.
+    pub(crate) fn url(&self) -> String {
+        format!("{}://{}", self.protocol, self.host)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -211,6 +242,23 @@ mod tests {
             let refused = Endpoint::parse(url).unwrap_err();
             assert!(refused.contains(why), "{url}: {refused}");
             assert!(!refused.contains(url), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_proxy_naming_a_user_without_a_password_is_read_as_git_reads_it() {
+        let alice = |protocol: &str, host: &str| ProxyUser {
+            protocol: protocol.into(),
+            host: host.into(),
+            user: "alice".into(),
+        };
+        assert_eq!(ProxyUser::parse("http://alice@proxy.example:3128"), Some(alice("http", "proxy.example:3128")));
+        assert_eq!(ProxyUser::parse("alice@proxy.example:3128/"), Some(alice("http", "proxy.example:3128")));
+        assert_eq!(ProxyUser::parse("HTTPS://alice@p:1"), Some(alice("https", "p:1")));
+        assert_eq!(ProxyUser::parse("http://al%69ce@p:1").map(|p| p.user), Some("alice".into()));
+        assert_eq!(ProxyUser::parse("http://alice@p:1").unwrap().url(), "http://p:1");
+        for none in ["http://proxy:3128", "http://alice:pw@proxy:3128", "http://@proxy:1", "http://alice@-x:1", ""] {
+            assert_eq!(ProxyUser::parse(none), None, "{none}");
         }
     }
 
