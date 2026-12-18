@@ -72,21 +72,36 @@ impl Person {
         Self { home, bin, extra: vec![] }
     }
 
-    /// A credential helper that answers every `get` with `password` for the user `someone`, after `delay` seconds.
-    fn helper_after(&self, password: &str, delay: u32) {
-        let log = self.log_path();
-        let script = format!(
-            "#!/bin/sh\necho \"helper $1 $(grep -E '^(protocol|host)=' | tr '\\n' ' ')\" >> '{}'\nsleep {delay}\n\
-             [ \"$1\" = get ] && printf 'username=someone\\npassword={password}\\n'\nexit 0\n",
-            log.display()
+    /// A credential helper that answers `get` after `delay` seconds: for each `(host, user, password)` whose host is
+    /// asked about, with that login; with `None` as the host, for any host.
+    fn helper_with(&self, answers: &[(Option<&str>, &str, &str)], delay: u32) {
+        let mut script = format!(
+            "#!/bin/sh\ninput=$(cat)\n\
+             echo \"helper $1 $(printf '%s\\n' \"$input\" | grep -E '^(protocol|host)=' | tr '\\n' ' ')\" >> '{}'\n\
+             sleep {delay}\n[ \"$1\" = get ] || exit 0\n",
+            self.log_path().display()
         );
+        for (host, user, password) in answers {
+            let answer = format!("{{ printf 'username={user}\\npassword={password}\\n'; exit 0; }}");
+            match host {
+                Some(host) => {
+                    script.push_str(&format!("printf '%s\\n' \"$input\" | grep -qx 'host={host}' && {answer}\n"))
+                }
+                None => script.push_str(&format!("{answer}\n")),
+            }
+        }
         let helper = self.executable("credential-helper", &script);
-        std::fs::write(self.home.join(".gitconfig"), format!("[credential]\n\thelper = {}\n", helper.display()))
-            .unwrap();
+        self.use_helper(&helper.display().to_string());
     }
 
+    /// A credential helper that answers every `get`, for any host, with `password` for the user `someone`.
     fn helper(&self, password: &str) {
-        self.helper_after(password, 0);
+        self.helper_with(&[(None, "someone", password)], 0);
+    }
+
+    /// Names `helper` in the person's git configuration as their credential helper.
+    fn use_helper(&self, helper: &str) {
+        std::fs::write(self.home.join(".gitconfig"), format!("[credential]\n\thelper = {helper}\n")).unwrap();
     }
 
     fn executable(&self, name: &str, script: &str) -> PathBuf {
@@ -172,7 +187,7 @@ fn a_proxy_that_asks_for_a_login_is_never_given_the_remote_s() {
     server.require_password(TOKEN);
     let proxy = RefusingProxy::start();
     let mut person = Person::new(&w.path("person"));
-    person.helper(TOKEN);
+    person.helper_with(&[(Some(&server.host()), "someone", TOKEN)], 0);
     person.extra.push(("http_proxy".into(), proxy.url_with_user("alice")));
     let store = w.store(person.network());
 
@@ -183,12 +198,65 @@ fn a_proxy_that_asks_for_a_login_is_never_given_the_remote_s() {
 }
 
 #[test]
+fn a_proxy_naming_only_a_user_gets_the_password_the_person_keeps_for_it_and_nothing_else() {
+    let w = world();
+    let server = hosted(&w);
+    server.require_password(TOKEN);
+    let proxy = RefusingProxy::start();
+    let proxy_url = proxy.url_with_user("alice");
+    let proxy_host = proxy_url.rsplit_once('@').unwrap().1.to_string();
+    let mut person = Person::new(&w.path("person"));
+    person.helper_with(&[(Some(&server.host()), "someone", TOKEN), (Some(&proxy_host), "alice", "proxy-pass")], 0);
+    person.extra.push(("http_proxy".into(), proxy_url));
+    let store = w.store(person.network());
+
+    // The proxy refuses every request; what counts is what it was given.
+    assert!(store.fetch("origin", &server.url("o/r.git"), &prov("a")).is_err());
+    let given = proxy.authorizations();
+    assert!(!given.is_empty() && given.iter().all(|login| login == "alice:proxy-pass"), "{given:?}");
+    assert!(
+        person.lookups().contains(&format!("helper get protocol=http host={proxy_host} ")),
+        "{:?}",
+        person.lookups()
+    );
+}
+
+#[test]
+fn a_credential_helper_is_never_found_through_a_relative_path_entry() {
+    let w = world();
+    let server = hosted(&w);
+    server.require_password(TOKEN);
+    let planted = w.path("planted");
+    std::fs::create_dir_all(&planted).unwrap();
+    let mut person = Person::new(&w.path("person"));
+    let log = w.path("planted.log");
+    let script = format!("#!/bin/sh\necho ran >> '{}'\nprintf 'username=x\\npassword={TOKEN}\\n'\n", log.display());
+    let helper = person.executable("git-credential-planted", &script);
+    std::fs::rename(&helper, planted.join("git-credential-planted")).unwrap();
+    person.use_helper("planted");
+    // A relative entry that leads from this test's directory to the planted helper.
+    let cwd = std::env::current_dir().unwrap();
+    let relative = format!(
+        "{}{}",
+        "../".repeat(cwd.components().count() - 1),
+        planted.display().to_string().trim_start_matches('/')
+    );
+    assert!(Path::new(&relative).join("git-credential-planted").is_file(), "{relative}");
+    person.extra.push(("PATH".into(), format!("{relative}:{}", std::env::var("PATH").unwrap())));
+    let store = w.store(person.network());
+
+    let message = refused(store.fetch("origin", &server.url("o/r.git"), &prov("a")));
+    assert!(message.contains("keeps none for it"), "{message}");
+    assert!(!log.exists(), "the planted helper ran");
+}
+
+#[test]
 fn a_credential_helper_that_does_not_answer_in_time_is_stopped_with_what_to_do() {
     let w = world();
     let server = hosted(&w);
     server.require_password(TOKEN);
     let person = Person::new(&w.path("person"));
-    person.helper_after(TOKEN, 30);
+    person.helper_with(&[(None, "someone", TOKEN)], 30);
     let network = person.network().with_lookup_timeout(std::time::Duration::from_secs(1));
     let store = w.store(network);
 

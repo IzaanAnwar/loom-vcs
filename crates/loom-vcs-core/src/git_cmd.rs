@@ -70,8 +70,12 @@ pub fn command(git_dir: &Path) -> Result<Command> {
 /// The `PATH` git and the programs it starts are found on: this process's, without empty, `.` or relative entries,
 /// which would find a program planted in whatever directory git runs in.
 pub(crate) fn search_path() -> std::ffi::OsString {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let absolute: Vec<_> = std::env::split_paths(&path).filter(|dir| dir.is_absolute()).collect();
+    absolute_entries(&std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// The absolute entries of a `PATH`, in order.
+pub(crate) fn absolute_entries(path: &OsStr) -> std::ffi::OsString {
+    let absolute: Vec<_> = std::env::split_paths(path).filter(|dir| dir.is_absolute()).collect();
     std::env::join_paths(absolute).unwrap_or_default()
 }
 
@@ -208,6 +212,16 @@ mod tests {
             let dir = bare(config);
             assert!(matches!(command(dir.path()), Err(Error::Refused(_))), "not refused: {config}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_is_searched_for_only_in_absolute_directories() {
+        let path = OsStr::new(":.:bin:/usr/bin::../x:/bin:");
+        assert_eq!(absolute_entries(path), "/usr/bin:/bin");
+        let searched = search_path();
+        assert!(std::env::split_paths(&searched).all(|dir| dir.is_absolute()), "{searched:?}");
+        assert_eq!(searched, absolute_entries(&std::env::var_os("PATH").unwrap_or_default()));
     }
 
     #[test]

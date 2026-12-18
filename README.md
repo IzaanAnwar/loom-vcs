@@ -28,8 +28,9 @@ commands. The library can:
   same disk.
 - **Use the logins you already have.** Over https it asks your git credential helper: the system keychain, Git
   Credential Manager, or a host's CLI set up as one (`gh auth setup-git`, `glab auth login`). It depends on no host's
-  tool. The login is given only for the remote's own host, never to a proxy or another host, and never stored,
-  changed or erased, or put in a file, an argument, a URL or a message. Over ssh it uses your keys, agent and
+  tool. Each login goes only to the host it is for: the remote's to the remote, and a proxy's password (for a proxy
+  URL that names only a user) to that proxy. None is ever stored, changed or erased, or put in a file, an argument, a
+  URL or a message. Over ssh it uses your keys, agent and
   `~/.ssh/config`, and trusts only hosts already in your `known_hosts`. It never prompts: when a login is missing or
   refused, or a credential helper does not answer within 30 seconds, the error says what to do. Plain http is refused
   except to this machine, redirects are not followed, and a stalled transfer is given up.

@@ -92,12 +92,12 @@ impl Login {
     }
 }
 
-/// What a login is asked for: the remote's protocol (`https`, or `http` on this machine), host (with its port, if any)
-/// and path.
+/// What a login is asked for: a protocol, a host (with its port, if any), and the path or the user name when known.
 pub(crate) struct Question<'a> {
     pub(crate) protocol: &'a str,
     pub(crate) host: &'a str,
-    pub(crate) path: &'a str,
+    pub(crate) path: Option<&'a str>,
+    pub(crate) username: Option<&'a str>,
 }
 
 /// The person's login for a remote, or `None` when they keep none for it: `git credential fill` with their own git
@@ -111,8 +111,11 @@ pub(crate) fn find(network: &Network, git_dir: &Path, question: &Question<'_>) -
     crate::git_cmd::refuse_risky_config(git_dir)?;
     let mut cmd = lookup_command(network, &git);
     cmd.arg("--git-dir").arg(git_dir).args(["-c", "core.askPass=", "credential", "fill"]);
-    let Question { protocol, host, path } = question;
-    let input = format!("protocol={protocol}\nhost={host}\npath={path}\n\n");
+    let Question { protocol, host, path, username } = question;
+    let mut input = format!("protocol={protocol}\nhost={host}\n");
+    input.extend(path.map(|path| format!("path={path}\n")));
+    input.extend(username.map(|username| format!("username={username}\n")));
+    input.push('\n');
     let Some(answer) = run(cmd, input.as_bytes(), network)? else { return Ok(None) };
     let (mut username, mut password) = (None, None);
     for line in answer.expose().split(|b| *b == b'\n') {
@@ -129,7 +132,8 @@ pub(crate) fn find(network: &Network, git_dir: &Path, question: &Question<'_>) -
 }
 
 /// A command run with the person's environment, minus anything that would make it prompt, trace or point git at
-/// another repository.
+/// another repository, and with only the absolute entries of their `PATH`, through which git finds a helper named
+/// `git-credential-<name>`.
 fn lookup_command(network: &Network, program: &Path) -> Command {
     let kept = |name: &OsStr| {
         let name = name.to_string_lossy();
@@ -141,6 +145,7 @@ fn lookup_command(network: &Network, program: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear()
         .envs(network.vars().filter(|(name, _)| kept(name)))
+        .env("PATH", crate::git_cmd::absolute_entries(network.var("PATH").unwrap_or_default()))
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never");
     cmd
@@ -151,7 +156,8 @@ const MAX_OUTPUT: usize = MAX_ANSWER + 1024;
 
 /// Runs a lookup and returns what it printed, or `None` when it found nothing (any failure). One that does not finish
 /// in time is stopped with everything it started, and is an error: a helper waiting for someone must not hold up a
-/// fetch or push, and the remote's lock, for good.
+/// fetch or push, and the remote's lock, for good. Its output is read on a thread of its own that is left behind
+/// after the deadline, so a process that escaped the stop and still holds the pipe cannot hold the lookup.
 fn run(mut cmd: Command, input: &[u8], network: &Network) -> Result<Option<Secret>> {
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(unix)]
@@ -161,36 +167,34 @@ fn run(mut cmd: Command, input: &[u8], network: &Network) -> Result<Option<Secre
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Error::io("looking up a login")(e)),
     };
-    let (mut stdin, stdout) = (child.stdin.take().expect("piped stdin"), child.stdout.take().expect("piped stdout"));
+    // A few hundred bytes, well inside a pipe's buffer. A helper that does not read them only makes the write fail.
+    let _ = child.stdin.take().expect("piped stdin").write_all(input);
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (sender, printed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(read_bounded(stdout)));
     let deadline = Instant::now() + network.lookup_timeout;
-    let (status, printed) = std::thread::scope(|scope| {
-        // A helper that stops reading early only makes the write fail; its answer is what counts.
-        scope.spawn(move || stdin.write_all(input));
-        let printed = scope.spawn(move || read_bounded(stdout));
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(Some(status)),
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-                Ok(None) => {
-                    stop(&mut child);
-                    break Ok(None);
-                }
-                Err(e) => {
-                    stop(&mut child);
-                    break Err(e);
-                }
-            }
-        };
-        (status, printed.join().expect("reading a lookup's output"))
-    });
-    let status = status.map_err(Error::io("looking up a login"))?;
-    let Some(status) = status else {
-        return Err(Error::Unavailable(format!(
-            "your git credential helper did not answer within {} s. It may be waiting for you: a locked keychain, a fingerprint or a \
-             sign-in prompt. Unlock or answer it, then try again",
+    let timed_out = || {
+        Error::Unavailable(format!(
+            "your git credential helper did not answer within {} s. It may be waiting for you: a locked keychain, a \
+             fingerprint or a sign-in prompt. Unlock or answer it, then try again",
             network.lookup_timeout.as_secs()
-        )));
+        ))
     };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                stop(&mut child);
+                return Err(timed_out());
+            }
+            Err(e) => {
+                stop(&mut child);
+                return Err(Error::io("looking up a login")(e));
+            }
+        }
+    };
+    let printed = printed.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_| timed_out())?;
     Ok(printed.filter(|_| status.success()))
 }
 
@@ -247,10 +251,33 @@ mod tests {
         assert!(Login::new(b"a", Secret(long)).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_lookup_is_never_held_by_a_process_that_escaped_its_stop_and_keeps_the_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("escaped.pid");
+        // The helper exits at once; its child leaves the process group, keeps stdout, and outlives the deadline.
+        let script = format!(
+            "perl -e 'setpgrp(0, 0); open(my $f, \">\", \"{}\"); print $f $$; close $f; sleep 600' & exit 0",
+            pid_file.display()
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+        let network = Network::isolated().with_lookup_timeout(Duration::from_secs(1));
+        let outcome = run(cmd, b"", &network);
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+        assert!(
+            matches!(outcome, Err(Error::Unavailable(ref m)) if m.contains("did not answer within 1 s")),
+            "{outcome:?}"
+        );
+    }
+
     #[test]
     fn nothing_is_looked_up_without_a_path_to_look_on() {
         let dir = tempfile::tempdir().unwrap();
-        let question = Question { protocol: "https", host: "example.com", path: "r.git" };
+        let question = Question { protocol: "https", host: "example.com", path: Some("r.git"), username: None };
         assert!(find(&Network::isolated(), dir.path(), &question).unwrap().is_none());
     }
 }
