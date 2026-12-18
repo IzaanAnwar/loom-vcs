@@ -14,8 +14,6 @@ pub struct Evidence {
     pub at_name: Found,
     /// The slot the pending record names: `next`'s for a create or an update, the archived generation's otherwise.
     pub in_slot: Found,
-    /// Whether `next` is still in its build directory, which a power cut before the slot rename was flushed leaves.
-    pub in_build: bool,
 }
 
 /// What to do.
@@ -25,8 +23,6 @@ pub enum Recovery {
     Finish(Option<Obstruction>),
     /// The act did not happen: do it again, by exchange for an update and by a no-replace rename otherwise.
     PublishAgain,
-    /// Rename `next` from its build directory into its slot, then look again.
-    MoveBuildToSlot,
     /// `next` never became live and never will: retire it, and report why.
     RetireNext(Obstruction),
     /// The act swapped `next` with something loom did not make: swap back, retire `next`, and report.
@@ -42,9 +38,6 @@ pub enum Recovery {
 /// The recovery table's row for this evidence.
 pub fn decide(kind: PendingKind, found: Evidence) -> Recovery {
     use Found::{Absent, Foreign, Next, Prior};
-    if found.in_slot == Absent && found.in_build && found.at_name != Next && kind != PendingKind::Archive {
-        return Recovery::MoveBuildToSlot;
-    }
     match (kind, found.at_name, found.in_slot) {
         (PendingKind::Create, Next, Absent) => Recovery::Finish(None),
         (PendingKind::Create, Absent, Next) => Recovery::PublishAgain,
@@ -63,6 +56,7 @@ pub fn decide(kind: PendingKind, found: Evidence) -> Recovery {
         (PendingKind::Archive, Prior, Absent) => Recovery::RenameAgain,
         (PendingKind::Archive, Absent, Foreign) => Recovery::RenameForeignBack,
         (PendingKind::Archive, Foreign, Prior) => Recovery::Finish(Some(Obstruction::ForeignAtName)),
+        (PendingKind::Archive, Foreign, Absent) => Recovery::Refuse(Obstruction::ForeignAtName),
 
         _ => Recovery::Refuse(Obstruction::Unrecognised),
     }
