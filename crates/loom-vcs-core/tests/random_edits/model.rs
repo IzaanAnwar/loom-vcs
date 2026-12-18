@@ -1,6 +1,7 @@
 //! The test's own model of what a commit holds and how jj merges it, and of what loom-vcs last saw in a copy.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{TEXTS, TYPED};
 
@@ -31,9 +32,16 @@ pub(super) enum Cell {
     Plain(Option<Entry>),
     Dir(BTreeMap<String, Cell>),
     Conflict(Vec<(Option<Entry>, i32)>),
-    /// Not worked out here.
-    Unknown,
+    /// Not worked out exactly: what is known is that the change has this entry, alone or as a side. Left when what an
+    /// agent did meets a value the test could not work out.
+    Holds(Option<Entry>),
+    /// A conflict an agent typed `text` above, saved into a change that had moved: some side starts with `text`.
+    TypedAbove(String),
 }
+
+/// How many checks met a value that was not worked out exactly, and how many there were.
+pub(super) static PARTIAL_CHECKS: AtomicUsize = AtomicUsize::new(0);
+pub(super) static CHECKS: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) type Cells = BTreeMap<String, Cell>;
 
@@ -68,6 +76,39 @@ impl Cell {
         match plain {
             Some(dir) => Cell::Plain((!cells.is_empty()).then_some(Entry::Dir(dir))),
             None => Cell::Dir(cells),
+        }
+    }
+
+    /// The cell as entries, each added or removed a number of times. A directory with conflicts inside is a tree that
+    /// takes one side of each, plus, per conflict, one tree for each of its sides less that tree.
+    pub(super) fn as_terms(&self) -> Option<Vec<(Option<Entry>, i32)>> {
+        match self {
+            Cell::Plain(entry) => Some(vec![(entry.clone(), 1)]),
+            Cell::Conflict(terms) => Some(terms.clone()),
+            Cell::Dir(cells) => {
+                let children: BTreeMap<&String, Vec<(Option<Entry>, i32)>> =
+                    cells.iter().map(|(name, cell)| Some((name, cell.as_terms()?))).collect::<Option<_>>()?;
+                let first_side = |terms: &[(Option<Entry>, i32)]| terms.iter().find(|(_, n)| *n > 0).unwrap().0.clone();
+                let base: Tree =
+                    children.iter().filter_map(|(name, terms)| Some(((*name).clone(), first_side(terms)?))).collect();
+                let with = |name: &String, entry: &Option<Entry>| {
+                    let mut tree = base.clone();
+                    match entry {
+                        Some(entry) => tree.insert(name.clone(), entry.clone()),
+                        None => tree.remove(name),
+                    };
+                    Some(Entry::Dir(tree)).filter(|dir| *dir != Entry::Dir(Tree::new()))
+                };
+                let mut terms = vec![(Some(Entry::Dir(base.clone())).filter(|_| !base.is_empty()), 1)];
+                for (name, sides) in &children {
+                    if sides.len() > 1 {
+                        terms.extend(sides.iter().map(|(entry, n)| (with(name, entry), *n)));
+                        terms.push((terms[0].0.clone(), -1));
+                    }
+                }
+                Some(terms)
+            }
+            Cell::Holds(_) | Cell::TypedAbove(_) => None,
         }
     }
 
@@ -108,6 +149,22 @@ impl Cell {
             Cell::Plain(Some(Entry::File { text, .. })) => Some(text.clone()),
             Cell::Conflict(_) => self.shown_text(),
             _ => None,
+        }
+    }
+
+    /// Whether `value`, worked out exactly, has what this partly known value says.
+    fn is_met_by(&self, value: &Cell) -> bool {
+        let adds: Vec<Option<Entry>> = match value {
+            Cell::Plain(entry) => vec![entry.clone()],
+            Cell::Conflict(terms) => terms.iter().filter(|(_, n)| *n > 0).map(|(entry, _)| entry.clone()).collect(),
+            _ => vec![],
+        };
+        match self {
+            Cell::Holds(entry) => adds.contains(entry),
+            Cell::TypedAbove(text) => adds
+                .iter()
+                .any(|entry| matches!(entry, Some(Entry::File { text: side, .. }) if side.starts_with(text.as_str()))),
+            _ => false,
         }
     }
 
@@ -184,17 +241,19 @@ pub(super) fn carry(current: &Cell, before: &Cell, after: &Cell) -> Cell {
         return after.clone();
     }
     let parts = [(current, 1), (before, -1), (after, 1)];
-    let whole = |cell: &Cell, sign: i32| match cell {
-        Cell::Plain(entry) => Some(vec![(entry.clone(), sign)]),
-        Cell::Conflict(terms) => Some(terms.iter().map(|(entry, n)| (entry.clone(), n * sign)).collect()),
-        _ => None,
-    };
-    let terms: Option<Vec<_>> = parts.iter().map(|(cell, sign)| whole(cell, *sign)).collect();
+    let terms: Option<Vec<_>> = parts
+        .iter()
+        .map(|(cell, sign)| Some(cell.as_terms()?.into_iter().map(|(entry, n)| (entry, n * sign)).collect::<Vec<_>>()))
+        .collect();
     if let Some(terms) = terms {
         return merge(&terms.concat());
     }
     let dirs: Option<Vec<Cells>> = parts.iter().map(|(cell, _)| cell.children()).collect();
-    dirs.map_or(Cell::Unknown, |dirs| Cell::dir(carry_all(&dirs[0], &dirs[1], &dirs[2])))
+    match (dirs, after) {
+        (Some(dirs), _) => Cell::dir(carry_all(&dirs[0], &dirs[1], &dirs[2])),
+        (None, Cell::Plain(entry)) => Cell::Holds(entry.clone()),
+        (None, partial) => partial.clone(),
+    }
 }
 
 pub(super) fn carry_all(current: &Cells, before: &Cells, after: &Cells) -> Cells {
@@ -235,8 +294,13 @@ pub(super) fn conflicts_in(dir: &str, cells: &Cells, out: &mut Vec<String>) {
 
 /// Whether two accounts agree where both are worked out.
 pub(super) fn agree(one: &Cell, other: &Cell) -> bool {
+    CHECKS.fetch_add(1, Ordering::Relaxed);
     match (one, other) {
-        (Cell::Unknown, _) | (_, Cell::Unknown) => true,
+        (partial @ (Cell::Holds(_) | Cell::TypedAbove(_)), other)
+        | (other, partial @ (Cell::Holds(_) | Cell::TypedAbove(_))) => {
+            PARTIAL_CHECKS.fetch_add(1, Ordering::Relaxed);
+            partial.is_met_by(other)
+        }
         (Cell::Dir(_), _) | (_, Cell::Dir(_)) => match (one.children(), other.children()) {
             (Some(one), Some(other)) => agree_all(&one, &other),
             _ => false,
@@ -284,7 +348,7 @@ pub(super) fn stands_for(new: Option<&Entry>, old: Option<&Entry>, of: &Cell, sa
             // Nothing saved yet says nothing. A save that kept no side with the typed line lost the conflict.
             match saved {
                 saved if saved.has_side(TYPED[0]) => saved.clone(),
-                &NOTHING => Cell::Unknown,
+                &NOTHING => Cell::TypedAbove(TYPED[0].to_string()),
                 _ => Cell::Conflict(vec![]),
             }
         }
@@ -299,40 +363,45 @@ pub(super) fn stands_for_all(new: &Tree, old: &Tree, of: &Cells, saved: &Cells) 
 }
 
 impl Seen {
-    /// The account after an update moved files: where the disk changed, it holds what the change has there.
+    /// What was seen, once an update turned `before` on disk into `after`: where it changed a file, it put there what
+    /// `change` has.
     pub(super) fn after_moves(&self, before: &Tree, after: &Tree, change: &Cells) -> Seen {
-        let mut seen = self.clone();
-        for name in ["a", "b", "i.log"] {
-            let (was, is) = (before.get(name), after.get(name));
-            if was == is {
-                continue;
-            }
-            if let Some(Entry::File { .. } | Entry::Link(_)) = is {
-                seen.disk.insert(name.into(), is.unwrap().clone());
-                seen.of.insert(name.into(), cell_at(change, name));
-                continue;
-            }
-            let dir = |entry: Option<&Entry>| match entry {
-                Some(Entry::Dir(dir)) => dir.clone(),
-                _ => Tree::new(),
-            };
-            let (was, is) = (dir(was), dir(is));
-            let (mut disk, mut of) = (dir(self.disk.get(name)), cell_at(&self.of, name).children().unwrap_or_default());
-            let target = cell_at(change, name).children().unwrap_or_default();
-            for child in ["x", "y"] {
-                if was.get(child) != is.get(child) {
-                    of.insert(child.into(), cell_at(&target, child));
-                    disk.remove(child);
-                    disk.extend(is.get(child).map(|entry| (child.to_string(), entry.clone())));
-                }
-            }
-            seen.disk.remove(name);
-            if !disk.is_empty() {
-                seen.disk.insert(name.into(), Entry::Dir(disk));
-            }
-            seen.of.insert(name.into(), Cell::dir(of));
-        }
-        seen.of.retain(|_, cell| *cell != NOTHING);
-        seen
+        let (disk, of) = moved(&self.disk, &self.of, before, after, change);
+        Seen { disk, of }
     }
+}
+
+fn moved(disk: &Tree, of: &Cells, before: &Tree, after: &Tree, change: &Cells) -> (Tree, Cells) {
+    let (mut disk, mut of) = (disk.clone(), of.clone());
+    let as_dir = |entry: Option<&Entry>| match entry {
+        Some(Entry::Dir(dir)) => Some(dir.clone()),
+        None => Some(Tree::new()),
+        _ => None,
+    };
+    let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    for name in names {
+        let (was, is) = (before.get(name), after.get(name));
+        if was == is {
+            continue;
+        }
+        if let (Some(was), Some(is)) = (as_dir(was), as_dir(is)) {
+            let inner_disk = as_dir(disk.get(name)).unwrap_or_default();
+            let inner_of = cell_at(&of, name).children().unwrap_or_default();
+            let inner_change = cell_at(change, name).children().unwrap_or_default();
+            let (inner_disk, inner_of) = moved(&inner_disk, &inner_of, &was, &is, &inner_change);
+            disk.remove(name);
+            if !inner_disk.is_empty() {
+                disk.insert(name.clone(), Entry::Dir(inner_disk));
+            }
+            of.insert(name.clone(), Cell::dir(inner_of));
+        } else {
+            match is {
+                Some(entry) => disk.insert(name.clone(), entry.clone()),
+                None => disk.remove(name),
+            };
+            of.insert(name.clone(), cell_at(change, name));
+        }
+    }
+    of.retain(|_, cell| *cell != NOTHING);
+    (disk, of)
 }

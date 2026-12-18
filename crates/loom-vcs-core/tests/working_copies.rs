@@ -867,6 +867,19 @@ fn a_conflict_with_a_deleted_side_keeps_its_sides_when_another_is_resolved() {
     }
 }
 
+#[test]
+fn a_resolution_with_lines_shorter_than_any_marker_is_saved_as_typed() {
+    let (env, wc) = behind(&[("m.txt", "0\n")], &[("m.txt", Some("theirs\n"))]);
+    write(&wc, "m.txt", "mine\n");
+    env.store.update("w", &wc, &prov("a")).unwrap();
+    assert_eq!(change(&env).conflicted_paths, vec!["m.txt"]);
+    let typed = "<\nleft\n|\nbase\n=\nright\n>\n";
+    write(&wc, "m.txt", typed);
+    let saved = env.store.snapshot("w", &wc, &prov("a")).unwrap();
+    assert!(saved.change.conflicted_paths.is_empty(), "{saved:?}");
+    assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), "m.txt").unwrap().unwrap(), typed.as_bytes());
+}
+
 /// The text of a conflict between `first` and `second` over `base` in git's style, `None` being a deletion.
 fn git_style(first: Option<&str>, base: &str, second: Option<&str>) -> String {
     let side = |text: Option<&str>| text.unwrap_or_default().to_string();

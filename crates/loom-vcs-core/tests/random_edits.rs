@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, Command, Stdio};
+use std::sync::atomic::Ordering;
 
 use common::{Env, prov};
 use files::{put, read_entry, remove};
@@ -154,6 +155,9 @@ struct World {
     /// Commits of trunk, which nobody moves.
     fixed: HashSet<String>,
     commits: HashMap<String, Cells>,
+    /// Trees and file texts read with git so far: each is read once.
+    trees: HashMap<String, Tree>,
+    texts: HashMap<String, String>,
     steps: Vec<String>,
 }
 
@@ -171,6 +175,8 @@ impl World {
             fixed: [root, trunk.clone()].into(),
             trunk,
             commits: HashMap::new(),
+            trees: HashMap::new(),
+            texts: HashMap::new(),
             steps: vec![],
         };
         for n in 0..1 + world.random.below(3) {
@@ -202,16 +208,24 @@ impl World {
         out.stdout
     }
 
-    fn git_tree(&self, id: &str) -> Tree {
-        let mut tree = Tree::new();
+    fn git_tree(&mut self, id: &str) -> Tree {
+        if let Some(tree) = self.trees.get(id) {
+            return tree.clone();
+        }
         let listed = String::from_utf8(self.git(&["ls-tree", "-r", "-z", id])).unwrap();
-        for line in listed.split_terminator('\0') {
-            let (meta, path) = line.split_once('\t').unwrap();
-            let [mode, _, blob] = meta.split(' ').collect::<Vec<_>>()[..] else { panic!("{line}") };
-            if path == ".gitignore" {
-                continue;
-            }
-            let text = String::from_utf8(self.git(&["cat-file", "blob", blob])).unwrap();
+        let entries: Vec<(&str, &str, &str)> = listed
+            .split_terminator('\0')
+            .map(|line| {
+                let (meta, path) = line.split_once('\t').unwrap();
+                let [mode, _, blob] = meta.split(' ').collect::<Vec<_>>()[..] else { panic!("{line}") };
+                (mode, blob, path)
+            })
+            .filter(|(_, _, path)| *path != ".gitignore")
+            .collect();
+        self.read_texts(entries.iter().map(|(_, blob, _)| *blob));
+        let mut tree = Tree::new();
+        for (mode, blob, path) in entries {
+            let text = self.texts[blob].clone();
             let entry = match mode {
                 "120000" => Entry::Link(text),
                 mode => Entry::File { text, executable: mode == "100755" },
@@ -228,7 +242,36 @@ impl World {
                 },
             }
         }
+        self.trees.insert(id.into(), tree.clone());
         tree
+    }
+
+    /// Reads the texts of the blobs not read yet, with one git process.
+    fn read_texts<'a>(&mut self, blobs: impl Iterator<Item = &'a str>) {
+        let missing: Vec<&str> = blobs.filter(|blob| !self.texts.contains_key(*blob)).collect();
+        if missing.is_empty() {
+            return;
+        }
+        let mut git = Command::new("git")
+            .arg("--git-dir")
+            .arg(self.env.store.git_dir())
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        git.stdin.take().unwrap().write_all(format!("{}\n", missing.join("\n")).as_bytes()).unwrap();
+        let out = git.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let mut rest = &out.stdout[..];
+        for blob in missing {
+            let header_end = rest.iter().position(|byte| *byte == b'\n').unwrap();
+            let header = std::str::from_utf8(&rest[..header_end]).unwrap();
+            let size: usize = header.rsplit(' ').next().unwrap().parse().expect(header);
+            let text = String::from_utf8(rest[header_end + 1..header_end + 1 + size].to_vec()).unwrap();
+            self.texts.insert(blob.to_string(), text);
+            rest = &rest[header_end + 2 + size..];
+        }
     }
 
     /// What a commit holds, read with git. A conflicted commit names its trees in turn: one added, one removed.
@@ -708,6 +751,8 @@ fn what_agents_do_is_saved_and_never_undone() {
             });
         }
     });
+    let (partial, checks) = (PARTIAL_CHECKS.load(Ordering::Relaxed), CHECKS.load(Ordering::Relaxed));
+    eprintln!("{partial} of {checks} checks met a value not worked out exactly");
     let failures = failures.into_inner().unwrap();
     assert!(failures.is_empty(), "{} of {count} seeds failed\n{}", failures.len(), failures.join("\n\n"));
 }
