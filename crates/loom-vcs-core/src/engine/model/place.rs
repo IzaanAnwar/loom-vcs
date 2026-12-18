@@ -81,8 +81,7 @@ pub(super) fn stage_part(stage: &Path, part: &str) -> Result<PathBuf> {
 /// Makes a complete stage durable, before anything says that files are moved from it.
 pub(super) fn sync_stage(stage: &Path) -> Result<()> {
     durable::sync_tree(stage)?;
-    stage.parent().map_or(Ok(()), durable::sync_dir)?;
-    durable::barrier(stage)
+    stage.parent().map_or(Ok(()), durable::sync_dir)
 }
 
 /// Removes a stage nobody needs any more.

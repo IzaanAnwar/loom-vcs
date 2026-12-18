@@ -3,7 +3,8 @@
 //! A file's content and its name are lost apart. A name is an entry of its directory: it stays if the directory was
 //! flushed while it held that file, and the file system may keep it without that too. Content stays only if that very
 //! file was flushed, so a name can outlive it and hold nothing or a part. Files are told apart by identity, not by
-//! name, so a file flushed under one name and then renamed keeps its content.
+//! name, so a file flushed under one name and then renamed keeps its content. A rename is whole: a file whose new name
+//! is lost is back under its old one.
 //!
 //! What another program flushes before it gives a file its name is not in the journal: jj's operations, metadata
 //! tables, index and working-copy states.
@@ -121,6 +122,7 @@ pub fn power_cut(root: &Path, before: &Tree, journal: &Path, unflushed: Unflushe
         true
     };
     let old: HashMap<&str, &FileNow> = before.files.values().map(|f| (f.key.as_str(), f)).collect();
+    let old_names: HashMap<&str, &PathBuf> = before.files.iter().map(|(path, f)| (f.key.as_str(), path)).collect();
     for (path, now) in &after.files {
         let was = before.files.get(path);
         if was.is_some_and(|was| was.content == now.content) {
@@ -128,9 +130,15 @@ pub fn power_cut(root: &Path, before: &Tree, journal: &Path, unflushed: Unflushe
         }
         let same_file = was.is_some_and(|was| was.key == now.key);
         if unflushed == Unflushed::Gone && !same_file && !(named(path, &now.key) && dir_stays(&parent(path))) {
+            let moved_from = old_names.get(now.key.as_str()).filter(|from| !after.files.contains_key(**from));
+            if let Some(from) = moved_from {
+                std::fs::create_dir_all(root.join(from).parent().unwrap()).unwrap();
+                std::fs::rename(root.join(path), root.join(from)).unwrap();
+            }
             match was {
                 Some(was) => std::fs::write(root.join(path), &was.bytes).unwrap(),
-                None => std::fs::remove_file(root.join(path)).unwrap(),
+                None if moved_from.is_none() => std::fs::remove_file(root.join(path)).unwrap(),
+                None => {}
             }
             continue;
         }

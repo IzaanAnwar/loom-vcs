@@ -171,9 +171,9 @@ pub(crate) fn recorded_backend(root: &Path) -> Result<String> {
     std::fs::read_to_string(&path).map_err(Error::io(path.display()))
 }
 
-/// Sets aside head markers of jj's metadata table whose table file is missing (lost by a power cut on a store
-/// written before its directory entries were flushed, or damaged by hand). jj then rebuilds each commit's entry from
-/// the commit itself: the change id is a commit header and the predecessors are in the operation log.
+/// Sets aside head markers of jj's metadata table whose table file is missing or damaged, which only a hand on the
+/// store's files does. jj then rebuilds each commit's entry from the commit itself: the change id is a commit header
+/// and the predecessors are in the operation log.
 fn set_aside_dangling_extras_heads(root: &Path) -> Result<Vec<String>> {
     let extras = root.join(REPO_DIR).join("store").join("extra");
     let Ok(heads) = std::fs::read_dir(extras.join("heads")) else { return Ok(vec![]) };
