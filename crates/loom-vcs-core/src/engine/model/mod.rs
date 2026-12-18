@@ -38,6 +38,7 @@ use super::store::{BackendKind, FsckDepth, FsckReport};
 use super::store_git::{self, FoldReport, GitStore, RecoveryReport, durable};
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
+use crate::network::Network;
 
 /// In a working copy's state directory: the canonical path of the directory the state belongs to.
 const WC_PATH_FILE: &str = "loom-vcs-path";
@@ -126,6 +127,7 @@ pub struct Repo {
     loader: RepoLoader,
     /// Whether the person's signing callback is set: then sealed changes are signed.
     signs: bool,
+    network: Network,
 }
 
 /// The right to publish an operation, held by one process at a time from reading the newest one to publishing: what is
@@ -276,7 +278,8 @@ impl Repo {
             store.index_store(),
             store.submodule_store(),
         );
-        Ok(Self { root: root.to_path_buf(), settings, store, loader, signs: opts.signer.is_some() })
+        let network = opts.network.clone();
+        Ok(Self { root: root.to_path_buf(), settings, store, loader, signs: opts.signer.is_some(), network })
     }
 
     pub fn kind(&self) -> BackendKind {
@@ -312,6 +315,10 @@ impl Repo {
 
     pub(in crate::engine) fn git_store(&self) -> &GitStore {
         &self.store
+    }
+
+    pub(in crate::engine) fn network(&self) -> &Network {
+        &self.network
     }
 
     /// The provenance recorded when a revision's commit was written (empty for commits imported from git).
@@ -1115,6 +1122,7 @@ mod tests {
             id_seed: Some(3),
             keep: Default::default(),
             signer: None,
+            network: Network::isolated(),
         };
         let repo = Repo::init(&dir.path().join("store"), BackendKind::Git, &opts).unwrap();
         (dir, repo)

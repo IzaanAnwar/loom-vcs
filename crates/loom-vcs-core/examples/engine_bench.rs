@@ -31,6 +31,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use loom_vcs_core::engine::{BackendKind, Identity, Provenance, Repo as Store, Rev, StoreOptions};
+use loom_vcs_core::network::Network;
 
 fn opts() -> StoreOptions {
     StoreOptions {
@@ -39,6 +40,7 @@ fn opts() -> StoreOptions {
         id_seed: None,
         keep: Default::default(),
         signer: None,
+        network: Network::isolated(),
     }
 }
 

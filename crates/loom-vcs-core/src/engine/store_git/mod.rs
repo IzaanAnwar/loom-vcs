@@ -583,6 +583,7 @@ mod tests {
             id_seed: Some(1),
             keep: KeepPolicy::default(),
             signer: None,
+            network: crate::network::Network::isolated(),
         };
         let settings = user_settings(&opts).unwrap();
         GitStore::init(&root, &settings).unwrap();

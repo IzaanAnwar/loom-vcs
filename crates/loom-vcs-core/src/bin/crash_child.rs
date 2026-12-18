@@ -21,6 +21,7 @@
 use std::path::Path;
 
 use loom_vcs_core::engine::{BackendKind, Identity, Provenance, Repo, Rev, StoreOptions};
+use loom_vcs_core::network::Network;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -34,6 +35,7 @@ fn main() {
         id_seed: None,
         keep: Default::default(),
         signer: None,
+        network: Network::isolated(),
     };
     if action == "init" {
         if let Err(e) = Repo::init(Path::new(store), BackendKind::Git, &opts) {
