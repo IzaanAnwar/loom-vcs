@@ -19,7 +19,6 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, Command, Stdio};
-use std::sync::atomic::Ordering;
 
 use common::{Env, prov};
 use files::{put, read_entry, remove};
@@ -408,13 +407,7 @@ impl World {
         let (mut seen, mut wrong) = (vec![], String::new());
         for old in &copy.seen {
             let disk = copy.saves(files.clone(), old);
-            // Alone with its change, a save says itself what it made of a half resolved conflict.
-            let mut of = stands_for_all(&disk, &old.disk, &old.of, &Cells::new());
-            for (name, cell) in stands_for_all(&disk, &old.disk, &old.of, &after) {
-                if cell_at(&before, &name) == cell_at(&old.of, &name) {
-                    of.insert(name, cell);
-                }
-            }
+            let of = stands_for_all(&disk, &old.disk, &old.of);
             let expected = carry_all(&before, &old.of, &of);
             if unsure && after == before {
                 seen.push(old.clone());
@@ -751,8 +744,6 @@ fn what_agents_do_is_saved_and_never_undone() {
             });
         }
     });
-    let (partial, checks) = (PARTIAL_CHECKS.load(Ordering::Relaxed), CHECKS.load(Ordering::Relaxed));
-    eprintln!("{partial} of {checks} checks met a value not worked out exactly");
     let failures = failures.into_inner().unwrap();
     assert!(failures.is_empty(), "{} of {count} seeds failed\n{}", failures.len(), failures.join("\n\n"));
 }
