@@ -12,7 +12,8 @@ mod nodes;
 
 pub use self::nodes::{MemoryNodes, NodeId, NodeStore};
 
-use self::node::{BUCKET, Entry, MAX_DEPTH, Node};
+pub use self::node::Entry;
+use self::node::{BUCKET, MAX_DEPTH, Node};
 use crate::Result;
 
 /// A map: its root node, or `None` when it is empty.
@@ -193,7 +194,7 @@ fn find(entries: &[Entry], key: &[u8]) -> std::result::Result<usize, usize> {
 
 fn nibble(hash: &[u8; 32], depth: usize) -> u8 {
     let byte = hash[depth / 2];
-    if depth % 2 == 0 { byte >> 4 } else { byte & 0x0f }
+    if depth.is_multiple_of(2) { byte >> 4 } else { byte & 0x0f }
 }
 
 #[cfg(test)]

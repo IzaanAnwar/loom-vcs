@@ -6,15 +6,13 @@ const FOUND: [Found; 4] = [Found::Absent, Found::Next, Found::Prior, Found::Fore
 fn every_evidence() -> impl Iterator<Item = (PendingKind, Evidence)> {
     KINDS.into_iter().flat_map(|kind| {
         FOUND.into_iter().flat_map(move |at_name| {
-            FOUND.into_iter().flat_map(move |in_slot| {
-                [false, true].into_iter().map(move |in_build| (kind, Evidence { at_name, in_slot, in_build }))
-            })
+            FOUND.into_iter().flat_map(move |in_slot| std::iter::once((kind, Evidence { at_name, in_slot })))
         })
     })
 }
 
 fn at(kind: PendingKind, at_name: Found, in_slot: Found) -> Recovery {
-    decide(kind, Evidence { at_name, in_slot, in_build: false })
+    decide(kind, Evidence { at_name, in_slot })
 }
 
 #[test]
@@ -39,19 +37,10 @@ fn every_row_of_the_table_is_decided_as_written() {
         (Archive, Prior, Absent, Recovery::RenameAgain),
         (Archive, Absent, Foreign, Recovery::RenameForeignBack),
         (Archive, Foreign, Prior, Recovery::Finish(Some(ForeignAtName))),
+        (Archive, Foreign, Absent, Recovery::Refuse(ForeignAtName)),
     ];
     for (kind, at_name, in_slot, expected) in rows {
         assert_eq!(at(kind, at_name, in_slot), expected, "{kind:?} {at_name:?} {in_slot:?}");
-    }
-}
-
-#[test]
-fn a_build_left_out_of_its_slot_is_moved_in_before_anything_else() {
-    for kind in [PendingKind::Create, PendingKind::Update] {
-        for at_name in [Found::Absent, Found::Prior, Found::Foreign] {
-            let found = Evidence { at_name, in_slot: Found::Absent, in_build: true };
-            assert_eq!(decide(kind, found), Recovery::MoveBuildToSlot, "{kind:?} {at_name:?}");
-        }
     }
 }
 

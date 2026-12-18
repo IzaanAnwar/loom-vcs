@@ -12,6 +12,7 @@ pub const MAX_DEPTH: usize = 64;
 /// The most entries a decoded leaf may claim; only keys whose 256-bit hashes collide could exceed `BUCKET`.
 const MAX_LEAF: usize = 1024;
 
+/// A key and its value.
 pub type Entry = (Box<[u8]>, Box<[u8]>);
 
 #[derive(Debug, PartialEq, Eq)]

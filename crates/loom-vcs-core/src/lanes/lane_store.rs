@@ -123,7 +123,7 @@ impl LaneRoot {
         Ok(Self { lanes, names, retired, foreign, next_number })
     }
 
-    fn nested(&self, nodes: &dyn NodeStore, top: Root, copy: CopyId) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>> {
+    fn nested(&self, nodes: &dyn NodeStore, top: Root, copy: CopyId) -> Result<Vec<trie::Entry>> {
         match trie::get(nodes, top, &copy.0.to_be_bytes())? {
             None => Ok(vec![]),
             Some(inner) => trie::entries(nodes, Some(node_id_of(&inner)?)),
