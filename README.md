@@ -23,8 +23,14 @@ commands. The library can:
   pushed until you resolve it.
 - **Undo.** Every operation is in a log. You can undo one, or return to any earlier state.
 - **Survive crashes.** A process may be killed, or the power cut, at any moment. What was saved stays saved.
-- **Work with git.** It imports history from a git clone without writing to it, fetches from git remotes that need no
-  login, and pushes to bare repositories on the same disk.
+- **Work with git.** It imports history from a git clone without writing to it, and fetches from and pushes to any git
+  host (GitHub, GitLab, Bitbucket, Gitea, Azure DevOps, your own server) over https or ssh, or a bare repository on the
+  same disk.
+- **Use the logins you already have.** Over https it asks your git credential helper (the system keychain, Git
+  Credential Manager, a host's own CLI), then the GitHub CLI. Over ssh it uses your keys, agent and `~/.ssh/config`,
+  and trusts only hosts already in your `known_hosts`. It never stores, changes or erases a login, and never puts one
+  in a file, an argument, a URL or a message. It never prompts; when a login is missing or refused, the error says
+  what to run. Plain http is refused except to this machine, and redirects are not followed.
 
 A push adds to a branch. It may also replace commits that loom-vcs itself wrote and put there, but if someone else
 pushed to the branch in between, that is refused. What it replaces is kept in the store. It never pushes to `main` or
@@ -33,7 +39,7 @@ another protected branch, and never deletes a branch.
 ## What does not exist yet
 
 - Commands, and the background process they will talk to.
-- Logging in to a remote, over https or ssh. So it cannot push to GitHub yet.
+- Sending an https login to git on Windows: use an ssh URL there for now.
 - Turning an existing git clone into a loom-vcs store, and back.
 - Working copies that start with their dependencies installed.
 - Opening and updating pull requests.
@@ -49,7 +55,7 @@ loom-vcs is built on [jj-lib](https://github.com/jj-vcs/jj) (Apache-2.0).
 | `crates/loom-vcs-core` | The library: store, changes, operation log, working copies, git import, fetch and push |
 | `crates/loom-vcs` | The `loom-vcs` program: a placeholder |
 | `crates/loom-vcs-shim` | The `git` command for tools that only know git: a placeholder |
-| `crates/loom-vcs-fixtures` | Test fixtures: scratch git repos and local bare remotes |
+| `crates/loom-vcs-fixtures` | Test fixtures: scratch git repos, local bare remotes, and git hosts on loopback over http and ssh |
 | `crates/loom-vcs-fakehub` | A fake GitHub on loopback for automated tests: pull requests, landing styles, retargeting |
 
 ## Building and testing
@@ -63,8 +69,9 @@ scripts/check-no-skips.sh
 scripts/check-neutral.sh   # needs NEUTRAL_PATTERNS or $XDG_CONFIG_HOME/loom-vcs/neutral-names (default ~/.config); skips without them
 ```
 
-Tests are never to push to a real remote. They use scratch repositories, local bare remotes and the fake GitHub in
-`crates/loom-vcs-fakehub`.
+Tests never reach a real host or your own logins and keys: they use local bare remotes, git hosts that the tests run on
+127.0.0.1 (`git http-backend` behind HTTP Basic authentication, and the system's `sshd` as your own user), and the fake
+GitHub in `crates/loom-vcs-fakehub`. The ssh tests need `sshd`, `ssh-agent` and `ssh-keygen`.
 
 The neutral-names check runs in CI on pushes to `main` and on pull requests from this repository. Pull requests from
 forks get no secrets, so it skips there and runs again when the change reaches `main`.

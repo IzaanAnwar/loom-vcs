@@ -18,6 +18,9 @@
 //! tracking ref, and a branch it cannot take in is kept under `refs/loom-vcs/refused/` and reported, without holding up
 //! the others. A remote on this disk must be a bare repository the store was told about (`authorize_local_remote`), so
 //! git never runs inside someone's clone.
+//!
+//! A remote on another machine, on any git host, is reached over HTTPS or SSH with the person's own login and keys,
+//! as `crate::network` describes. These rules hold the same for every host.
 
 use std::path::{Path, PathBuf};
 
@@ -33,6 +36,7 @@ use crate::engine::store_git::import_check::check_new_trees;
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
 use crate::git_cmd;
+use crate::network::{Access, Endpoint};
 
 /// Branches loom-vcs never pushes to, whatever the caller asks.
 pub const ALWAYS_PROTECTED: &[&str] = &["main", "master", "trunk", "release"];
@@ -63,6 +67,7 @@ pub struct PushReport {
 struct Remote<'a> {
     name: &'a str,
     address: String,
+    access: Access,
 }
 
 impl Remote<'_> {
@@ -80,10 +85,15 @@ impl Remote<'_> {
         format!("refs/loom-vcs/pushes/{}/{}/", key(self.address.as_bytes()), key(branch.as_bytes()))
     }
 
-    /// git repeats the address in its messages, which end up in logs and in front of people.
+    /// git repeats the address in its messages, which end up in logs and in front of people. A failure of the login
+    /// or of the host's identity says what to do about it.
     fn failed(&self, what: String, stderr: &[u8]) -> Error {
-        let message = String::from_utf8_lossy(stderr).trim().replace(&self.address, self.name);
-        Error::Engine { context: what, message }
+        let said = String::from_utf8_lossy(stderr);
+        let message = self.access.redact(said.trim()).replace(&self.address, self.name);
+        match self.access.advice(&said) {
+            Some(advice) => Error::Refused(format!("{what}: {advice}. git said: {message}")),
+            None => Error::Engine { context: what, message },
+        }
     }
 }
 
@@ -113,46 +123,6 @@ fn valid_branch(name: &str) -> Result<()> {
         && !name.ends_with(".lock")
         && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c));
     if ok { Ok(()) } else { Err(Error::Refused(format!("{name:?} is not a branch name loom-vcs pushes"))) }
-}
-
-/// Whether a URL may hold what only its owner may know: a login other than a plain user name of ssh, a query or a
-/// fragment.
-fn carries_credentials(url: &str) -> bool {
-    let (scheme, rest) = url.split_once("://").unwrap_or(("ssh", url));
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let login = authority.rsplit_once('@').map(|(login, _)| login);
-    login.is_some_and(|login| !scheme.contains("ssh") || login.contains(':'))
-        || (local_path(url).is_none() && rest.contains(['?', '#']))
-}
-
-/// The path of a remote on this disk, or `None` for a network URL (`scheme://...` or scp-like `host:path`).
-fn local_path(url: &str) -> Option<PathBuf> {
-    if let Some(rest) = url.strip_prefix("file://") {
-        // As git reads it: a plain path is taken as it is, a URL is not.
-        return Some(PathBuf::from(percent_decoded(rest)));
-    }
-    if url.contains("://") {
-        return None;
-    }
-    // A colon before any slash is git's `host:path` form; a single letter before it is a Windows drive.
-    if let Some(colon) = url.find(':')
-        && colon > 1
-        && !url[..colon].contains('/')
-    {
-        return None;
-    }
-    Some(PathBuf::from(url))
-}
-
-fn percent_decoded(text: &str) -> String {
-    let hex = |at: usize| text.get(at..at + 2).and_then(|two| u8::from_str_radix(two, 16).ok());
-    let (mut out, mut at) = (vec![], 0);
-    while let Some(byte) = text.as_bytes().get(at) {
-        let code = if *byte == b'%' { hex(at + 1) } else { None };
-        out.push(code.unwrap_or(*byte));
-        at += if code.is_some() { 3 } else { 1 };
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The bare repository that git opens when it is given `path`.
@@ -249,17 +219,12 @@ impl Repo {
         if name.contains('/') {
             return Err(Error::Refused(format!("{name:?} is not a name for a remote")));
         }
-        if carries_credentials(url) {
-            return Err(Error::Refused(format!(
-                "the URL of {name} carries credentials, or a query or fragment that may hold some. git would show them \
-                 to every process; take them out of it"
-            )));
-        }
-        let address = match local_path(url) {
-            None => url.to_string(),
-            Some(path) => {
+        let endpoint = Endpoint::parse(url).map_err(|why| Error::Refused(format!("{name}: {why}")))?;
+        let address = match &endpoint {
+            Endpoint::Http { .. } | Endpoint::Ssh { .. } => url.to_string(),
+            Endpoint::Local(path) => {
                 let known = self.local_remotes()?;
-                let path = bare_repository(&path).ok().filter(|path| known.contains(path));
+                let path = bare_repository(path).ok().filter(|path| known.contains(path));
                 let path = path.and_then(|path| path.into_os_string().into_string().ok());
                 path.ok_or_else(|| {
                     Error::Refused(format!(
@@ -268,13 +233,15 @@ impl Repo {
                 })?
             }
         };
-        Ok(Remote { name, address })
+        let access = Access::new(self.network(), self.git_store().git_dir(), endpoint)?;
+        Ok(Remote { name, address, access })
     }
 
     /// The branches of `remote` that match `pattern`, and where each is now, asked over the network.
     fn remote_branches(&self, remote: &Remote<'_>, pattern: &str) -> Result<Vec<(Vec<u8>, CommitId)>> {
         let pattern = format!("refs/heads/{pattern}");
-        let out = git_cmd::attempt(self.git_store().git_dir(), ["ls-remote", "--", &remote.address, &pattern], b"")?;
+        let args = ["ls-remote", "--", &remote.address, &pattern];
+        let out = git_cmd::attempt_remote(self.git_store().git_dir(), &remote.access, args, b"")?;
         if !out.status.success() {
             return Err(remote.failed(format!("asking {} for its branches", remote.name), &out.stderr));
         }
@@ -306,7 +273,7 @@ impl Repo {
         // Asked for by id, so nothing the remote calls its branches reaches the store before it was looked at.
         let ids: Vec<CommitId> = moved.iter().map(|(_, id)| id.clone()).collect();
         let wanted: String = ids.iter().map(|id| format!("{}\n", id.hex())).collect();
-        let out = git_cmd::attempt(store.git_dir(), fetch_args(&remote), wanted.as_bytes())?;
+        let out = git_cmd::attempt_remote(store.git_dir(), &remote.access, fetch_args(&remote), wanted.as_bytes())?;
         if !out.status.success() {
             return Err(remote.failed(format!("fetching {}", remote.name), &out.stderr));
         }
@@ -467,7 +434,8 @@ impl Repo {
     /// Sends `id` to `branch`. Returns whether this put it there.
     fn send(&self, remote: &Remote<'_>, branch: &str, expected: Option<&CommitId>, id: &CommitId) -> Result<bool> {
         let store = self.git_store();
-        let out = git_cmd::attempt(store.git_dir(), push_args(remote, branch, expected, id), b"")?;
+        let out =
+            git_cmd::attempt_remote(store.git_dir(), &remote.access, push_args(remote, branch, expected, id), b"")?;
         let name = remote.name;
         let answer = push_answer(&String::from_utf8_lossy(&out.stdout), branch);
         if let Answer::AlreadyThere | Answer::Refused(_) = answer {
@@ -495,11 +463,14 @@ fn lock_name(remote: &Remote<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::Network;
 
     #[test]
     fn a_url_shaped_like_an_option_stays_the_repository_argument() {
         let url = "--upload-pack=touch /tmp/owned";
-        let remote = Remote { name: "origin", address: url.into() };
+        let dir = tempfile::tempdir().unwrap();
+        let access = Access::new(&Network::isolated(), dir.path(), Endpoint::Local(url.into())).unwrap();
+        let remote = Remote { name: "origin", address: url.into(), access };
         for args in [fetch_args(&remote), push_args(&remote, "b", None, &CommitId::from_bytes(&[1; 20]))] {
             let dashes = args.iter().position(|a| a == "--").expect("an end of options");
             let at = args.iter().position(|a| a == url).unwrap();
@@ -526,47 +497,6 @@ mod tests {
             "*\tab:refs/heads/other\tx",
         ] {
             assert!(matches!(answer(open), Answer::Unknown), "{open}");
-        }
-    }
-
-    #[test]
-    fn local_paths_are_told_from_network_urls() {
-        for local in ["/srv/remote.git", "relative/remote.git", "file:///srv/remote.git", "C:/remote.git"] {
-            assert!(local_path(local).is_some(), "{local}");
-        }
-        for network in ["https://example.com/r.git", "ssh://host/r.git", "git@example.com:org/r.git", "host:r.git"] {
-            assert!(local_path(network).is_none(), "{network}");
-        }
-        assert_eq!(local_path("file:///srv/team%20repo%zz%").unwrap(), Path::new("/srv/team repo%zz%"));
-        assert_eq!(local_path("/srv/team%20repo").unwrap(), Path::new("/srv/team%20repo"));
-    }
-
-    #[test]
-    fn a_url_with_a_secret_in_it_is_told_from_one_without() {
-        for secret in [
-            "https://token@example.com/r.git",
-            "https://user:token@example.com/r.git",
-            "http://user:@example.com/r.git",
-            "ssh://user:word@example.com/r.git",
-            "user:word@example.com:r.git",
-            "https://example.com/r.git?token=x",
-            "https://example.com/r.git#token=x",
-            "ssh://git@example.com/r.git?token=x",
-            "ssh://git@example.com/r.git#x",
-            "git@example.com:org/r.git?token=x",
-        ] {
-            assert!(carries_credentials(secret), "{secret}");
-        }
-        for plain in [
-            "https://example.com/r.git",
-            "https://example.com/@scope/r.git",
-            "ssh://git@example.com/r.git",
-            "git@example.com:org/r.git",
-            "/srv/a@b/r.git",
-            "/srv/a?b#c/r.git",
-            "file:///srv/a@b/r.git",
-        ] {
-            assert!(!carries_credentials(plain), "{plain}");
         }
     }
 

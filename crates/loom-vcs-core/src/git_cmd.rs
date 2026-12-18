@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use crate::error::{Error, Result};
+use crate::network::Access;
 
 const HARDENING: &[&str] = &[
     "core.fsmonitor=false",
@@ -87,15 +88,28 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    crate::fault::journal_git(git_dir, || output(git_dir, args, input))
+    crate::fault::journal_git(git_dir, || output(command(git_dir)?, args, input))
 }
 
-fn output<I, S>(git_dir: &Path, args: I, input: &[u8]) -> Result<Output>
+/// Like `attempt`, for a command that talks to a remote: it may use that remote's transport and the person's login
+/// for it, and nothing else.
+pub(crate) fn attempt_remote<I, S>(git_dir: &Path, access: &Access, args: I, input: &[u8]) -> Result<Output>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut cmd = command(git_dir)?;
+    crate::fault::journal_git(git_dir, || {
+        let mut cmd = command(git_dir)?;
+        access.configure(&mut cmd)?;
+        output(cmd, args, input)
+    })
+}
+
+fn output<I, S>(mut cmd: Command, args: I, input: &[u8]) -> Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     cmd.args(args);
     crate::fault::note_git_call(|| {
         cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
@@ -112,7 +126,7 @@ where
     .map_err(Error::io("running git"))
 }
 
-fn refuse_risky_config(git_dir: &Path) -> Result<()> {
+pub(crate) fn refuse_risky_config(git_dir: &Path) -> Result<()> {
     let config = git_dir.join("config");
     let text = match std::fs::read_to_string(&config) {
         Ok(t) => t,

@@ -23,6 +23,8 @@ pub struct StoreOptions {
     pub keep: crate::engine::store_git::KeepPolicy,
     /// Signs commits as the person. Without it nothing is signed.
     pub signer: Option<super::signing::SignFn>,
+    /// Where logins for remotes on other machines are found.
+    pub network: crate::network::Network,
 }
 
 pub(crate) fn user_settings(opts: &StoreOptions) -> Result<UserSettings> {
