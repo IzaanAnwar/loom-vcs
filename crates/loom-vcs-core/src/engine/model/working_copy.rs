@@ -203,6 +203,7 @@ impl Repo {
                 let before = state.join(format!("{STATE_BEFORE}{}", operation.operation().id().hex()));
                 std::fs::hard_link(state.join("tree_state"), &before).map_err(Error::io(before.display()))?;
                 durable::sync_dir(state)?;
+                durable::order(state)?;
                 self.save_state(files, state)?;
                 writer.publish(operation)?;
                 forget(&before)
@@ -342,6 +343,9 @@ fn replace(tree: &MergedTree, like: &MergedTree, to: &MergedTree, paths: &[RepoP
 /// Removes the record of an update whose files are in the saved state, and its stage.
 fn end_update(root: &Path, state: &Path) -> Result<()> {
     forget(&state.join(UPDATING_FILE))?;
+    // The record must be gone for good before any part of the stage is: a stage missing some files under a record
+    // that is still there would count them as moved.
+    durable::barrier(state)?;
     kill_point("wc.updated");
     place::clear(&place::beside(root, place::UPDATE))
 }

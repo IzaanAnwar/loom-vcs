@@ -64,8 +64,13 @@ enum Cut {
     Power(Unflushed),
 }
 
-const CUTS: &[Cut] =
-    &[Cut::Kill, Cut::Power(Unflushed::Gone), Cut::Power(Unflushed::Empty), Cut::Power(Unflushed::Half)];
+const CUTS: &[Cut] = &[
+    Cut::Kill,
+    Cut::Power(Unflushed::Gone),
+    Cut::Power(Unflushed::Empty),
+    Cut::Power(Unflushed::Half),
+    Cut::Power(Unflushed::Reordered),
+];
 
 /// Runs `case` for each of `cases` and fails once, naming every one that failed.
 fn each<T: std::fmt::Debug>(cases: impl IntoIterator<Item = T>, case: impl Fn(&T)) {
@@ -316,6 +321,40 @@ both_backends!(a_crash_while_files_are_updated_loses_nothing, |kind| {
         checkout_crash(kind, point, *cut)
     });
 });
+
+#[test]
+fn files_a_stopped_update_never_placed_stay_trunk_s_after_a_power_cut() {
+    each(UNFLUSHED, |&&left| {
+        let env = Env::new(BackendKind::Git);
+        let p = prov("a");
+        let root = env.store.root_commit_id();
+        let files: &[(&str, Option<&[u8]>)] =
+            &[(".gitignore", Some(b"build/\n")), ("a.txt", Some(b"a0\n")), ("c.txt", Some(b"c0\n"))];
+        let base = env.store.write_change(&Rev::Commit(&root), files, "base", &p).unwrap();
+        let wc = env.wc_path("w");
+        env.store.add_working_copy("w", &wc, Some(&Rev::Commit(&base.commit_id)), &p).unwrap();
+        write(&wc, "build/out.o", "built\n");
+        let moves: &[(&str, Option<&[u8]>)] =
+            &[("a.txt", Some(b"a1\n")), ("build", Some(b"b\n")), ("c.txt", Some(b"c1\n"))];
+        let trunk = env.store.write_change(&Rev::Commit(&base.commit_id), moves, "trunk", &p).unwrap();
+        env.store.rebase(&Rev::WorkingCopy("w"), &Rev::Commit(&trunk.commit_id), &p).unwrap();
+        // It places a.txt and stops at the ignored `build/`; the next save takes a.txt in, and the power goes.
+        assert!(env.store.update("w", &wc, &p).is_err());
+        let cut_root = env.dir.path();
+        let (before, journal) = (tree_under(cut_root), cut_root.with_extension("flush-journal"));
+        run_killed(BackendKind::Git, env.store.root(), &wc, "wc.snapshot.after", &["snapshot"], &journal);
+        power_cut(cut_root, &before, &journal, left);
+
+        std::fs::rename(wc.join("build"), env.dir.path().join("build-moved-away")).unwrap();
+        let store = env.reopen();
+        store.update("w", &wc, &p).unwrap();
+        for (path, want) in [("a.txt", "a1\n"), ("c.txt", "c1\n")] {
+            assert_eq!(file(&wc, path).as_deref(), Some(want), "{left:?}: {path} on disk");
+            let saved = store.read_file(&Rev::WorkingCopy("w"), path).unwrap();
+            assert_eq!(saved.as_deref(), Some(want.as_bytes()), "{left:?}: {path} saved");
+        }
+    });
+}
 
 #[test]
 fn a_file_an_update_took_away_stays_away_once_a_later_save_is_durable() {
@@ -772,6 +811,10 @@ fn the_power_cut_model_undoes_what_was_not_made_durable() {
             for name in ["kept", "changed", "grown", "removed", "replaced", "renamed"] {
                 write(root.join("d").join(name), "old.").unwrap();
             }
+            for (dir, name) in [("copies/c", "gone.txt"), ("store/wc/w", "record")] {
+                create_dir_all(root.join(dir)).unwrap();
+                write(root.join(dir).join(name), "old.").unwrap();
+            }
             let (before, journal) = (tree_under(&root), root.with_extension("journal"));
             let out = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "the_power_cut_model_undoes_what_was_not_made_durable"])
@@ -783,8 +826,9 @@ fn the_power_cut_model_undoes_what_was_not_made_durable() {
             power_cut(&root, &before, &journal, *left);
             let read = |p: &str| std::fs::read_to_string(root.join(p)).ok();
             // What an unflushed new file that held "new." is left with.
+            let gone = matches!(left, Unflushed::Gone | Unflushed::Reordered);
             let torn = match left {
-                Unflushed::Gone => None,
+                Unflushed::Gone | Unflushed::Reordered => None,
                 Unflushed::Empty => Some(""),
                 Unflushed::Half => Some("ne"),
             };
@@ -794,20 +838,27 @@ fn the_power_cut_model_undoes_what_was_not_made_durable() {
             assert_eq!(read("d/unflushed").as_deref(), torn, "{left:?}");
             assert_eq!(read("d/named").as_deref(), torn.or(Some("")), "{left:?}: its name alone was flushed");
             assert_eq!(read("d/late").as_deref(), torn.or(Some("")), "{left:?}: no barrier after the flush");
-            let replaced = if *left == Unflushed::Gone { Some("old.") } else { torn };
+            let replaced = if gone { Some("old.") } else { torn };
             assert_eq!(read("d/replaced").as_deref(), replaced, "{left:?}: an unflushed file took the name");
             let grown = if *left == Unflushed::Half { "old.ne" } else { "old." };
             assert_eq!(read("d/grown").as_deref(), Some(grown), "{left:?}: appended to");
             assert_eq!(read("d/n1/n2/f").as_deref(), Some("new."), "{left:?}: every directory above was flushed");
-            let lost = if *left == Unflushed::Gone { None } else { Some("new.") };
+            let lost = if gone { None } else { Some("new.") };
             assert_eq!(read("d/m1/m2/f").as_deref(), lost, "{left:?}: the entry of m2 in m1 was not");
-            let (old_name, new_name) =
-                if *left == Unflushed::Gone { (Some("old."), None) } else { (None, Some("old.")) };
+            let (old_name, new_name) = if gone { (Some("old."), None) } else { (None, Some("old.")) };
             assert_eq!(
                 (read("d/renamed").as_deref(), read("d/elsewhere").as_deref()),
                 (old_name, new_name),
                 "{left:?}"
             );
+            // A copy's disk is fenced on its own, and some orders keep later work and lose earlier work.
+            let reordered = *left == Unflushed::Reordered;
+            assert_eq!(read("copies/c/gone.txt"), None, "{left:?}: a removal on a copy's disk");
+            let new_dir = *left != Unflushed::Gone;
+            assert_eq!(root.join("copies/c/newdir").is_dir(), new_dir, "{left:?}: a new directory there");
+            assert_eq!(read("copies/c/newdir/f").as_deref(), torn, "{left:?}: a new file there");
+            let record = if reordered { Some("old.") } else { None };
+            assert_eq!(read("store/wc/w/record").as_deref(), record, "{left:?}: flushed but not fenced");
         }
         return;
     }
@@ -842,6 +893,12 @@ fn the_power_cut_model_undoes_what_was_not_made_durable() {
     std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(d.join("grown")).unwrap(), b"new.")
         .unwrap();
     file("late");
+    let (copy, state) = (here.join("copies/c"), here.join("store/wc/w"));
+    remove_file(copy.join("gone.txt")).unwrap();
+    create_dir_all(copy.join("newdir")).unwrap();
+    write(copy.join("newdir/f"), "new.").unwrap();
+    remove_file(state.join("record")).unwrap();
+    journal_flush(Flushed::Dir, &state);
 }
 
 /// The commits that only the keep refs of a killed child name: what someone recovering its work would find.
