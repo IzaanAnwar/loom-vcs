@@ -30,7 +30,7 @@ use model::*;
 const SEEDS: (u64, u64) = (1, 60);
 /// Seeds beyond those that found a fault the others miss. Each holds only while this test draws its numbers as it does
 /// now.
-const FOUND: &[u64] = &[80];
+const FOUND: &[u64] = &[80, 9600];
 const STEPS: usize = 40;
 
 /// `a` is a file or a directory; `i.log` is ignored.
