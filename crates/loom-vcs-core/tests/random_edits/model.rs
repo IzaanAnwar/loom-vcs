@@ -388,11 +388,17 @@ fn moved(disk: &Tree, of: &Cells, before: &Tree, after: &Tree, change: &Cells) -
             }
             of.insert(name.clone(), Cell::dir(inner_of));
         } else {
+            // What an update took away stands for nothing, also where the change has a directory it did not place yet.
             match is {
-                Some(entry) => disk.insert(name.clone(), entry.clone()),
-                None => disk.remove(name),
-            };
-            of.insert(name.clone(), cell_at(change, name));
+                Some(entry) => {
+                    disk.insert(name.clone(), entry.clone());
+                    of.insert(name.clone(), cell_at(change, name));
+                }
+                None => {
+                    disk.remove(name);
+                    of.remove(name);
+                }
+            }
         }
     }
     of.retain(|_, cell| *cell != NOTHING);

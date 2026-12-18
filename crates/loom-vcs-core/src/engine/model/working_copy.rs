@@ -21,7 +21,7 @@ use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::transaction::UnpublishedOperation;
 use jj_lib::working_copy::SnapshotOptions;
 
-use super::place::{self, Difference, differences, on_disk};
+use super::place::{self, Difference, differences, files_only, on_disk};
 use super::{Provenance, Repo, Rev, SnapshotOutcome, Writer, block_on, nested, write_unique};
 use crate::engine::store_git::durable;
 use crate::error::{EngineContext as _, Error, Result};
@@ -258,7 +258,8 @@ fn read_files(root: &Path, files: &mut TreeState) -> Result<bool> {
 }
 
 /// jj keeps a conflict that is not between files whatever is typed over it, and one in a directory that became a
-/// file. It is told first what is there instead. Returns whether it was told anything.
+/// file; and it fails on a side typed into one between files that also has other terms. It is told first what is there
+/// instead. Returns whether it was told anything.
 fn drop_conflicts_gone_from_disk(
     root: &Path,
     files: &mut TreeState,
@@ -268,7 +269,7 @@ fn drop_conflicts_gone_from_disk(
     let mut gone = vec![];
     for (path, conflict) in conflicts {
         let found = on_disk(root, base.store(), path, conflict)?;
-        if found.is_absent() || (found != *conflict && conflict.to_file_id_merge().is_none()) {
+        if found.is_absent() || (found != *conflict && files_only(conflict).as_ref() != Some(conflict)) {
             gone.push((path.clone(), found));
         }
     }

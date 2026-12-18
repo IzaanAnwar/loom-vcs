@@ -148,6 +148,13 @@ fn live(root: &Path, path: &RepoPath) -> Result<PathBuf> {
     path.to_fs_path(root).ctx("a path on disk")
 }
 
+/// The conflict with every term that is not a file as an absent one, if such terms cancel each other, so that it
+/// stands for the same. jj, given a side typed into it, can then no longer put a file in a link's place.
+pub(super) fn files_only(conflict: &MergedTreeValue) -> Option<MergedTreeValue> {
+    conflict.to_file_id_merge()?;
+    Some(conflict.map(|term| term.clone().filter(|value| matches!(value, TreeValue::File { .. }))))
+}
+
 /// What the working copy at `root` has at `path`, read against what may be there: markers are the conflict
 /// `expected` is, as far as nobody resolved it, and a submodule's files are its own.
 pub(super) fn on_disk(
@@ -178,10 +185,8 @@ pub(super) fn on_disk(
     let mut id = None;
     if !expected.is_resolved() {
         let labels = ConflictLabels::unlabeled();
-        // Terms of other kinds that cancel each other read as absent files, which a side typed into could then be
-        // given; without them, every term is a file or absent.
-        let simple = expected.simplify();
-        let conflict = block_on(materialize_tree_value(store, path, simple.clone(), &labels));
+        let files = files_only(expected).unwrap_or_else(|| expected.clone());
+        let conflict = block_on(materialize_tree_value(store, path, files.clone(), &labels));
         match conflict.ctx("reading a conflict")? {
             MaterializedTreeValue::FileConflict(conflict) => {
                 if shows(&conflict, &text) {
@@ -192,7 +197,7 @@ pub(super) fn on_disk(
                 match sides.ctx("reading a conflict from its file")?.into_resolved() {
                     Ok(resolved) => id = resolved,
                     Err(sides) if sides == conflict.unsimplified_ids => return Ok(expected.clone()),
-                    Err(sides) => return Ok(expected.clone().update_from_simplified(simple.with_new_file_ids(&sides))),
+                    Err(sides) => return Ok(files.with_new_file_ids(&sides)),
                 }
             }
             _ if is_placeholder(&text) => return Ok(expected.clone()),
