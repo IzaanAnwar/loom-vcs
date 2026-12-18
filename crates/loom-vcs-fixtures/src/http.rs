@@ -7,6 +7,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -18,38 +19,64 @@ struct State {
     refused: usize,
 }
 
-pub struct GitHttpServer {
+/// A loopback listener that hands each connection to its own thread, and stops accepting when dropped.
+struct Listener {
     addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+}
+
+impl Listener {
+    fn start(handle: impl Fn(TcpStream) + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binding a loopback server");
+        let addr = listener.local_addr().expect("local address");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stopped, handle) = (stop.clone(), Arc::new(handle));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stopped.load(Ordering::SeqCst) {
+                    return;
+                }
+                let handle = handle.clone();
+                std::thread::spawn(move || handle(stream));
+            }
+        });
+        Self { addr, stop }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wakes the accepting thread so it sees the flag.
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+pub struct GitHttpServer {
+    listener: Listener,
     root: PathBuf,
     state: Arc<Mutex<State>>,
 }
 
 impl GitHttpServer {
-    /// Serves the bare repositories under `root` on a free loopback port until the test process ends.
+    /// Serves the bare repositories under `root` on a free loopback port until dropped.
     pub fn start(root: &Path) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("binding the git HTTP server");
-        let addr = listener.local_addr().expect("local address");
         let state = Arc::new(Mutex::new(State::default()));
         let (shared, root_dir) = (state.clone(), root.to_path_buf());
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let (state, root) = (shared.clone(), root_dir.clone());
-                std::thread::spawn(move || {
-                    let _ignored = serve(stream, &root, &state);
-                });
-            }
+        let listener = Listener::start(move |stream| {
+            let _ignored = serve(stream, &root_dir, &shared);
         });
-        Self { addr, root: root.to_path_buf(), state }
+        Self { listener, root: root.to_path_buf(), state }
     }
 
     /// The URL of the bare repository at `root/<rel>`.
     pub fn url(&self, rel: &str) -> String {
-        format!("http://{}/{rel}", self.addr)
+        format!("http://{}/{rel}", self.listener.addr)
     }
 
     /// The `host:port` git and credential helpers see.
     pub fn host(&self) -> String {
-        self.addr.to_string()
+        self.listener.addr.to_string()
     }
 
     pub fn root(&self) -> &Path {
@@ -83,6 +110,44 @@ impl GitHttpServer {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("server state")
+    }
+}
+
+/// A proxy that asks for a login (407) on every request and records the `Proxy-Authorization` headers it was sent.
+pub struct RefusingProxy {
+    listener: Listener,
+    authorizations: Arc<Mutex<Vec<String>>>,
+}
+
+impl RefusingProxy {
+    pub fn start() -> Self {
+        let authorizations = Arc::new(Mutex::new(vec![]));
+        let seen = authorizations.clone();
+        let listener = Listener::start(move |stream| {
+            let Ok(clone) = stream.try_clone() else { return };
+            let Ok(request) = read_request(&mut BufReader::new(clone)) else { return };
+            if let Some(value) = request.header("proxy-authorization") {
+                seen.lock().expect("proxy state").push(value.to_string());
+            }
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        });
+        Self { listener, authorizations }
+    }
+
+    /// The proxy's URL with a user name and no password, the form for which git asks credential helpers for one.
+    pub fn url_with_user(&self, user: &str) -> String {
+        format!("http://{user}@{}", self.listener.addr)
+    }
+
+    /// Every `Proxy-Authorization` header received, decoded to `user:password`.
+    pub fn authorizations(&self) -> Vec<String> {
+        let seen = self.authorizations.lock().expect("proxy state");
+        seen.iter().map(|value| basic_login(value).map(|(u, p)| format!("{u}:{p}")).unwrap_or(value.clone())).collect()
     }
 }
 
