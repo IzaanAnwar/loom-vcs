@@ -1,13 +1,18 @@
 //! Finding the person's login for an HTTPS host where they already keep it: git's credential helpers (the system
-//! keychain, Git Credential Manager, a host's own CLI), then the GitHub CLI.
+//! keychain, Git Credential Manager, or a host's CLI set up as one, such as `gh auth setup-git`). No host's own tool
+//! is asked directly.
+//!
+//! git is found only in absolute `PATH` entries, so nothing planted in a working copy runs with the person's
+//! environment, and every lookup has a deadline.
 //!
 //! A login is only ever read. loom-vcs never stores, approves or rejects one: git would erase a saved login from the
 //! person's keychain after a single refusal, and a refusal from a misconfigured remote must not cost them their login.
 
 use std::ffi::OsStr;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::io::{Read, Write as _};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use super::Network;
 use crate::error::{Error, Result};
@@ -36,22 +41,6 @@ impl std::fmt::Debug for Secret {
     }
 }
 
-/// Where a login came from, as said to the person.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LoginSource {
-    CredentialHelper,
-    GitHubCli,
-}
-
-impl std::fmt::Display for LoginSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::CredentialHelper => "your git credential helper",
-            Self::GitHubCli => "the GitHub CLI",
-        })
-    }
-}
-
 /// A user name and password or token for one host.
 #[derive(Debug)]
 pub(crate) struct Login {
@@ -59,7 +48,6 @@ pub(crate) struct Login {
     answer: Secret,
     /// The password alone, to take out of any text that might repeat it.
     password: Secret,
-    pub(crate) source: LoginSource,
 }
 
 /// Longest login handed to git. It goes through a pipe that nobody reads until git starts, so it must fit the pipe's
@@ -67,10 +55,12 @@ pub(crate) struct Login {
 const MAX_ANSWER: usize = 8 * 1024;
 
 impl Login {
-    pub(super) fn new(username: &[u8], password: Secret, source: LoginSource) -> Result<Self> {
+    pub(super) fn new(username: &[u8], password: Secret) -> Result<Self> {
         let unsafe_byte = |b: &u8| *b == b'\n' || *b == b'\r' || *b == 0;
         if username.iter().any(unsafe_byte) || password.expose().iter().any(unsafe_byte) {
-            return Err(Error::Refused(format!("the login {source} gave holds a line break or NUL; it was not used")));
+            return Err(Error::Refused(
+                "the login your git credential helper gave holds a line break or NUL; it was not used".into(),
+            ));
         }
         let mut answer = Vec::with_capacity(username.len() + password.expose().len() + 20);
         answer.extend_from_slice(b"username=");
@@ -80,9 +70,11 @@ impl Login {
         answer.push(b'\n');
         let answer = Secret(answer);
         if answer.expose().len() > MAX_ANSWER {
-            return Err(Error::Refused(format!("the login {source} gave is longer than 8 KiB; it was not used")));
+            return Err(Error::Refused(
+                "the login your git credential helper gave is longer than 8 KiB; it was not used".into(),
+            ));
         }
-        Ok(Self { answer, password, source })
+        Ok(Self { answer, password })
     }
 
     /// What a credential helper answers git with. Handed over only where git can inherit a descriptor.
@@ -100,23 +92,28 @@ impl Login {
     }
 }
 
-/// The person's login for `host` (with its port, if any), or `None` when they keep none for it.
-pub(crate) fn find(network: &Network, git_dir: &Path, host: &str, path: &str) -> Result<Option<Login>> {
-    if let Some(login) = from_credential_helper(network, git_dir, host, path)? {
-        return Ok(Some(login));
-    }
-    from_github_cli(network, host)
+/// What a login is asked for: the remote's protocol (`https`, or `http` on this machine), host (with its port, if any)
+/// and path.
+pub(crate) struct Question<'a> {
+    pub(crate) protocol: &'a str,
+    pub(crate) host: &'a str,
+    pub(crate) path: &'a str,
 }
 
-/// `git credential fill`, with the person's own git configuration: what plain `git push` would be given.
-fn from_credential_helper(network: &Network, git_dir: &Path, host: &str, path: &str) -> Result<Option<Login>> {
-    let Some(git) = network.program("git") else { return Ok(None) };
-    // Read the store's configuration too; it must not run programs either.
+/// The person's login for a remote, or `None` when they keep none for it: `git credential fill` with their own git
+/// configuration, what plain `git push` would be given. The git is the one the store runs. An environment without a
+/// `PATH` (`Network::isolated`) has no login.
+pub(crate) fn find(network: &Network, git_dir: &Path, question: &Question<'_>) -> Result<Option<Login>> {
+    if network.var("PATH").is_none() {
+        return Ok(None);
+    }
+    let Some(git) = super::program_on(&crate::git_cmd::search_path(), "git") else { return Ok(None) };
     crate::git_cmd::refuse_risky_config(git_dir)?;
     let mut cmd = lookup_command(network, &git);
     cmd.arg("--git-dir").arg(git_dir).args(["-c", "core.askPass=", "credential", "fill"]);
-    let question = format!("protocol=https\nhost={host}\npath={path}\n\n");
-    let Some(answer) = run(cmd, question.as_bytes())? else { return Ok(None) };
+    let Question { protocol, host, path } = question;
+    let input = format!("protocol={protocol}\nhost={host}\npath={path}\n\n");
+    let Some(answer) = run(cmd, input.as_bytes(), network)? else { return Ok(None) };
     let (mut username, mut password) = (None, None);
     for line in answer.expose().split(|b| *b == b'\n') {
         if let Some(value) = line.strip_prefix(b"username=") {
@@ -126,24 +123,9 @@ fn from_credential_helper(network: &Network, git_dir: &Path, host: &str, path: &
         }
     }
     match (username, password) {
-        (Some(username), Some(password)) if !password.expose().is_empty() => {
-            Login::new(username, password, LoginSource::CredentialHelper).map(Some)
-        }
+        (Some(username), Some(password)) if !password.expose().is_empty() => Login::new(username, password).map(Some),
         _ => Ok(None),
     }
-}
-
-/// `gh auth token`, for a host the GitHub CLI is logged in to. GitHub takes any user name with a token.
-fn from_github_cli(network: &Network, host: &str) -> Result<Option<Login>> {
-    let Some(gh) = network.program("gh") else { return Ok(None) };
-    let mut cmd = lookup_command(network, &gh);
-    cmd.args(["auth", "token", "--hostname", host]).env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1");
-    let Some(out) = run(cmd, b"")? else { return Ok(None) };
-    let token = out.expose().trim_ascii();
-    if token.is_empty() || token.iter().any(u8::is_ascii_whitespace) {
-        return Ok(None);
-    }
-    Login::new(b"x-access-token", Secret(token.to_vec()), LoginSource::GitHubCli).map(Some)
 }
 
 /// A command run with the person's environment, minus anything that would make it prompt, trace or point git at
@@ -164,33 +146,83 @@ fn lookup_command(network: &Network, program: &Path) -> Command {
     cmd
 }
 
-/// Runs a lookup and returns what it printed, or `None` when it found nothing (any failure).
-fn run(mut cmd: Command, input: &[u8]) -> Result<Option<Secret>> {
+/// Most a lookup may print. More is not a login.
+const MAX_OUTPUT: usize = MAX_ANSWER + 1024;
+
+/// Runs a lookup and returns what it printed, or `None` when it found nothing (any failure). One that does not finish
+/// in time is stopped with everything it started, and is an error: a helper waiting for someone must not hold up a
+/// fetch or push, and the remote's lock, for good.
+fn run(mut cmd: Command, input: &[u8], network: &Network) -> Result<Option<Secret>> {
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Error::io("looking up a login")(e)),
     };
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    // A helper that stops reading early only makes the write fail; its answer is what counts.
-    let out = std::thread::scope(|scope| {
+    let (mut stdin, stdout) = (child.stdin.take().expect("piped stdin"), child.stdout.take().expect("piped stdout"));
+    let deadline = Instant::now() + network.lookup_timeout;
+    let (status, printed) = std::thread::scope(|scope| {
+        // A helper that stops reading early only makes the write fail; its answer is what counts.
         scope.spawn(move || stdin.write_all(input));
-        child.wait_with_output()
-    })
-    .map_err(Error::io("looking up a login"))?;
-    let stdout = Secret(out.stdout);
-    Ok(out.status.success().then_some(stdout))
+        let printed = scope.spawn(move || read_bounded(stdout));
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(Some(status)),
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                Ok(None) => {
+                    stop(&mut child);
+                    break Ok(None);
+                }
+                Err(e) => {
+                    stop(&mut child);
+                    break Err(e);
+                }
+            }
+        };
+        (status, printed.join().expect("reading a lookup's output"))
+    });
+    let status = status.map_err(Error::io("looking up a login"))?;
+    let Some(status) = status else {
+        return Err(Error::Unavailable(format!(
+            "your git credential helper did not answer within {} s. It may be waiting for you: a locked keychain, a fingerprint or a \
+             sign-in prompt. Unlock or answer it, then try again",
+            network.lookup_timeout.as_secs()
+        )));
+    };
+    Ok(printed.filter(|_| status.success()))
 }
 
-impl Network {
-    /// Where `name` is on the person's `PATH`; never the `PATH` of this process.
-    fn program(&self, name: &str) -> Option<PathBuf> {
-        let path = self.var("PATH")?;
-        std::env::split_paths(path)
-            .map(|dir| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
-            .find(|candidate| candidate.is_file())
+/// Reads all of `reader` into a buffer that never moves, so no copy of a login is left behind unwiped. `None` when
+/// there is more than `MAX_OUTPUT`, or reading fails.
+fn read_bounded(mut reader: impl Read) -> Option<Secret> {
+    let mut out = Secret(vec![0; MAX_OUTPUT]);
+    let mut len = 0;
+    loop {
+        match reader.read(&mut out.0[len..]) {
+            Ok(0) => break,
+            Ok(read) => len += read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+        if len == MAX_OUTPUT {
+            return None;
+        }
     }
+    out.0.truncate(len);
+    Some(out)
+}
+
+/// Stops a lookup and every process it started.
+fn stop(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: kill only sends a signal; the group is the child's own, made at spawn.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(test)]
@@ -199,7 +231,7 @@ mod tests {
 
     #[test]
     fn a_secret_never_shows_in_debug_output() {
-        let login = Login::new(b"someone", Secret(b"hunter2-token".to_vec()), LoginSource::GitHubCli).unwrap();
+        let login = Login::new(b"someone", Secret(b"hunter2-token".to_vec())).unwrap();
         let shown = format!("{login:?}");
         assert!(!shown.contains("hunter2"), "{shown}");
         assert_eq!(login.answer().expose(), b"username=someone\npassword=hunter2-token\n");
@@ -209,15 +241,16 @@ mod tests {
     #[test]
     fn a_login_that_would_add_lines_to_git_s_credential_protocol_is_refused() {
         for (user, password) in [(&b"a\nhost=evil"[..], &b"p"[..]), (b"a", b"p\nhost=evil"), (b"a", b"p\0")] {
-            assert!(Login::new(user, Secret(password.to_vec()), LoginSource::CredentialHelper).is_err());
+            assert!(Login::new(user, Secret(password.to_vec())).is_err());
         }
         let long = vec![b'x'; MAX_ANSWER];
-        assert!(Login::new(b"a", Secret(long), LoginSource::CredentialHelper).is_err());
+        assert!(Login::new(b"a", Secret(long)).is_err());
     }
 
     #[test]
     fn nothing_is_looked_up_without_a_path_to_look_on() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(find(&Network::isolated(), dir.path(), "example.com", "r.git").unwrap().is_none());
+        let question = Question { protocol: "https", host: "example.com", path: "r.git" };
+        assert!(find(&Network::isolated(), dir.path(), &question).unwrap().is_none());
     }
 }

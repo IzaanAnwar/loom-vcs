@@ -26,11 +26,13 @@ commands. The library can:
 - **Work with git.** It imports history from a git clone without writing to it, and fetches from and pushes to any git
   host (GitHub, GitLab, Bitbucket, Gitea, Azure DevOps, your own server) over https or ssh, or a bare repository on the
   same disk.
-- **Use the logins you already have.** Over https it asks your git credential helper (the system keychain, Git
-  Credential Manager, a host's own CLI), then the GitHub CLI. Over ssh it uses your keys, agent and `~/.ssh/config`,
-  and trusts only hosts already in your `known_hosts`. It never stores, changes or erases a login, and never puts one
-  in a file, an argument, a URL or a message. It never prompts; when a login is missing or refused, the error says
-  what to run. Plain http is refused except to this machine, and redirects are not followed.
+- **Use the logins you already have.** Over https it asks your git credential helper: the system keychain, Git
+  Credential Manager, or a host's CLI set up as one (`gh auth setup-git`, `glab auth login`). It depends on no host's
+  tool. The login is given only for the remote's own host, never to a proxy or another host, and never stored,
+  changed or erased, or put in a file, an argument, a URL or a message. Over ssh it uses your keys, agent and
+  `~/.ssh/config`, and trusts only hosts already in your `known_hosts`. It never prompts: when a login is missing or
+  refused, or a credential helper does not answer within 30 seconds, the error says what to do. Plain http is refused
+  except to this machine, redirects are not followed, and a stalled transfer is given up.
 
 A push adds to a branch. It may also replace commits that loom-vcs itself wrote and put there, but if someone else
 pushed to the branch in between, that is refused. What it replaces is kept in the store. It never pushes to `main` or

@@ -130,13 +130,17 @@ pub fn keygen(path: &Path) {
 }
 
 /// An ssh client configuration that uses only `identity` (a private key, or the public half of an agent's key) and
-/// trusts only the hosts in `known_hosts`.
-pub fn client_config(path: &Path, identity: &Path, known_hosts: &Path) {
-    let text = format!(
+/// trusts only the hosts in `known_hosts`, plus `extra` lines (`Option value`) as a person's own configuration might
+/// hold.
+pub fn client_config(path: &Path, identity: &Path, known_hosts: &Path, extra: &[&str]) {
+    let mut text = format!(
         "Host *\n  IdentityFile {}\n  IdentitiesOnly yes\n  UserKnownHostsFile {}\n  GlobalKnownHostsFile /dev/null\n",
         identity.display(),
         known_hosts.display()
     );
+    for line in extra {
+        text.push_str(&format!("  {line}\n"));
+    }
     std::fs::write(path, text).expect("writing the ssh client configuration");
 }
 

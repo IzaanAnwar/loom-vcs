@@ -30,9 +30,19 @@ const HARDENING: &[&str] = &[
     "transfer.unpackLimit=1",
 ];
 
-/// Settings that run a program or pull in more configuration; a store whose own config names any is refused.
-const FORBIDDEN_CONFIG: &[&str] =
-    &["filter.", "core.gitproxy", "include.", "includeif.", "core.fsmonitor", "core.hookspath"];
+/// Settings that run a program, pull in more configuration, or change where git connects and with which login; a store
+/// whose own config names any is refused.
+const FORBIDDEN_CONFIG: &[&str] = &[
+    "filter.",
+    "core.gitproxy",
+    "include.",
+    "includeif.",
+    "core.fsmonitor",
+    "core.hookspath",
+    "url.",
+    "http.",
+    "credential.",
+];
 
 /// Builds a hardened `git` command for the bare repository `git_dir`.
 pub fn command(git_dir: &Path) -> Result<Command> {
@@ -44,7 +54,7 @@ pub fn command(git_dir: &Path) -> Result<Command> {
     }
     cmd.arg("--git-dir").arg(git_dir);
     cmd.env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("PATH", search_path())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -55,6 +65,14 @@ pub fn command(git_dir: &Path) -> Result<Command> {
     }
     cmd.stdin(Stdio::null());
     Ok(cmd)
+}
+
+/// The `PATH` git and the programs it starts are found on: this process's, without empty, `.` or relative entries,
+/// which would find a program planted in whatever directory git runs in.
+pub(crate) fn search_path() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let absolute: Vec<_> = std::env::split_paths(&path).filter(|dir| dir.is_absolute()).collect();
+    std::env::join_paths(absolute).unwrap_or_default()
 }
 
 /// Runs a hardened git command and returns its output; a non-zero exit is an error carrying git's message.
@@ -143,7 +161,7 @@ pub(crate) fn refuse_risky_config(git_dir: &Path) -> Result<()> {
             };
             if FORBIDDEN_CONFIG.iter().any(|f| f.ends_with('.') && section == *f) {
                 return Err(Error::Refused(format!(
-                    "{} has a [{name}] section, which runs programs",
+                    "{} has a [{name}] section, which could run programs or change where git connects",
                     config.display()
                 )));
             }
@@ -155,7 +173,10 @@ pub(crate) fn refuse_risky_config(git_dir: &Path) -> Result<()> {
         }
         let full = format!("{section}{key}");
         if FORBIDDEN_CONFIG.iter().any(|f| !f.ends_with('.') && full == *f) {
-            return Err(Error::Refused(format!("{} sets {full}, which runs programs", config.display())));
+            return Err(Error::Refused(format!(
+                "{} sets {full}, which could run programs or change where git connects",
+                config.display()
+            )));
         }
     }
     Ok(())
@@ -180,6 +201,9 @@ mod tests {
             "[include]\n\tpath = /tmp/other\n",
             "[includeIf \"gitdir:/\"]\n\tpath = /tmp/other\n",
             "[core]\n\tgitProxy = evil\n",
+            "[url \"https://elsewhere.example/\"]\n\tinsteadOf = https://github.com/\n",
+            "[http]\n\tsslVerify = false\n",
+            "[credential]\n\thelper = store\n",
         ] {
             let dir = bare(config);
             assert!(matches!(command(dir.path()), Err(Error::Refused(_))), "not refused: {config}");
