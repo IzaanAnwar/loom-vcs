@@ -76,7 +76,7 @@ impl Harness {
 
     /// Runs with `--json` and checks the reply.
     pub fn json(&self, dir: &Path, args: &[&str]) -> Reply {
-        let output = self.command(dir, &[args, &["--json"]].concat()).stdin(Stdio::null()).output().expect("runs");
+        let output = self.command(dir, &[&["--json"], args].concat()).stdin(Stdio::null()).output().expect("runs");
         let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
         let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
         let json = match named(args).and_then(|command| command.hook) {
@@ -98,7 +98,7 @@ impl Harness {
                 _ => continue,
             };
             for step in steps {
-                check_next(&step.split(' ').map(str::to_owned).collect::<Vec<_>>());
+                check_next(&shell_words(step));
             }
         }
         (output.status.code().expect("exited"), stdout, stderr)
@@ -168,6 +168,27 @@ fn check_json(args: &[&str], stdout: &str) -> Value {
     json
 }
 
+/// A line as a POSIX shell splits it: words on spaces, with single quotes and backslash escapes, as the binary
+/// quotes its `next` lines.
+pub fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' => words.extend(word.take()),
+            '\'' => {
+                let quoted = word.get_or_insert_with(String::new);
+                quoted.extend(chars.by_ref().take_while(|c| *c != '\''));
+            }
+            '\\' => word.get_or_insert_with(String::new).extend(chars.next()),
+            c => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    words.extend(word);
+    words
+}
+
 /// The registered command a line names.
 pub fn named(line: &[&str]) -> Option<&'static LoomCommand> {
     commands::named(&commands::registry(), line)
@@ -178,7 +199,11 @@ pub fn named(line: &[&str]) -> Option<&'static LoomCommand> {
 pub fn check_next(argv: &[String]) {
     let args: Vec<&str> = argv.iter().map(String::as_str).collect();
     match args.split_first() {
-        Some((&"loom-vcs", rest)) => assert!(named(rest).is_some(), "next names no registered command: {argv:?}"),
+        Some((&"loom-vcs", _)) => {
+            if let Err(why) = loom_vcs::cli::parse_line(&commands::registry(), &argv[1..]) {
+                panic!("next does not parse as a command of this build ({why}): {argv:?}");
+            }
+        }
         Some((&"cd", [dir])) => assert!(!dir.is_empty(), "cd names a folder: {argv:?}"),
         _ => assert!(
             HostKind::ALL.iter().any(|host| host.login_setup() == argv),

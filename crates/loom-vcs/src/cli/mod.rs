@@ -108,6 +108,18 @@ fn execute(commands: &[&Command], argv: &[String], words: &[String], env: &Env) 
     Ran { result, facts: Facts::collect(&ctx), globals: Some(globals) }
 }
 
+/// The command a `loom-vcs` line names, if the line parses as this build would parse it; else why not.
+pub fn parse_line<'a>(commands: &[&'a Command], argv: &[String]) -> Result<&'a Command, String> {
+    match parse(commands, argv) {
+        Ok(Parsed::Command(matches)) => {
+            let path = matched(commands, &matches).0.path;
+            Ok(find(commands, path).expect("the tree holds only registered commands"))
+        }
+        Ok(Parsed::Help(_)) => Err("it asks for help".to_owned()),
+        Err(failure) => Err(failure.message),
+    }
+}
+
 enum Parsed {
     Command(ArgMatches),
     /// `--help`, answered with the text.

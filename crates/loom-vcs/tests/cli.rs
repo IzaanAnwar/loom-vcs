@@ -54,6 +54,37 @@ fn every_dropped_git_command_exits_2_and_names_its_replacement() {
 }
 
 #[test]
+fn every_replacement_the_map_fills_from_arguments_is_a_step_that_parses() {
+    let h = Harness::default();
+    let samples = [
+        "rebase feature@origin",
+        "rebase -i HEAD~3",
+        "cherry-pick HEAD~2",
+        "merge origin/feature a1b2c3d",
+        "merge main",
+        "commit --amend -m 'two words'",
+        "checkout -- src/a.rs 'b c.rs'",
+        "checkout -b fix origin/main",
+        "switch -c fix",
+        "branch fix main",
+        "branch -D old",
+        "reset --hard a1b2c3d",
+        "reset --soft HEAD~1",
+    ];
+    for sample in samples {
+        let words = common::shell_words(sample);
+        let line: Vec<&str> = words.iter().map(String::as_str).collect();
+        assert_eq!(h.json(h.home(), &line).code, 2, "{sample}");
+        h.human(h.home(), &line);
+    }
+}
+
+#[test]
+fn a_quoted_next_line_splits_as_a_shell_splits_it() {
+    assert_eq!(common::shell_words("cd '/a b' x\\ y 'it'\\''s'"), ["cd", "/a b", "x y", "it's"]);
+}
+
+#[test]
 fn help_git_prints_the_whole_map() {
     let h = Harness::default();
     let reply = h.json(h.home(), &["help", "git"]);
