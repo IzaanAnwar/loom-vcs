@@ -488,8 +488,8 @@
             "foreign",
             "ignored",
             "change-gone",
-            "change-divergent",
-            "never-published"
+            "never-published",
+            "rewritten-immutable"
           ]
         }
       }

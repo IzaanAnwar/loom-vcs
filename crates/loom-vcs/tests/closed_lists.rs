@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use loom_vcs::facts::changes::{BACKUP_WHYS, ConflictKind, why_name};
+use loom_vcs::facts::changes::{BackupWhy, ConflictKind};
 use loom_vcs_core::records::BranchState;
 use loom_vcs_core::rule::{Rule, WarningKind};
 use serde_json::Value;
@@ -54,13 +54,11 @@ fn branch_states_match_the_schema_and_the_contract() {
 
 #[test]
 fn conflict_kinds_and_backup_reasons_match_the_schema_and_the_contract() {
-    let kinds: Vec<String> = ConflictKind::ALL
-        .iter()
-        .map(|kind| serde_json::to_value(kind).ok().and_then(|v| v.as_str().map(str::to_owned)).expect("a name"))
-        .collect();
+    let kinds = names(ConflictKind::ALL, ConflictKind::name);
     assert_eq!(schema_enum("/$defs/conflict/properties/kind"), kinds);
     assert_eq!(contract_list("A conflict's kind is one of"), kinds);
-    let whys = names(&BACKUP_WHYS, why_name);
+    let whys = names(BackupWhy::ALL, BackupWhy::name);
     assert_eq!(schema_enum("/$defs/backup/properties/why"), whys);
     assert_eq!(contract_list("A backup's why is one of"), whys);
+    assert!(whys.contains(&"rewritten-immutable".to_owned()) && !whys.contains(&"change-divergent".to_owned()));
 }

@@ -9,8 +9,7 @@ use std::time::{Duration, Instant};
 
 use common::{Harness, schema_name};
 use loom_vcs::commands::{self, git_map};
-use loom_vcs::facts::changes::{Backup, ChangeFacts, Conflict, ConflictKind};
-use loom_vcs_core::lanes::engine::Why;
+use loom_vcs::facts::changes::{Backup, BackupWhy, ChangeFacts, Conflict, ConflictKind};
 use serde_json::Value;
 
 #[test]
@@ -214,7 +213,7 @@ fn conflicts_and_backups_are_objects_the_envelope_schema_takes() {
                 Conflict { change: "kztm".into(), path: Some("src/a.rs".into()), kind: ConflictKind::File },
                 Conflict { change: "kztm".into(), path: None, kind: ConflictKind::Parent },
             ]),
-            backups: Some(vec![Backup { id: "b1".into(), why: Why::ChangeGone }]),
+            backups: Some(vec![Backup { id: "b1".into(), why: BackupWhy::ChangeGone }]),
             ..ChangeFacts::default()
         },
         ..loom_vcs::facts::Facts::default()

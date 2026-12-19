@@ -8,6 +8,8 @@ use std::time::Duration;
 use crate::host::LoginSetup;
 
 /// Lists a closed set of names once: the enum, `ALL` and `name` come from the same lines, so none can miss one.
+/// Exported for the command line's own closed lists.
+#[macro_export]
 macro_rules! closed_list {
     ($(#[$meta:meta])* pub enum $list:ident { $($(#[$vmeta:meta])* $variant:ident = $name:literal,)+ }) => {
         $(#[$meta])*
@@ -25,10 +27,16 @@ macro_rules! closed_list {
                 }
             }
         }
+
+        impl From<$list> for &'static str {
+            fn from(value: $list) -> Self {
+                value.name()
+            }
+        }
     };
 }
 
-pub(crate) use closed_list;
+pub use crate::closed_list;
 
 closed_list! {
     /// Why a command stopped. Adding one is a contract change: CONTRACT.md lists every rule under its exit code.
