@@ -57,7 +57,12 @@ pub fn decide(kind: PendingKind, found: Evidence) -> Recovery {
         (PendingKind::Archive, Absent, Foreign) => Recovery::RenameForeignBack,
         (PendingKind::Archive, Foreign, Prior) => Recovery::Finish(Some(Obstruction::ForeignAtName)),
         (PendingKind::Archive, Foreign, Absent) => Recovery::Refuse(Obstruction::ForeignAtName),
+        (PendingKind::Archive, Prior, Foreign) => Recovery::Refuse(Obstruction::ForeignInSlot),
 
+        // Neither place holds a generation the record names: another process moved them away. Report what blocks the
+        // name.
+        (_, Foreign, Absent | Foreign) => Recovery::Refuse(Obstruction::ForeignAtName),
+        (_, Absent, Absent | Foreign) => Recovery::Refuse(Obstruction::RootMissing),
         _ => Recovery::Refuse(Obstruction::Unrecognised),
     }
 }

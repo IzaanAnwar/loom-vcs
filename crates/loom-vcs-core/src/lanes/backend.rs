@@ -50,29 +50,46 @@ pub trait CopyBackend {
     /// Flushes, then matches what is at the name against the live generation, which counts as `Prior`.
     fn observe_name(&mut self, place: &Binding, live: Option<&Gen>) -> Result<Found>;
 
-    /// Reads a generation's tracked and untracked files into a tree. With `deletions` false, a file absent now but
-    /// present in `since` is kept as it was in `since`: loom itself may have removed it.
-    fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, deletions: bool) -> Result<TreeId>;
+    /// Reads a generation's tracked files, and its untracked files that are not ignored, into a tree: an ignore rule or
+    /// a declared cache never hides a tracked file. A file absent now but present in `since` is a deletion only where
+    /// `mode` says loom cannot have removed it; elsewhere it is kept as it was in `since`.
+    fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, mode: Capture) -> Result<TreeId>;
+    /// Reads a generation's untracked ignored files that are not declared caches into a tree of their own, so nothing
+    /// written into a generation is lost when it is unlinked. `None` when it has none.
+    fn archive_ignored(&mut self, trees: &mut dyn Trees, generation: &Gen) -> Result<Option<TreeId>>;
     /// Removes a retired generation's declared caches, skipping any path `tracked` holds.
     fn free_caches(&mut self, trees: &dyn Trees, generation: &Gen, tracked: &TreeId) -> Result<()>;
 
     /// Every entry of the copy's area, with what the build log says of each slot.
     fn area(&mut self, place: &Binding) -> Result<Vec<AreaItem>>;
+    /// Whether an area entry, as `area` listed it, is the generation `generation`, by identity.
+    fn same_entry(&self, entry: &Binding, generation: &Binding) -> Result<bool>;
     /// Reads an entry loom did not make into a tree, so a backup keeps what it holds.
     fn capture_entry(&mut self, trees: &mut dyn Trees, entry: &Binding) -> Result<TreeId>;
-    /// Removes an unpublished build that `decide::area` allowed to be removed.
-    fn remove_build(&mut self, place: &Binding, generation: GenId) -> Result<()>;
+    /// Removes an unpublished build that `decide::area` allowed to be removed, only while its slot still holds `entry`
+    /// by identity: whatever replaced it after the listing is left in place.
+    fn remove_build(&mut self, place: &Binding, generation: GenId, entry: &Binding) -> Result<()>;
 
     /// Where a retired generation is: in its slot, and in `reclaim/<generation>`, each by identity.
     fn find_retired(&mut self, place: &Binding, retired: &Retired) -> Result<(Here, Here)>;
+    /// Renames it from its slot to `reclaim/<generation>`, never over anything, and flushes both, so the move is
+    /// durable before anything is recorded after it. A rename that found its source gone or its target taken is not
+    /// an error: lane code looks again with `find_retired`.
     fn move_to_reclaim(&mut self, place: &Binding, retired: &Retired) -> Result<()>;
     /// Renames it back to its slot, never over anything.
     fn move_back_from_reclaim(&mut self, place: &Binding, retired: &Retired) -> Result<()>;
     /// Processes seen holding the generation: a reason to keep it and a report, never a proof.
     fn holders(&mut self, generation: &Gen) -> Result<Vec<Holder>>;
-    /// The platform's evidence that no process can reach the generation.
+    /// Starts excluding writers from the generation, before its final capture: on Linux a write lease on each file.
+    /// Any write from then on breaks the exclusion, and `prove` and `unlink` see that it broke.
+    fn exclude_writers(&mut self, generation: &Gen) -> Result<()>;
+    /// Lets writers in again, when the generation is kept.
+    fn admit_writers(&mut self, generation: &Gen) -> Result<()>;
+    /// The platform's evidence that no process can reach the generation, and none wrote to it since `exclude_writers`.
     fn prove(&mut self, generation: &Gen, retired: &Retired) -> Result<proof::Evidence>;
-    /// Unlinks every file and directory of a generation in `reclaim/`, bottom up.
+    /// Unlinks every file and directory of the generation at `reclaim/<generation>`, bottom up, only while that path
+    /// holds the generation by identity; anything else there is left. Flushes before returning, so a removal lane code
+    /// records afterwards is durable first.
     fn unlink(&mut self, place: &Binding, generation: &Gen) -> Result<()>;
 }
 
@@ -100,4 +117,16 @@ pub enum HeldBy {
     Descriptor,
     Mapping,
     Mount,
+}
+
+/// Which files absent from a generation a capture records as deletions: only those loom cannot have removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Capture {
+    /// The live generation: loom removes nothing from it, so every absent file is a deletion.
+    Live,
+    /// A retired generation not marked `unlinking`: loom frees its declared caches, so an absent file under a cache is
+    /// not a deletion, and any other is.
+    Retired,
+    /// A generation marked `unlinking`, which may be partly unlinked: no absent file is a deletion.
+    Unlinking,
 }

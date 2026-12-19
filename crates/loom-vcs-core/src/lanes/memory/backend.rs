@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::world::{Entry, Generation, State, binding, number_of};
-use crate::lanes::backend::{AreaItem, CopyBackend, CopyLock, HeldBy, Holder};
+use super::world::{During, Entry, Generation, State, binding, number_of};
+use crate::lanes::backend::{AreaItem, Capture, CopyBackend, CopyLock, HeldBy, Holder};
 use crate::lanes::decide::Found;
 use crate::lanes::decide::area::{AreaEntry, Logged};
 use crate::lanes::decide::proof::{Evidence as ProofEvidence, Mounts};
@@ -54,7 +54,8 @@ impl CopyBackend for State {
         let area = self.area_of_mut(place)?;
         area.log.insert(generation, identity);
         area.slots.insert(generation, Entry::Generation(identity));
-        self.generations.insert(identity, Generation { base: target.clone(), files: carried, holders: vec![] });
+        self.generations
+            .insert(identity, Generation { base: target.clone(), files: carried, holders: vec![], excluded: None });
         Ok(Some(binding(identity)))
     }
 
@@ -102,23 +103,37 @@ impl CopyBackend for State {
         found(self.area_of(place)?.name, None, live)
     }
 
-    fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, deletions: bool) -> Result<TreeId> {
-        self.read_into(trees, &generation.binding, since, deletions)
+    fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, mode: Capture) -> Result<TreeId> {
+        self.read_into(trees, &generation.binding, since, mode)
     }
 
-    fn capture_entry(&mut self, trees: &mut dyn Trees, entry: &Binding) -> Result<TreeId> {
-        if self.generation(entry).is_err() {
-            return trees.empty_tree();
+    fn archive_ignored(&mut self, trees: &mut dyn Trees, generation: &Gen) -> Result<Option<TreeId>> {
+        let read = self.generation(&generation.binding)?;
+        let mut edits: Vec<(String, Option<FileBytes>)> = vec![];
+        for (path, bytes) in &read.files {
+            let kept_aside = self.is_ignored(path) && !self.is_cache(path);
+            if kept_aside && bytes.is_some() && trees.file(&read.base, path)?.is_none() {
+                edits.push((path.clone(), bytes.clone()));
+            }
+        }
+        if edits.is_empty() {
+            return Ok(None);
         }
         let empty = trees.empty_tree()?;
-        self.read_into(trees, entry, &empty, true)
+        trees.edit(&empty, &edits).map(Some)
+    }
+
+    /// A backup keeps every file the entry holds, ignored ones too.
+    fn capture_entry(&mut self, trees: &mut dyn Trees, entry: &Binding) -> Result<TreeId> {
+        let Ok(read) = self.generation(entry) else { return trees.empty_tree() };
+        let edits: Vec<_> = read.files.iter().map(|(path, bytes)| (path.clone(), bytes.clone())).collect();
+        trees.edit(&read.base, &edits)
     }
 
     fn free_caches(&mut self, trees: &dyn Trees, generation: &Gen, tracked: &TreeId) -> Result<()> {
         let mut freed = vec![];
         for path in self.generation(&generation.binding)?.files.keys() {
-            let cache = self.caches.iter().any(|prefix| path.starts_with(prefix.as_str()));
-            if cache && trees.file(tracked, path)?.is_none() {
+            if self.is_cache(path) && trees.file(tracked, path)?.is_none() {
                 freed.push(path.clone());
             }
         }
@@ -149,9 +164,16 @@ impl CopyBackend for State {
         Ok(items)
     }
 
-    fn remove_build(&mut self, place: &Binding, generation: GenId) -> Result<()> {
-        if let Some(Entry::Generation(identity)) = self.area_of_mut(place)?.slots.remove(&generation) {
-            self.generations.remove(&identity);
+    fn same_entry(&self, entry: &Binding, generation: &Binding) -> Result<bool> {
+        Ok(number_of(entry)? == number_of(generation)?)
+    }
+
+    fn remove_build(&mut self, place: &Binding, generation: GenId, entry: &Binding) -> Result<()> {
+        let expected = number_of(entry)?;
+        let slots = &mut self.area_of_mut(place)?.slots;
+        if slots.get(&generation) == Some(&Entry::Generation(expected)) {
+            slots.remove(&generation);
+            self.generations.remove(&expected);
         }
         Ok(())
     }
@@ -192,17 +214,44 @@ impl CopyBackend for State {
         Ok(holders.iter().filter(|h| h.how != HeldBy::Mount).cloned().collect())
     }
 
-    /// Memory knows every holder exactly, as Linux leases know every open file.
-    fn prove(&mut self, generation: &Gen, _retired: &Retired) -> Result<ProofEvidence> {
-        let holders = &self.generation(&generation.binding)?.holders;
-        let mounted = holders.iter().any(|h| h.how == HeldBy::Mount);
-        let open = holders.iter().any(|h| h.how != HeldBy::Mount);
-        let mounts = if mounted { Mounts::Held } else { Mounts::None };
-        Ok(ProofEvidence::Lease { all_leased: true, broken: open, mounts })
+    /// Memory excludes writers as Linux leases do: a write after this breaks the exclusion, and is seen.
+    fn exclude_writers(&mut self, generation: &Gen) -> Result<()> {
+        self.generation_mut(&generation.binding)?.excluded = Some(false);
+        Ok(())
     }
 
+    fn admit_writers(&mut self, generation: &Gen) -> Result<()> {
+        if let Ok(read) = self.generation_mut(&generation.binding) {
+            read.excluded = None;
+        }
+        Ok(())
+    }
+
+    /// Memory knows every holder exactly, as Linux leases know every open file.
+    fn prove(&mut self, generation: &Gen, _retired: &Retired) -> Result<ProofEvidence> {
+        self.run_scheduled(During::Prove)?;
+        let read = self.generation(&generation.binding)?;
+        let mounted = read.holders.iter().any(|h| h.how == HeldBy::Mount);
+        let open = read.holders.iter().any(|h| h.how != HeldBy::Mount);
+        let mounts = if mounted { Mounts::Held } else { Mounts::None };
+        let (all_leased, broken) = match read.excluded {
+            Some(broken) => (true, broken || open),
+            None => (false, open),
+        };
+        Ok(ProofEvidence::Lease { all_leased, broken, mounts })
+    }
+
+    /// Unlinks only while writers are still excluded: a write since `exclude` leaves the generation for the next
+    /// attempt, which captures it.
     fn unlink(&mut self, place: &Binding, generation: &Gen) -> Result<()> {
-        if let Some(Entry::Generation(identity)) = self.area_of_mut(place)?.reclaim.remove(&generation.id) {
+        self.run_scheduled(During::Unlink)?;
+        if self.generation(&generation.binding)?.excluded != Some(false) {
+            return Ok(());
+        }
+        let identity = number_of(&generation.binding)?;
+        let reclaim = &mut self.area_of_mut(place)?.reclaim;
+        if reclaim.get(&generation.id) == Some(&Entry::Generation(identity)) {
+            reclaim.remove(&generation.id);
             self.generations.remove(&identity);
         }
         Ok(())
@@ -210,19 +259,30 @@ impl CopyBackend for State {
 }
 
 impl State {
-    /// What a generation or foreign entry holds, as a tree. With `deletions` false, a deleted file keeps its bytes in
-    /// `since`.
-    fn read_into(&self, trees: &mut dyn Trees, entry: &Binding, since: &TreeId, deletions: bool) -> Result<TreeId> {
+    /// What a generation holds, as a tree: its tracked files and its untracked files that are not ignored. An ignore
+    /// rule never hides a tracked file, as in git. A deleted file loom may have removed keeps its bytes in `since`.
+    fn read_into(&self, trees: &mut dyn Trees, entry: &Binding, since: &TreeId, mode: Capture) -> Result<TreeId> {
         let read = self.generation(entry)?;
         let mut edits: Vec<(String, Option<FileBytes>)> = vec![];
-        for (path, bytes) in read.files.iter().filter(|(path, _)| !self.is_ignored(path)) {
+        for (path, bytes) in &read.files {
+            if self.is_ignored(path) && trees.file(&read.base, path)?.is_none() {
+                continue;
+            }
             let value = match bytes {
-                None if !deletions => trees.file(since, path)?,
+                None if self.loom_may_have_removed(path, mode) => trees.file(since, path)?,
                 bytes => bytes.clone(),
             };
             edits.push((path.clone(), value));
         }
         trees.edit(&read.base, &edits)
+    }
+
+    fn loom_may_have_removed(&self, path: &str, mode: Capture) -> bool {
+        match mode {
+            Capture::Live => false,
+            Capture::Retired => self.is_cache(path),
+            Capture::Unlinking => true,
+        }
     }
 
     /// The untracked and ignored files of `from` that a new generation of `target` carries: every file written there

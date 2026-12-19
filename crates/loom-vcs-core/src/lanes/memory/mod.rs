@@ -10,3 +10,4 @@ mod world;
 pub use self::handle::{MemoryBackend, Outside};
 pub use self::history::MemoryHistory;
 pub use self::trees::tree_from;
+pub use self::world::During;

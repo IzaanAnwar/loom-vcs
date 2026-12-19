@@ -45,6 +45,24 @@ pub(super) struct Generation {
     /// Paths written (`Some`) or deleted (`None`) since the generation was built.
     pub files: BTreeMap<String, Option<FileBytes>>,
     pub holders: Vec<Holder>,
+    /// While a reclaim excludes writers: whether one wrote anyway, which breaks the exclusion as a write breaks a
+    /// lease.
+    pub excluded: Option<bool>,
+}
+
+/// A backend step another process acts during, in tests that put a write between two of reclaim's steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum During {
+    Prove,
+    Unlink,
+}
+
+/// A write another process makes during a backend step.
+pub(super) struct Scheduled {
+    pub during: During,
+    pub generation: Binding,
+    pub path: String,
+    pub bytes: Option<FileBytes>,
 }
 
 /// Generations in memory, and every copy's area.
@@ -56,6 +74,7 @@ pub(super) struct State {
     pub(super) ignored: Vec<String>,
     pub(super) caches: Vec<String>,
     pub(super) locked: Rc<RefCell<BTreeSet<u64>>>,
+    pub(super) scheduled: Vec<Scheduled>,
 }
 
 impl State {
@@ -68,6 +87,7 @@ impl State {
             ignored: vec![],
             caches: vec![],
             locked: Rc::default(),
+            scheduled: vec![],
         }
     }
 
@@ -116,6 +136,25 @@ impl State {
     pub fn write(&mut self, generation: &Binding, path: &str, bytes: Option<&[u8]>) -> Result<()> {
         let generation = self.generation_mut(generation)?;
         generation.files.insert(path.into(), bytes.map(Into::into));
+        if let Some(broken) = &mut generation.excluded {
+            *broken = true;
+        }
+        Ok(())
+    }
+
+    /// A writer that writes into `generation` when loom next runs the step `during`.
+    pub fn write_during(&mut self, during: During, generation: &Binding, path: &str, bytes: Option<&[u8]>) {
+        let (generation, path, bytes) = (generation.clone(), path.into(), bytes.map(Into::into));
+        self.scheduled.push(Scheduled { during, generation, path, bytes });
+    }
+
+    /// Makes the writes scheduled for the step `during`.
+    pub(super) fn run_scheduled(&mut self, during: During) -> Result<()> {
+        let (now, later) = std::mem::take(&mut self.scheduled).into_iter().partition(|s| s.during == during);
+        self.scheduled = later;
+        for write in now {
+            self.write(&write.generation, &write.path, write.bytes.as_deref())?;
+        }
         Ok(())
     }
 
@@ -134,10 +173,24 @@ impl State {
         Ok(())
     }
 
+    /// Another process makes an entry holding `files` at a generation's reclaim path. Nothing happens if it is taken.
+    pub fn plant_reclaim(&mut self, place: &Binding, generation: GenId, files: &[(&str, &[u8])]) -> Result<()> {
+        let identity = self.foreign_entry(files);
+        self.area_of_mut(place)?.reclaim.entry(generation).or_insert(Entry::Foreign(identity));
+        Ok(())
+    }
+
+    /// Another process moves whatever is at a slot path away and puts its own entry, holding `files`, there.
+    pub fn replace_slot(&mut self, place: &Binding, generation: GenId, files: &[(&str, &[u8])]) -> Result<()> {
+        let identity = self.foreign_entry(files);
+        self.area_of_mut(place)?.slots.insert(generation, Entry::Foreign(identity));
+        Ok(())
+    }
+
     fn foreign_entry(&mut self, files: &[(&str, &[u8])]) -> u64 {
         let identity = self.new_identity();
         let files = files.iter().map(|(path, bytes)| (path.to_string(), Some(FileBytes::from(*bytes)))).collect();
-        self.generations.insert(identity, Generation { base: tree_of(None), files, holders: vec![] });
+        self.generations.insert(identity, Generation { base: tree_of(None), files, holders: vec![], excluded: None });
         identity
     }
 
@@ -184,9 +237,13 @@ impl State {
         self.generations.get_mut(&identity).ok_or_else(|| Error::NotFound(format!("generation {identity}")))
     }
 
-    /// Whether a path is ignored or a declared cache, and so never part of the change's tree.
+    /// Whether a path is ignored or a declared cache, and so not part of the change's tree unless it is tracked.
     pub(super) fn is_ignored(&self, path: &str) -> bool {
         self.ignored.iter().chain(&self.caches).any(|prefix| path.starts_with(prefix.as_str()))
+    }
+
+    pub(super) fn is_cache(&self, path: &str) -> bool {
+        self.caches.iter().any(|prefix| path.starts_with(prefix.as_str()))
     }
 }
 

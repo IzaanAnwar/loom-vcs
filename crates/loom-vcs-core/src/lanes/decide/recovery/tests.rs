@@ -38,6 +38,14 @@ fn every_row_of_the_table_is_decided_as_written() {
         (Archive, Absent, Foreign, Recovery::RenameForeignBack),
         (Archive, Foreign, Prior, Recovery::Finish(Some(ForeignAtName))),
         (Archive, Foreign, Absent, Recovery::Refuse(ForeignAtName)),
+        (Archive, Prior, Foreign, Recovery::Refuse(ForeignInSlot)),
+        (Create, Foreign, Foreign, Recovery::Refuse(ForeignAtName)),
+        (Update, Foreign, Foreign, Recovery::Refuse(ForeignAtName)),
+        (Archive, Foreign, Foreign, Recovery::Refuse(ForeignAtName)),
+        (Create, Absent, Foreign, Recovery::Refuse(RootMissing)),
+        (Update, Absent, Absent, Recovery::Refuse(RootMissing)),
+        (Update, Absent, Foreign, Recovery::Refuse(RootMissing)),
+        (Archive, Absent, Absent, Recovery::Refuse(RootMissing)),
     ];
     for (kind, at_name, in_slot, expected) in rows {
         assert_eq!(at(kind, at_name, in_slot), expected, "{kind:?} {at_name:?} {in_slot:?}");

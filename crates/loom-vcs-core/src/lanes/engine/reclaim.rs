@@ -1,12 +1,13 @@
 //! Reclaiming a copy's retired generations, in the order the reclaim model proved: rename into `reclaim/`, veto on a
-//! seen holder, final capture, proof, the durable `unlinking` mark, unlink, remove the entry.
+//! seen holder, exclude writers, final capture, proof, the durable `unlinking` mark with the ignored files archived,
+//! unlink while writers are still excluded, remove the entry.
 
-use super::lane_at;
-use super::transact;
+use super::transact::{self, Saved};
+use super::{area, lane_at, retired};
 use crate::Result;
 use crate::lanes::backend::CopyBackend;
 use crate::lanes::decide::proof::{self, Proof};
-use crate::lanes::decide::reclaim::{self, Evidence, Start};
+use crate::lanes::decide::reclaim::{self, Evidence, Here, Start};
 use crate::lanes::history::History;
 use crate::lanes::ids::{CopyId, GenId};
 use crate::lanes::lane::{Binding, Retired};
@@ -35,8 +36,10 @@ pub struct ReclaimOutcome {
 /// Reclaims every retired generation of a copy that no process can reach. Once no holder is seen, declared caches
 /// are freed before the final capture.
 pub fn reclaim(history: &mut dyn History, backend: &mut dyn CopyBackend, copy: CopyId) -> Result<Vec<ReclaimOutcome>> {
-    let place = lane_at(history, copy)?.place;
+    let lane = lane_at(history, copy)?;
+    let place = lane.place.clone();
     let _lock = backend.lock_copy(&place)?;
+    area::sweep(history, backend, &lane)?;
     let head = history.head()?;
     let mut outcomes = vec![];
     for retired in head.lanes.retired(history.nodes(), copy)? {
@@ -65,7 +68,10 @@ impl Attempt<'_> {
                     return Ok((kept, foreign));
                 }
                 self.backend.move_to_reclaim(self.place, &self.retired)?;
-                self.at_veto()?
+                match self.backend.find_retired(self.place, &self.retired)? {
+                    (Here::Absent | Here::Foreign, Here::It) => self.at_veto()?,
+                    _ => Reclaimed::Kept("its move into reclaim did not happen".into()),
+                }
             }
             Start::AtVeto => self.at_veto()?,
             Start::RemainsAfterMark => self.after_mark()?,
@@ -78,6 +84,7 @@ impl Attempt<'_> {
                 Reclaimed::Gone
             }
             Start::Refuse => Reclaimed::Refused,
+            Start::Blocked => Reclaimed::Kept("something loom did not make holds its reclaim path".into()),
         };
         Ok((reclaimed, foreign))
     }
@@ -90,48 +97,53 @@ impl Attempt<'_> {
 
     /// In `reclaim/`, not yet marked: a failed veto or proof renames it back to its slot.
     fn at_veto(&mut self) -> Result<Reclaimed> {
-        let kept = match self.veto()? {
-            Some(kept) => Some(kept),
-            None => {
-                let generation = &self.retired.generation;
-                self.backend.free_caches(self.history.trees(), generation, &self.retired.last_capture)?;
-                self.capture()?;
-                self.proof()?
-            }
-        };
-        if let Some(kept) = kept {
+        if let Some(kept) = self.veto()? {
             self.backend.move_back_from_reclaim(self.place, &self.retired)?;
             return Ok(kept);
         }
-        self.mark_unlinking()?;
-        self.unlink()
+        let generation = &self.retired.generation;
+        self.backend.free_caches(self.history.trees(), generation, &self.retired.last_capture)?;
+        match self.excluded_capture()? {
+            Some(kept) => {
+                self.backend.move_back_from_reclaim(self.place, &self.retired)?;
+                Ok(kept)
+            }
+            None => self.unlink(),
+        }
     }
 
-    /// Marked: it may be partly unlinked, so it never goes back. What remains is captured and proved again.
+    /// Marked: it may be partly unlinked, so it never goes back, and a missing file is never a deletion. What remains
+    /// is captured and proved again.
     fn after_mark(&mut self) -> Result<Reclaimed> {
-        self.capture()?;
-        if let Some(kept) = self.proof()? {
-            return Ok(kept);
+        match self.excluded_capture()? {
+            Some(kept) => Ok(kept),
+            None => self.unlink(),
         }
-        self.unlink()
     }
 
-    /// The final capture: late writes reach the change before anything is unlinked. Deletions are never inferred.
-    fn capture(&mut self) -> Result<()> {
-        let retired = &self.retired;
-        let captured =
-            self.backend.capture(self.history.trees_mut(), &retired.generation, &retired.last_capture, false)?;
-        if captured == retired.last_capture {
-            return Ok(());
+    /// Excludes writers, takes the final capture, and proves no process can reach the generation and none wrote since
+    /// the exclusion began; then marks it, with its ignored files archived in the same operation. The exclusion holds
+    /// until the unlink ends, so a write after the capture keeps the generation for the next attempt.
+    fn excluded_capture(&mut self) -> Result<Option<Reclaimed>> {
+        self.backend.exclude_writers(&self.retired.generation)?;
+        let kept = match self.capture()? {
+            Some(kept) => Some(kept),
+            None => self.proof()?,
+        };
+        if let Some(kept) = kept {
+            self.backend.admit_writers(&self.retired.generation)?;
+            return Ok(Some(kept));
         }
-        let next = Retired { last_capture: captured.clone(), ..retired.clone() };
-        let copy = self.copy;
-        transact::save(self.history, |c| {
-            c.carry(&retired.change, &retired.last_capture, &captured);
-            c.lanes.put_retired(c.nodes, copy, &next)
-        })?;
-        self.retired = next;
-        Ok(())
+        self.mark_unlinking()?;
+        Ok(None)
+    }
+
+    /// The final capture: late writes reach the change before anything is unlinked. While the change is divergent
+    /// they cannot, so the generation is kept until a person resolves it.
+    fn capture(&mut self) -> Result<Option<Reclaimed>> {
+        let (saved, kept) = retired::capture(self.history, self.backend, self.copy, &self.retired)?;
+        self.retired = saved;
+        Ok((kept == Saved::Frozen).then(|| Reclaimed::Kept("kept: change divergent".into())))
     }
 
     fn proof(&mut self) -> Result<Option<Reclaimed>> {
@@ -142,16 +154,27 @@ impl Attempt<'_> {
         })
     }
 
+    /// Marks the generation as being unlinked, and keeps its ignored files in a backup, in one operation.
     fn mark_unlinking(&mut self) -> Result<()> {
+        let archive = self.backend.archive_ignored(self.history.trees_mut(), &self.retired.generation)?;
         let marked = Retired { unlinking: true, ..self.retired.clone() };
         let copy = self.copy;
-        transact::save(self.history, |c| c.lanes.put_retired(c.nodes, copy, &marked))?;
+        transact::save(self.history, |c| {
+            c.backups.extend(archive.clone());
+            c.lanes.put_retired(c.nodes, copy, &marked)
+        })?;
         self.retired = marked;
         Ok(())
     }
 
+    /// Unlinks the generation while writers are still excluded, then removes its entry only once it is gone from its
+    /// reclaim path. A write that broke the exclusion leaves it marked, for the next attempt to capture.
     fn unlink(&mut self) -> Result<Reclaimed> {
         self.backend.unlink(self.place, &self.retired.generation)?;
+        if self.backend.find_retired(self.place, &self.retired)?.1 == Here::It {
+            self.backend.admit_writers(&self.retired.generation)?;
+            return Ok(Reclaimed::Kept("its unlink did not finish".into()));
+        }
         self.remove_entry()?;
         Ok(Reclaimed::Freed)
     }
