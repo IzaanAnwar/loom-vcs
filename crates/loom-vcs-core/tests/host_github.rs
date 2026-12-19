@@ -105,7 +105,8 @@ fn a_pull_request_is_opened_edited_retargeted_and_commented_with_the_token_sent_
     w.keep_login("127.0.0.1", TOKEN);
     let github = w.github(&hub.git_url("o/r")).unwrap();
 
-    let new = NewPull { title: "Work".into(), body: "Why".into(), head: "work".into(), base: "main".into(), draft: true };
+    let new =
+        NewPull { title: "Work".into(), body: "Why".into(), head: "work".into(), base: "main".into(), draft: true };
     let opened = github.create(&new).unwrap();
     assert_eq!((opened.title.as_str(), opened.head.as_str(), opened.base.as_str()), ("Work", "work", "main"));
     assert!(opened.draft && opened.state == PrState::Open);
