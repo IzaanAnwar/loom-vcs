@@ -43,6 +43,8 @@ pub fn decide(kind: PendingKind, found: Evidence) -> Recovery {
         (PendingKind::Create, Absent, Next) => Recovery::PublishAgain,
         (PendingKind::Create, Foreign, Next) => Recovery::RetireNext(Obstruction::ForeignAtName),
         (PendingKind::Create, Absent | Foreign, Absent) => Recovery::Refuse(Obstruction::RootMissing),
+        // The rename left the slot empty, and another process put something there since.
+        (PendingKind::Create, Next, Foreign) => Recovery::Finish(Some(Obstruction::ForeignInSlot)),
 
         (PendingKind::Update, Next, Prior) => Recovery::Finish(None),
         (PendingKind::Update, Prior, Next) => Recovery::PublishAgain,
