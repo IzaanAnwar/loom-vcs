@@ -2,16 +2,15 @@
 
 use loom_vcs_core::lanes::decide::Obstruction;
 use loom_vcs_core::lanes::engine::{Op, Step, Why};
-use loom_vcs_core::lanes::history::{ChangeTree, History};
+use loom_vcs_core::lanes::history::ChangeTree;
 use loom_vcs_core::lanes::ids::GenId;
 
-use super::fixture::{Store, run_to};
+use super::fixture::{Store, TestHistory, run_to};
 
 /// Another copy of the same change saves an edit after this copy chose the tree to build, before it recorded the
 /// publish: this copy builds again, so it never publishes a tree the change already moved past.
-#[test]
-fn a_change_another_copy_moves_during_the_build_is_built_again() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_change_another_copy_moves_during_the_build_is_built_again<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     store.move_change(&[("a.txt", "2")]);
     let theirs = store.tree(&[("a.txt", "2"), ("b.txt", "from another copy")]);
@@ -25,9 +24,8 @@ fn a_change_another_copy_moves_during_the_build_is_built_again() {
 }
 
 /// A change that keeps moving cannot starve the copy: after a few rebuilds the publisher lock holds it still.
-#[test]
-fn a_change_that_keeps_moving_is_published_after_a_bounded_number_of_rebuilds() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_change_that_keeps_moving_is_published_after_a_bounded_number_of_rebuilds<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     store.move_change(&[("a.txt", "2")]);
     let change = store.change.clone();
@@ -45,9 +43,8 @@ fn a_change_that_keeps_moving_is_published_after_a_bounded_number_of_rebuilds() 
 }
 
 /// Every slot loom tries for the next generation is taken: the copy is left as it was, and the occupants reported.
-#[test]
-fn slots_taken_by_another_process_leave_the_copy_as_it_was() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn slots_taken_by_another_process_leave_the_copy_as_it_was<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let place = store.lane(copy).place;
     store.move_change(&[("a.txt", "2")]);
@@ -72,3 +69,9 @@ fn slots_taken_by_another_process_leave_the_copy_as_it_was() {
     let backed_up = store.history.backups().iter().filter(|t| trees.file(t, "theirs.txt").unwrap().is_some()).count();
     assert!(backed_up >= 3, "and backed up: {backed_up}");
 }
+
+crate::on_both_histories!(
+    a_change_another_copy_moves_during_the_build_is_built_again,
+    a_change_that_keeps_moving_is_published_after_a_bounded_number_of_rebuilds,
+    slots_taken_by_another_process_leave_the_copy_as_it_was,
+);

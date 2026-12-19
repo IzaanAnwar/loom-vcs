@@ -17,7 +17,7 @@ use loom_vcs_core::lanes::lane_store::LaneRoot;
 use loom_vcs_core::lanes::memory::{Act, During};
 use loom_vcs_core::lanes::trie::NodeStore;
 
-use super::fixture::{Store, run_to};
+use super::fixture::{MemoryStore as Store, run_to};
 
 /// A store whose copy has one retired generation, written to since it retired; returns the copy and that generation.
 fn retired_one() -> (Store, CopyId, Binding) {

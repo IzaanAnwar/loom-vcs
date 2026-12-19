@@ -21,7 +21,7 @@ use loom_vcs_core::lanes::memory::{Act, AreaView, During};
 use super::world::{CONFLICT, LaneState, Op, Process, Step, World};
 use super::{Action, Scenario};
 use crate::divergence::{Divergence, agree};
-use crate::fixture::{Store, text};
+use crate::fixture::{MemoryStore as Store, text};
 use crate::ns::{Entry, Num, Place};
 
 /// The tracked file whose value the model follows.

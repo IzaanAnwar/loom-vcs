@@ -3,6 +3,7 @@
 //! - `store_git`: the store, on jj's git backend. `store`: its types that callers see.
 //! - `bridge`: moving commits between a store and git repositories, and between stores as bundles.
 //! - `model`: changes, working copies, snapshots, rebase, conflicts and the operation log.
+//! - `history`: the lanes engine's history over a store.
 //!
 //! A store lives in one directory that no agent can write:
 //!
@@ -16,12 +17,14 @@
 //! ```
 
 pub(crate) mod bridge;
+mod history;
 mod model;
 pub mod op_context;
 pub mod store;
 mod store_git;
 
 pub use self::bridge::{ALWAYS_PROTECTED, FetchReport, PushReport};
+pub use self::history::JjHistory;
 pub use self::model::{
     ArchiveFile, ChangeInfo, Identity, OpInfo, Provenance, Repo, Rev, SignCallback, SignFn, SnapshotOutcome,
     StoreOptions, StoreStats,
