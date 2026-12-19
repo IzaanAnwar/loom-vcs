@@ -199,7 +199,8 @@ fn an_entry_of_the_prune_area_no_record_names_is_reported_by_every_run_and_never
     let second = run(&mut store, copy, false);
     assert_eq!(second.found, first.found);
     let theirs = &first.found[0];
-    assert_eq!(store.read_generation(theirs, "theirs.txt").as_deref(), Some("theirs"));
+    assert_eq!((theirs.at, &theirs.backup), (AreaEntry::Prune, &None));
+    assert_eq!(store.read_generation(&theirs.binding, "theirs.txt").as_deref(), Some("theirs"));
     let trees = store.history.trees();
     let backed_up = store.history.backups().iter().any(|t| trees.file(t, "theirs.txt").unwrap().is_some());
     assert!(!backed_up, "only reported: a person decides what it is");

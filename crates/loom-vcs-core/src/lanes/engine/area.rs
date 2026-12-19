@@ -9,25 +9,27 @@ use crate::Result;
 use crate::lanes::backend::{AreaItem, CopyBackend};
 use crate::lanes::decide::area::{self, AreaEntry, Disposition, Naming};
 use crate::lanes::history::History;
-use crate::lanes::ids::CopyId;
+use crate::lanes::ids::{CopyId, TreeId};
 use crate::lanes::lane::{Binding, Gen, Lane};
 
-/// What a sweep found that loom did not make.
-#[derive(Default)]
-pub(super) struct Found {
-    /// Kept, captured into backups and recorded.
-    pub foreign: Vec<Binding>,
-    /// In the prune area, named by no record: only reported.
-    pub stranded: Vec<Binding>,
+/// An entry of a copy's area loom did not make, or does not know, as a sweep found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub binding: Binding,
+    /// Where it was found.
+    pub at: AreaEntry,
+    /// The backup this sweep made of it; `None` when an earlier sweep made one, or, in the prune area, where entries
+    /// are only reported.
+    pub backup: Option<TreeId>,
 }
 
 /// Sweeps the entries of the copy's area that changed since the last sweep, and every prune-area entry no record
 /// names. Each slot is one lookup in the store's slot index, so a sweep costs what changed, not what the area holds.
 /// The caller holds the copy lock; the lane is read here, after it, so a publish recorded just before the lock was
 /// taken still names its build.
-pub(super) fn sweep(history: &mut dyn History, backend: &mut dyn CopyBackend, copy: CopyId) -> Result<Found> {
+pub(super) fn sweep(history: &mut dyn History, backend: &mut dyn CopyBackend, copy: CopyId) -> Result<Vec<Found>> {
     let lane = &lane_at(history, copy)?;
-    let mut found = Found::default();
+    let mut found = vec![];
     for item in backend.unsettled(&lane.place)? {
         let names = names_of(history, lane, &item)?;
         let named: Vec<&Binding> = names.retired.iter().chain(&names.pending).collect();
@@ -43,13 +45,14 @@ pub(super) fn sweep(history: &mut dyn History, backend: &mut dyn CopyBackend, co
                 }
             }
             Disposition::Foreign => {
-                if !history.head()?.lanes.is_foreign(history.nodes(), lane.id, &item.binding)? {
-                    record(history, backend, lane.id, &item.binding)?;
-                }
-                found.foreign.push(item.binding.clone());
+                let backup = match history.head()?.lanes.is_foreign(history.nodes(), lane.id, &item.binding)? {
+                    true => None,
+                    false => record(history, backend, lane.id, &item.binding)?,
+                };
+                found.push(Found { binding: item.binding.clone(), at: item.entry, backup });
             }
             Disposition::Report => {
-                found.stranded.push(item.binding.clone());
+                found.push(Found { binding: item.binding.clone(), at: item.entry, backup: None });
                 continue;
             }
             Disposition::Keep => {}
@@ -104,14 +107,21 @@ fn naming(backend: &dyn CopyBackend, item: &AreaItem, named: &[&Binding]) -> Res
     Ok(Naming::NamedOther)
 }
 
-/// Captures a foreign entry into a backup and records it, in one operation.
-fn record(history: &mut dyn History, backend: &mut dyn CopyBackend, copy: CopyId, entry: &Binding) -> Result<()> {
+/// Captures a foreign entry into a backup and records it, in one operation. Returns the backup, unless another
+/// operation recorded the entry first.
+fn record(
+    history: &mut dyn History,
+    backend: &mut dyn CopyBackend,
+    copy: CopyId,
+    entry: &Binding,
+) -> Result<Option<TreeId>> {
     let backup = backend.capture_entry(history.trees_mut(), entry)?;
-    transact::save(history, |c| {
-        if c.lanes.add_foreign(c.nodes, copy, entry)? {
+    let (added, _) = transact::save(history, |c| {
+        let added = c.lanes.add_foreign(c.nodes, copy, entry)?;
+        if added {
             c.backups.push(backup.clone());
         }
-        Ok(())
+        Ok(added)
     })?;
-    Ok(())
+    Ok(added.then_some(backup))
 }

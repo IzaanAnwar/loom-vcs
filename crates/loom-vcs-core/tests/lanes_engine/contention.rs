@@ -63,7 +63,7 @@ fn slots_taken_by_another_process_leave_the_copy_as_it_was() {
         run.finish().unwrap()
     };
     assert_eq!(report.obstruction, Some(Obstruction::SlotTaken), "{report:?}");
-    assert!(report.foreign.len() >= 3, "the occupants are reported by the operation that met them: {report:?}");
+    assert!(report.found.len() >= 3, "the occupants are reported by the operation that met them: {report:?}");
     assert_eq!(store.read(copy, "a.txt").as_deref(), Some("1"));
     assert!(store.lane(copy).pending.is_none());
     let trees = store.history.trees();

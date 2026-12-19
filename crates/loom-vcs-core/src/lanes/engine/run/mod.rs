@@ -180,16 +180,12 @@ impl<'a> Run<'a> {
 
     /// Sweeps the copy's area and reports what it found that loom did not make.
     fn sweep(&mut self) -> Result<()> {
-        for entry in area::sweep(self.history, self.backend, self.copy)?.foreign {
-            self.report_foreign(entry);
+        for found in area::sweep(self.history, self.backend, self.copy)? {
+            if !self.report.found.iter().any(|f| f.binding == found.binding) {
+                self.report.found.push(found);
+            }
         }
         Ok(())
-    }
-
-    fn report_foreign(&mut self, binding: crate::lanes::lane::Binding) {
-        if !self.report.foreign.contains(&binding) {
-            self.report.foreign.push(binding);
-        }
     }
 
     /// Records loom's own unpublished builds as abandoned; keeps, captures and records anything loom did not make.

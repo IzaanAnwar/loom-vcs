@@ -1,5 +1,6 @@
 //! Runs stopped between steps, and other processes acting between them.
 
+use loom_vcs_core::lanes::decide::area::{AreaEntry, Logged};
 use loom_vcs_core::lanes::decide::{Found, Obstruction};
 use loom_vcs_core::lanes::engine::{Op, Step};
 use loom_vcs_core::lanes::history::History;
@@ -138,10 +139,10 @@ fn entries_planted_in_the_area_are_kept_backed_up_and_never_reused_as_a_slot() {
     assert!(store.lane(copy).live.unwrap().id > GenId(4), "the build skipped every occupied slot");
 
     let report = store.lanes().update(copy).unwrap();
-    assert!(report.foreign.len() >= 3, "planted entries are reported: {report:?}");
+    assert!(report.found.len() >= 3, "planted entries are reported: {report:?}");
     let trees = store.history.trees();
     let held = store.history.backups().iter().filter_map(|tree| trees.file(tree, "held.txt").unwrap().map(text));
-    assert_eq!(held.count(), report.foreign.len(), "each planted entry is backed up");
+    assert_eq!(held.count(), report.found.len(), "each planted entry is backed up");
 }
 
 /// Another process takes the fresh slot an archive recorded, before the archive's rename: the copy stays at its
@@ -160,11 +161,15 @@ fn an_entry_planted_in_the_slot_an_archive_names_is_kept_backed_up_and_reported(
     let second = store.lanes().archive(copy).unwrap();
     for report in [&first, &second] {
         assert_eq!(report.obstruction, Some(Obstruction::ForeignInSlot), "{report:?}");
-        assert_eq!(report.foreign.len(), 1, "reported by every run while the archive names its slot: {report:?}");
+        assert_eq!(report.found.len(), 1, "reported by every run while the archive names its slot: {report:?}");
     }
     let trees = store.history.trees();
     let held = store.history.backups().iter().filter(|t| trees.file(t, "held.txt").unwrap().is_some()).count();
     assert_eq!(held, 1, "and backed up once");
+    let backup = first.found[0].backup.as_ref().expect("the first sighting names its backup");
+    assert_eq!(trees.file(backup, "held.txt").unwrap().map(text).as_deref(), Some("a process's file"));
+    assert_eq!(second.found[0].backup, None, "a later sighting makes none");
+    assert_eq!(first.found[0].at, AreaEntry::Slot { generation: slot, logged: Logged::No });
     assert_eq!(store.read(copy, "a.txt").as_deref(), Some("1"), "the copy is still at its name");
 }
 

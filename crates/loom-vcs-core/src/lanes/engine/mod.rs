@@ -17,10 +17,11 @@ use crate::lanes::backend::CopyBackend;
 use crate::lanes::decide::Obstruction;
 use crate::lanes::history::{ChangeTree, History};
 use crate::lanes::ids::{ChangeId, CopyId, TreeId};
-use crate::lanes::lane::{Binding, Lane, LaneState};
+use crate::lanes::lane::{Lane, LaneState};
 use crate::lanes::name_key::NameKey;
 use crate::{Error, Result};
 
+pub use self::area::Found;
 pub use self::close::{CloseTarget, close, close_target};
 pub use self::costs::{Cost, costs};
 pub use self::prune::{ArchiveOutcome, Disposition, GenerationReport, Kept, PruneOptions, PruneReport, prune};
@@ -34,7 +35,7 @@ pub struct Report {
     /// What stopped the copy, or what a finished publish found. The copy is left for a person.
     pub obstruction: Option<Obstruction>,
     /// Entries loom did not make, found in the copy's area: kept, captured into backups and recorded.
-    pub foreign: Vec<Binding>,
+    pub found: Vec<Found>,
     /// What became of writes that landed in a retired generation during the publish.
     pub chain: Chain,
     /// Where the copy stands against its change at the operation's last look; `None` once it is archived or not made

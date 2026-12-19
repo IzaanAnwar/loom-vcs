@@ -61,10 +61,10 @@ pub fn close(
             return Err(Error::Refused(format!("the archive of copy {copy} ended with the copy not archived")));
         };
         let archive = Some(ArchiveOutcome::Pending(obstruction));
-        return Ok(PruneReport { copy, archive, found: report.foreign, generations: vec![] });
+        return Ok(PruneReport { copy, archive, found: report.found, generations: vec![] });
     }
     let mut pruned = prune(history, backend, copy, options)?;
     pruned.archive = Some(ArchiveOutcome::Archived);
-    pruned.found.splice(0..0, report.foreign);
+    pruned.found.splice(0..0, report.found);
     Ok(pruned)
 }

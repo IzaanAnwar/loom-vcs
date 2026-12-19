@@ -6,8 +6,9 @@
 //! The copy lock is held only for the guards, the move and the commits. The prune lock is held for the whole run, so
 //! lane operations on the copy go on during the long reads and removals.
 
+use super::area::{self, Found};
+use super::lane_at;
 use super::transact::{self, Saved};
-use super::{area, lane_at};
 use crate::Result;
 use crate::lanes::backend::{CopyBackend, CopyLock, Holders, Moved, RootRemoval, Size};
 use crate::lanes::decide::prune::{self, Capture, Left, Next, State as PruneState};
@@ -22,7 +23,7 @@ pub struct PruneReport {
     /// What a close's archive did; `None` for a prune.
     pub archive: Option<ArchiveOutcome>,
     /// Entries of the prune area no record names, and entries loom did not make that the sweep backed up.
-    pub found: Vec<Binding>,
+    pub found: Vec<Found>,
     pub generations: Vec<GenerationReport>,
 }
 
@@ -104,8 +105,7 @@ pub fn prune(
         let found = area::sweep(history, backend, copy)?;
         (found, history.head()?.lanes.retired(history.nodes(), copy)?)
     };
-    let mut report =
-        PruneReport { copy, archive: None, found: [found.stranded, found.foreign].concat(), generations: vec![] };
+    let mut report = PruneReport { copy, archive: None, found, generations: vec![] };
     for retired in retired {
         let run = Run { history: &mut *history, backend: &mut *backend, copy, place: &place, options };
         report.generations.push(run.generation(retired)?);
