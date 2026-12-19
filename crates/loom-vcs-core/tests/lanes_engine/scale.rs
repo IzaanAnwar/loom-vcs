@@ -5,6 +5,7 @@
 //! Deduplication makes a rewritten node free in bytes, so reads and writes catch work that new bytes alone hide. The
 //! backend's visits count the area entries and generations it looked at, which store counts do not see.
 
+use loom_vcs_core::lanes::engine::{Disposition, PruneOptions, prune};
 use loom_vcs_core::lanes::history::{ChangeTree, File, History};
 use loom_vcs_core::lanes::ids::{ChangeId, GenId};
 use loom_vcs_core::lanes::memory::{Costs, tree_from};
@@ -55,6 +56,7 @@ fn cost_of_one_update(population: &Population) -> (Costs, u64) {
         assert!(store.lanes().update(busy).unwrap().published);
     }
     assert_eq!(store.retired(busy).len(), population.retired);
+    prune_written_generations(&mut store, population.retired);
 
     store.write(busy, "src/001/1.rs", "one more edit");
     store.edit_change("UPSTREAM", "last");
@@ -67,11 +69,29 @@ fn cost_of_one_update(population: &Population) -> (Costs, u64) {
     (store.history.costs().since(before), store.backend.visits() - visits)
 }
 
+/// Retires `count` generations of a copy of their own, writes into each after it retired, and prunes them all: what a
+/// prune freed is never looked at again, however much was written into it.
+fn prune_written_generations(store: &mut Store, count: usize) {
+    let pruned = store.create("pruned");
+    for n in 0..count {
+        store.write(pruned, "src/002/2.rs", &format!("pruned {n}"));
+        store.edit_change("UPSTREAM", &format!("before pruned {n}"));
+        assert!(store.lanes().update(pruned).unwrap().published);
+    }
+    for retired in store.retired(pruned) {
+        store.outside.write(&retired.generation.binding, "late.txt", Some(b"late")).unwrap();
+    }
+    let report = prune(&mut store.history, &mut store.backend, pruned, PruneOptions::default()).unwrap();
+    assert!(report.generations.iter().all(|g| g.disposition == Disposition::Freed), "{report:?}");
+    assert!(store.retired(pruned).is_empty());
+}
+
 /// A store a thousand times larger in files, copies and changes, and a copy with a hundred times the retired
-/// generations. Every trie lookup is a hash path, which a thousand times the entries lengthens by log16(1000), about
-/// 2.5 levels; three times the small store's reads and writes leaves room for that and for nothing that grows with the
-/// store. An update captures only the retired generations written since the last one, and its sweep looks only at
-/// what changed in the area: the same entries with 3 or 300 retired generations, and with 0 or 1,000 foreign ones.
+/// generations, beside another copy with as many generations pruned. Every trie lookup is a hash path, which a thousand
+/// times the entries lengthens by log16(1000), about 2.5 levels; three times the small store's reads and writes leaves
+/// room for that and for nothing that grows with the store. An update captures only the retired generations written
+/// since the last one, and its sweep looks only at what changed in the area: the same entries with 3 or 300 retired
+/// generations, with 3 or 300 pruned after being written, and with 0 or 1,000 foreign ones.
 #[test]
 fn an_update_costs_the_same_in_a_store_a_thousand_times_larger() {
     let (small, small_visits) = cost_of_one_update(&Population { files: 1_000, copies: 10, retired: 3, foreign: 0 });

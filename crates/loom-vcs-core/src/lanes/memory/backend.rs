@@ -354,6 +354,7 @@ impl CopyBackend for State {
         }
         self.area_of_mut(place)?.prune.remove(&name);
         self.generations.remove(&identity);
+        self.dirty.remove(&identity);
         Ok(RootRemoval::Removed)
     }
 
