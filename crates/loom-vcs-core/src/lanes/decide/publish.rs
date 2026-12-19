@@ -6,6 +6,12 @@
 use super::{Found, Obstruction};
 use crate::lanes::lane::{Lane, LaneState};
 
+/// Slots tried for one new generation before the copy is left as it was and the occupants reported.
+pub const BUILD_ATTEMPTS: usize = 3;
+/// Lost compares, or builds made again because the change moved, before the publisher lock is taken and held until
+/// the operation is recorded. The model checks the bound with this same value.
+pub const LOST_BEFORE_LOCK: u32 = 3;
+
 /// Checks a lane before an update. `at_name` is matched against the live generation, which counts as `Prior`.
 pub fn check_ready(lane: &Lane, at_name: Found) -> Result<(), Obstruction> {
     if lane.state != LaneState::Active || lane.live.is_none() {

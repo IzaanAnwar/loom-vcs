@@ -38,6 +38,9 @@ pub enum Start {
     Gone,
     /// It is in both places at once, which no step leaves: act on nothing and report.
     Refuse,
+    /// It is in its slot and something else holds its reclaim path: it stays in its slot, kept, until that entry is
+    /// gone. The entry is foreign: kept, captured and reported.
+    Blocked,
 }
 
 /// The row for the evidence, and whether something foreign was found in either place (kept, captured, reported).
@@ -45,6 +48,7 @@ pub fn start(found: Evidence) -> (Start, bool) {
     let foreign = found.in_slot == Here::Foreign || found.in_reclaim == Here::Foreign;
     let row = match (found.in_slot == Here::It, found.in_reclaim == Here::It, found.unlinking) {
         (true, true, _) => Start::Refuse,
+        (true, false, false) if found.in_reclaim == Here::Foreign => Start::Blocked,
         (true, false, false) => Start::FromSlot,
         (true, false, true) => Start::Refuse,
         (false, true, false) => Start::AtVeto,
@@ -73,7 +77,7 @@ mod tests {
         assert_eq!(at(Absent, Absent, false), (Start::Gone, false));
         assert_eq!(at(It, It, false), (Start::Refuse, false));
         assert_eq!(at(Foreign, It, false), (Start::AtVeto, true));
-        assert_eq!(at(It, Foreign, false), (Start::FromSlot, true));
+        assert_eq!(at(It, Foreign, false), (Start::Blocked, true));
         assert_eq!(at(Foreign, Absent, false), (Start::Gone, true));
     }
 

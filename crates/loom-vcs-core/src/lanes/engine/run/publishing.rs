@@ -2,32 +2,36 @@
 //! observation after the act decided.
 
 use super::{Run, Step};
-use crate::lanes::engine::{transact, wanted_tree};
+use crate::lanes::backend::Capture;
+use crate::lanes::decide::Obstruction;
+use crate::lanes::decide::publish::{BUILD_ATTEMPTS, LOST_BEFORE_LOCK};
+use crate::lanes::engine::{retired, transact, wanted_tree};
+use crate::lanes::history::ChangeTree;
 use crate::lanes::ids::{BootId, GenId};
 use crate::lanes::lane::{Gen, Lane, LaneState, Pending, PendingKind, Retired};
 use crate::{Error, Result};
 
 impl Run<'_> {
-    /// Carries the copy's edits into its change, then decides whether there is anything to publish.
+    /// Carries the copy's edits, and what was written into its retired generations, into its change, then decides
+    /// whether there is anything to publish.
     pub(super) fn save(&mut self) -> Result<Option<Step>> {
         let lane = self.lane()?;
         let live = lane.live.clone().ok_or_else(|| Error::Refused("the copy has no live generation".into()))?;
-        let captured = self.backend.capture(self.history.trees_mut(), &live, &live.seen, true)?;
+        let captured = self.backend.capture(self.history.trees_mut(), &live, &live.seen, Capture::Live)?;
         let copy = self.copy;
-        let head = if captured == live.seen {
-            self.history.head()?
-        } else {
-            let (_, head) = transact::save(self.history, |c| {
+        transact::save_following(self.history, Some(&lane.change), |c| {
+            if c.keep(&live.seen, &captured)?.advances_base() && captured != live.seen {
                 let mut lane = c.lane(copy)?;
-                c.carry(&lane.change, &live.seen, &captured);
                 lane.live = Some(Gen { seen: captured.clone(), ..live.clone() });
-                c.put(&lane)
-            })?;
-            head
-        };
+                c.put(&lane)?;
+            }
+            Ok(())
+        })?;
+        retired::capture_all(self.history, self.backend, copy)?;
         if self.kind == PendingKind::Archive {
             return Ok(Some(Step::WritePending));
         }
+        let head = self.history.head()?;
         let target = match wanted_tree(self.history.change_tree(&head, &lane.change)?) {
             Ok(tree) => tree,
             Err(obstruction) => return Ok(self.stop(obstruction)),
@@ -39,11 +43,12 @@ impl Run<'_> {
         Ok(Some(Step::Build))
     }
 
-    /// Builds the target under a number never used before, in its own slot.
+    /// Builds the target under a number never used before, in its own slot. A slot something else took costs one
+    /// number; after a few, the copy is left as it was and the occupants are reported.
     pub(super) fn build(&mut self) -> Result<Option<Step>> {
         let lane = self.lane()?;
         let target = self.target.clone().ok_or_else(|| Error::Refused("nothing to build".into()))?;
-        loop {
+        for _ in 0..BUILD_ATTEMPTS {
             let (number, _) = transact::save(self.history, |c| Ok(c.lanes.allocate()))?;
             let generation = GenId(number);
             let trees = self.history.trees_mut();
@@ -52,17 +57,45 @@ impl Run<'_> {
                 return Ok(Some(Step::WritePending));
             }
         }
+        Ok(self.stop(Obstruction::SlotTaken))
     }
 
-    /// Records the publish before acting, so a run stopped after the act is recovered from the record.
+    /// Records the publish before acting, so a run stopped after the act is recovered from the record. The record is
+    /// written only while the change still resolves to the built tree; if another writer moved it, the build is
+    /// removed and made again from the new tree.
     pub(super) fn write_pending(&mut self) -> Result<Option<Step>> {
         let (kind, next) = (self.kind, self.building.clone());
-        self.save_lane(|c, mut lane| {
+        let wanted = self.target.clone().map(ChangeTree::One);
+        let lane = self.lane()?;
+        let copy = self.copy;
+        let (written, _) = transact::save_following(self.history, Some(&lane.change), |c| {
+            if kind != PendingKind::Archive && Some(c.followed()?) != wanted.as_ref() {
+                return Ok(false);
+            }
+            let mut lane = c.lane(copy)?;
             let prior = if kind == PendingKind::Create { None } else { lane.live.clone() };
             lane.pending = Some(Pending { kind, next: next.clone(), prior });
-            c.put(&lane)
+            c.put(&lane)?;
+            Ok(true)
         })?;
-        Ok(Some(Step::Act))
+        if written {
+            self.publisher = None;
+            return Ok(Some(Step::Act));
+        }
+        self.rebuild(&lane)
+    }
+
+    /// Removes a build whose tree the change moved away from, and starts the publish over from the change. After a
+    /// few rebuilds the publisher lock is held until the record is written, so a busy change cannot starve the copy.
+    fn rebuild(&mut self, lane: &Lane) -> Result<Option<Step>> {
+        if let Some(built) = self.building.take() {
+            self.backend.remove_build(&lane.place, built.id, &built.binding)?;
+        }
+        self.rebuilds += 1;
+        if self.rebuilds >= LOST_BEFORE_LOCK && self.publisher.is_none() {
+            self.publisher = Some(self.history.lock_publisher()?);
+        }
+        Ok(Some(if self.kind == PendingKind::Create { Step::Ready } else { Step::Save }))
     }
 
     pub(super) fn act(&mut self) -> Result<Option<Step>> {
@@ -114,22 +147,8 @@ impl Run<'_> {
     /// Captures each retired generation once more, so writes that landed in the publish window reach the change. If
     /// any did, one more update publishes them, at most once per operation.
     pub(super) fn window_capture(&mut self) -> Result<Option<Step>> {
-        let head = self.history.head()?;
-        let mut moved = false;
-        for retired in head.lanes.retired(self.history.nodes(), self.copy)? {
-            let trees = self.history.trees_mut();
-            let captured = self.backend.capture(trees, &retired.generation, &retired.last_capture, false)?;
-            if captured != retired.last_capture {
-                moved = true;
-                let copy = self.copy;
-                transact::save(self.history, |c| {
-                    c.carry(&retired.change, &retired.last_capture, &captured);
-                    let retired = Retired { last_capture: captured.clone(), ..retired.clone() };
-                    c.lanes.put_retired(c.nodes, copy, &retired)
-                })?;
-            }
-        }
-        if !moved || self.report.chained || self.report.obstruction.is_some() {
+        let carried = retired::capture_all(self.history, self.backend, self.copy)?;
+        if !carried || self.report.chained || self.report.obstruction.is_some() {
             return Ok(self.done());
         }
         self.report.chained = true;

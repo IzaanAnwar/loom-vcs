@@ -1,5 +1,7 @@
 //! Runs stopped between steps, and other processes acting between them.
 
+use loom_vcs_core::lanes::backend::CopyBackend;
+use loom_vcs_core::lanes::decide::area::{AreaEntry, Logged};
 use loom_vcs_core::lanes::decide::{Found, Obstruction};
 use loom_vcs_core::lanes::engine::{Op, Step};
 use loom_vcs_core::lanes::history::History;
@@ -130,16 +132,57 @@ fn entries_planted_in_the_area_are_kept_backed_up_and_never_reused_as_a_slot() {
     let mut lanes = store.lanes();
     let mut run = lanes.start(copy, Op::Update).unwrap();
     run_to(&mut run, Step::Build);
-    for n in 1..=32 {
+    for n in 1..=4 {
         outside.plant_slot(&place, GenId(n), &[("held.txt", b"a process's file")]).unwrap();
     }
     let report = run.finish().unwrap();
     assert!(report.published, "{report:?}");
-    assert!(store.lane(copy).live.unwrap().id > GenId(32), "the build skipped every occupied slot");
+    assert!(store.lane(copy).live.unwrap().id > GenId(4), "the build skipped every occupied slot");
 
     let report = store.lanes().update(copy).unwrap();
-    assert!(report.foreign.len() >= 30, "planted entries are reported: {report:?}");
+    assert!(report.foreign.len() >= 3, "planted entries are reported: {report:?}");
     let trees = store.history.trees();
     let held = store.history.backups().iter().filter_map(|tree| trees.file(tree, "held.txt").unwrap().map(text));
     assert_eq!(held.count(), report.foreign.len(), "each planted entry is backed up");
+}
+
+#[test]
+fn an_entry_planted_in_the_slot_an_archive_names_is_kept_backed_up_and_reported() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let place = store.lane(copy).place;
+    let live = store.lane(copy).live.unwrap();
+
+    let outside = store.outside.clone();
+    let mut lanes = store.lanes();
+    let mut run = lanes.start(copy, Op::Archive).unwrap();
+    run_to(&mut run, Step::Act);
+    outside.plant_slot(&place, live.id, &[("held.txt", b"a process's file")]).unwrap();
+    let first = run.finish().unwrap();
+
+    let second = store.lanes().archive(copy).unwrap();
+    let reported = first.foreign.len() + second.foreign.len();
+    assert_eq!(reported, 1, "the planted entry is reported: {first:?} {second:?}");
+    let trees = store.history.trees();
+    let held = store.history.backups().iter().filter(|t| trees.file(t, "held.txt").unwrap().is_some()).count();
+    assert_eq!(held, 1, "and backed up once");
+    assert_eq!(store.read(copy, "a.txt").as_deref(), Some("1"), "the copy is still at its name");
+}
+
+#[test]
+fn a_build_replaced_after_the_area_was_listed_is_not_removed() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let place = store.lane(copy).place;
+    store.move_change(&[("a.txt", "2")]);
+    let mut lanes = store.lanes();
+    run_to(&mut lanes.start(copy, Op::Update).unwrap(), Step::WritePending);
+    let items = store.backend.area(&place).unwrap();
+    let build = items.iter().find(|i| matches!(i.entry, AreaEntry::Slot { logged: Logged::SameIdentity, .. })).unwrap();
+    let AreaEntry::Slot { generation, .. } = build.entry else { unreachable!() };
+
+    store.outside.replace_slot(&place, generation, &[("theirs.txt", b"theirs")]).unwrap();
+    store.backend.remove_build(&place, generation, &build.binding).unwrap();
+    let after = store.backend.area(&place).unwrap();
+    assert!(after.iter().any(|i| matches!(i.entry, AreaEntry::Slot { generation: g, .. } if g == generation)));
 }

@@ -4,15 +4,15 @@
 
 mod publishing;
 
+use super::area;
 use super::transact::{self, Change};
 use super::{Op, Report, lane_at, wanted_tree};
 use crate::lanes::backend::{CopyBackend, CopyLock};
-use crate::lanes::decide::area::{self, Disposition, Named};
 use crate::lanes::decide::recovery::{self, Recovery};
 use crate::lanes::decide::{Obstruction, publish};
-use crate::lanes::history::History;
+use crate::lanes::history::{History, PublisherLock};
 use crate::lanes::ids::{CopyId, TreeId};
-use crate::lanes::lane::{Gen, Lane, LaneState, Pending, PendingKind};
+use crate::lanes::lane::{Gen, Lane, LaneState, PendingKind};
 use crate::{Error, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +46,10 @@ pub struct Run<'a> {
     /// A publish an earlier run left pending is being recovered; the op itself runs after it.
     recovering: bool,
     report: Report,
+    /// Builds made again because the change moved before the publish was recorded.
+    rebuilds: u32,
+    /// Held after a few rebuilds, until the publish is recorded.
+    publisher: Option<Box<dyn PublisherLock>>,
     _lock: Box<dyn CopyLock>,
 }
 
@@ -70,6 +74,8 @@ impl<'a> Run<'a> {
             finish_with: None,
             recovering: false,
             report: Report::default(),
+            rebuilds: 0,
+            publisher: None,
             _lock,
         })
     }
@@ -151,34 +157,8 @@ impl<'a> Run<'a> {
     /// Removes loom's own unpublished builds; keeps, captures and records anything loom did not make.
     fn cleanup(&mut self) -> Result<Option<Step>> {
         let lane = self.lane()?;
-        let copy = self.copy;
-        let head = self.history.head()?;
-        let retired = head.lanes.retired(self.history.nodes(), self.copy)?;
-        let recorded = head.lanes.foreign(self.history.nodes(), self.copy)?;
-        let pending = lane.pending.as_ref().and_then(Pending::slotted).map(|g| g.id);
-        let named = Named {
-            slots: retired.iter().map(|r| r.slot).chain(pending).collect(),
-            retired: retired.iter().map(|r| r.generation.id).collect(),
-        };
-        for item in self.backend.area(&lane.place)? {
-            match area::disposition(item.entry, &named) {
-                Disposition::RemoveBuild => {
-                    if let area::AreaEntry::Slot { generation, .. } = item.entry {
-                        self.backend.remove_build(&lane.place, generation)?;
-                    }
-                }
-                Disposition::Foreign if !recorded.contains(&item.binding) => {
-                    let backup = self.backend.capture_entry(self.history.trees_mut(), &item.binding)?;
-                    transact::save(self.history, |c| {
-                        c.lanes.add_foreign(c.nodes, copy, &item.binding)?;
-                        c.backups.push(backup.clone());
-                        Ok(())
-                    })?;
-                    self.report_foreign(item.binding);
-                }
-                Disposition::Foreign => self.report_foreign(item.binding),
-                Disposition::Keep => {}
-            }
+        for entry in area::sweep(self.history, self.backend, &lane)? {
+            self.report_foreign(entry);
         }
         self.recovering = lane.pending.is_some();
         Ok(Some(if self.recovering { Step::Recover } else { Step::Ready }))

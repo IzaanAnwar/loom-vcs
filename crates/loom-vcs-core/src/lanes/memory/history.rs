@@ -32,6 +32,8 @@ pub struct MemoryHistory {
     losing: u32,
     /// The most publishes that lost in a row.
     longest_losing: u32,
+    /// Changes another writer moves, one just before each coming publish, as if it published first.
+    races: Vec<(ChangeId, ChangeTree)>,
 }
 
 impl MemoryHistory {
@@ -49,6 +51,12 @@ impl MemoryHistory {
     /// Makes the next `publishes` publishes lose their compare, unless the publisher lock is held.
     pub fn interfere(&mut self, publishes: u32) {
         self.interference = publishes;
+    }
+
+    /// Another writer sets `change` to `state` just before the next publish that does not hold the publisher lock;
+    /// each call queues one more.
+    pub fn race(&mut self, change: &ChangeId, state: ChangeTree) {
+        self.races.push((change.clone(), state));
     }
 
     /// The most publishes that lost their compare in a row before one won.
@@ -111,6 +119,10 @@ impl History for MemoryHistory {
             self.interference -= 1;
             self.ops.push(self.latest().clone());
             return Ok(self.lose());
+        }
+        if !self.races.is_empty() && !self.publisher_locked.get() {
+            let (change, state) = self.races.remove(0);
+            self.set_change(&change, state);
         }
         if base.op != self.head_id() {
             return Ok(self.lose());

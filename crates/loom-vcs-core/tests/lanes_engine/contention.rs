@@ -1,0 +1,70 @@
+//! Publishing while other writers move the change and other processes take slots.
+
+use loom_vcs_core::lanes::decide::Obstruction;
+use loom_vcs_core::lanes::engine::{Op, Step};
+use loom_vcs_core::lanes::history::ChangeTree;
+use loom_vcs_core::lanes::ids::GenId;
+
+use super::fixture::{Store, run_to};
+
+/// Another copy of the same change saves an edit after this copy chose the tree to build, before it recorded the
+/// publish: this copy builds again, so it never publishes a tree the change already moved past.
+#[test]
+fn a_change_another_copy_moves_during_the_build_is_built_again() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    store.move_change(&[("a.txt", "2")]);
+    let theirs = store.tree(&[("a.txt", "2"), ("b.txt", "from another copy")]);
+    let change = store.change.clone();
+    store.history.race(&change, ChangeTree::One(theirs));
+
+    let report = store.lanes().update(copy).unwrap();
+    assert!(report.published && report.obstruction.is_none(), "{report:?}");
+    assert_eq!(store.read(copy, "b.txt").as_deref(), Some("from another copy"));
+    store.assert_no_leak(copy);
+}
+
+/// A change that keeps moving cannot starve the copy: after a few rebuilds the publisher lock holds it still.
+#[test]
+fn a_change_that_keeps_moving_is_published_after_a_bounded_number_of_rebuilds() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    store.move_change(&[("a.txt", "2")]);
+    let change = store.change.clone();
+    for n in 0..10 {
+        let tree = store.tree(&[("a.txt", &format!("moved {n}"))]);
+        store.history.race(&change, ChangeTree::One(tree));
+    }
+
+    let report = store.lanes().update(copy).unwrap();
+    assert!(report.published && report.obstruction.is_none(), "{report:?}");
+    assert!(store.read(copy, "a.txt").unwrap().starts_with("moved"), "a tree the change moved to is published");
+    store.lanes().update(copy).unwrap();
+    assert_eq!(store.read(copy, "a.txt"), store.change_file("a.txt"), "once the races end, the copy catches up");
+    store.assert_no_leak(copy);
+}
+
+/// Every slot loom tries for the next generation is taken: the copy is left as it was, and the occupants reported.
+#[test]
+fn slots_taken_by_another_process_leave_the_copy_as_it_was() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let place = store.lane(copy).place;
+    store.move_change(&[("a.txt", "2")]);
+
+    let outside = store.outside.clone();
+    let report = {
+        let mut lanes = store.lanes();
+        let mut run = lanes.start(copy, Op::Update).unwrap();
+        run_to(&mut run, Step::Build);
+        for n in 1..=64 {
+            outside.plant_slot(&place, GenId(n), &[("theirs.txt", b"theirs")]).unwrap();
+        }
+        run.finish().unwrap()
+    };
+    assert_eq!(report.obstruction, Some(Obstruction::SlotTaken), "{report:?}");
+    assert_eq!(store.read(copy, "a.txt").as_deref(), Some("1"));
+    assert!(store.lane(copy).pending.is_none());
+    let report = store.lanes().update(copy).unwrap();
+    assert!(report.foreign.len() >= 3, "the occupants are reported: {report:?}");
+}

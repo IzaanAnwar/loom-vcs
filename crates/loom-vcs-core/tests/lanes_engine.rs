@@ -1,6 +1,10 @@
 //! The lane engine over the memory backend and history: what a person and a writer in the copy see through create,
 //! update and archive, interrupted runs, foreign entries, reclaim, and a store at scale.
 
+#[path = "lanes_engine/captures.rs"]
+mod captures;
+#[path = "lanes_engine/contention.rs"]
+mod contention;
 #[path = "lanes_engine/fixture.rs"]
 mod fixture;
 #[path = "lanes_engine/reclaim.rs"]

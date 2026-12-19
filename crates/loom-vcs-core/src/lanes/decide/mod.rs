@@ -33,6 +33,8 @@ pub enum Obstruction {
     RootMissing,
     /// The places hold a combination no step of loom's can leave.
     Unrecognised,
+    /// Something loom did not make took each slot loom tried for a new generation.
+    SlotTaken,
     /// A publish is still pending; recovery runs first.
     PendingPublish,
     /// The copy is not active: it is being made, or it is archived.

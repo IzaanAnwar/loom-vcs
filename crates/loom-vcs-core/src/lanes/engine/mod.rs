@@ -5,7 +5,9 @@
 //! one of the `decide` functions the model calls. A run can stop after any step, as a killed process does; the next
 //! operation on the copy cleans its area and recovers first.
 
+mod area;
 mod reclaim;
+mod retired;
 mod run;
 mod transact;
 

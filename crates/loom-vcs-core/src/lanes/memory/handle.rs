@@ -4,9 +4,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::world::State;
+use super::world::{During, State};
 use crate::Result;
-use crate::lanes::backend::{AreaItem, CopyBackend, CopyLock, HeldBy, Holder};
+use crate::lanes::backend::{AreaItem, Capture, CopyBackend, CopyLock, HeldBy, Holder};
 use crate::lanes::decide::Found;
 use crate::lanes::decide::proof;
 use crate::lanes::decide::reclaim::Here;
@@ -83,6 +83,21 @@ impl Outside {
         self.state.borrow_mut().plant_slot(place, generation, files)
     }
 
+    /// Another process makes an entry holding `files` at a generation's reclaim path. Nothing happens if it is taken.
+    pub fn plant_reclaim(&self, place: &Binding, generation: GenId, files: &[(&str, &[u8])]) -> Result<()> {
+        self.state.borrow_mut().plant_reclaim(place, generation, files)
+    }
+
+    /// Another process moves whatever is at a slot path away and puts its own entry, holding `files`, there.
+    pub fn replace_slot(&self, place: &Binding, generation: GenId, files: &[(&str, &[u8])]) -> Result<()> {
+        self.state.borrow_mut().replace_slot(place, generation, files)
+    }
+
+    /// A writer that writes into `generation` when loom next runs the step `during`.
+    pub fn write_during(&self, during: During, generation: &Binding, path: &str, bytes: Option<&[u8]>) {
+        self.state.borrow_mut().write_during(during, generation, path, bytes);
+    }
+
     pub fn hold(&self, generation: &Binding, how: HeldBy) -> Result<()> {
         self.state.borrow_mut().hold(generation, how)
     }
@@ -141,8 +156,8 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().observe_name(place, live)
     }
 
-    fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, deletions: bool) -> Result<TreeId> {
-        self.state.borrow_mut().capture(trees, generation, since, deletions)
+    fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, mode: Capture) -> Result<TreeId> {
+        self.state.borrow_mut().capture(trees, generation, since, mode)
     }
 
     fn free_caches(&mut self, trees: &dyn Trees, generation: &Gen, tracked: &TreeId) -> Result<()> {
@@ -153,12 +168,20 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().area(place)
     }
 
+    fn archive_ignored(&mut self, trees: &mut dyn Trees, generation: &Gen) -> Result<Option<TreeId>> {
+        self.state.borrow_mut().archive_ignored(trees, generation)
+    }
+
     fn capture_entry(&mut self, trees: &mut dyn Trees, entry: &Binding) -> Result<TreeId> {
         self.state.borrow_mut().capture_entry(trees, entry)
     }
 
-    fn remove_build(&mut self, place: &Binding, generation: GenId) -> Result<()> {
-        self.state.borrow_mut().remove_build(place, generation)
+    fn same_entry(&self, entry: &Binding, generation: &Binding) -> Result<bool> {
+        self.state.borrow().same_entry(entry, generation)
+    }
+
+    fn remove_build(&mut self, place: &Binding, generation: GenId, entry: &Binding) -> Result<()> {
+        self.state.borrow_mut().remove_build(place, generation, entry)
     }
 
     fn find_retired(&mut self, place: &Binding, retired: &Retired) -> Result<(Here, Here)> {
@@ -179,6 +202,14 @@ impl CopyBackend for MemoryBackend {
 
     fn prove(&mut self, generation: &Gen, retired: &Retired) -> Result<proof::Evidence> {
         self.state.borrow_mut().prove(generation, retired)
+    }
+
+    fn exclude_writers(&mut self, generation: &Gen) -> Result<()> {
+        self.state.borrow_mut().exclude_writers(generation)
+    }
+
+    fn admit_writers(&mut self, generation: &Gen) -> Result<()> {
+        self.state.borrow_mut().admit_writers(generation)
     }
 
     fn unlink(&mut self, place: &Binding, generation: &Gen) -> Result<()> {

@@ -3,12 +3,11 @@
 //! A generation is built in `slots/<generation>` under a number never used before, so no process can hold an old path
 //! to it. Loom removes only its own unpublished builds, and only when it can show the entry is one: the number is in
 //! the build log (appended and flushed before the directory is made), the identity is the logged one, and no lane
-//! names it. A generation that was ever published is named by its lane until its reclaim ends, so it is never removed
-//! here; a pending record names its generation before the act, so a build about to be published is never removed.
+//! names the path. A generation that was ever published is named by its lane until its reclaim ends, so it is never
+//! removed here; a pending record names its generation before the act, so a build about to be published is never
+//! removed. A path the lane names is loom's only while it holds, by identity, a generation the lane names there.
 //! Everything else loom does not recognise is foreign: kept, captured and reported, never removed, because a process
 //! holding an old path may have recreated it.
-
-use std::collections::BTreeSet;
 
 use crate::lanes::ids::GenId;
 
@@ -36,6 +35,17 @@ pub enum Logged {
     OtherIdentity,
 }
 
+/// What the copy's lane says of an entry's path, matched by identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Naming {
+    /// No retired generation or pending publish names the path.
+    Unnamed,
+    /// The path is named, and the entry is a generation named there.
+    Named,
+    /// The path is named, but the entry is something else: what was named is elsewhere or gone.
+    NamedOther,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Disposition {
     /// A build of loom's that no lane names: never published, and never about to be.
@@ -46,31 +56,14 @@ pub enum Disposition {
     Foreign,
 }
 
-/// What a copy's lane names in its area.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Named {
-    /// Slots in use: each retired generation's slot, and the slot a pending publish builds in or archives into.
-    pub slots: BTreeSet<GenId>,
-    /// Retired generations, whose reclaim may have moved them to `reclaim/<generation>`.
-    pub retired: BTreeSet<GenId>,
-}
-
-/// The disposition of an entry.
-pub fn disposition(entry: AreaEntry, named: &Named) -> Disposition {
-    match entry {
-        AreaEntry::Slot { generation, logged } => slot_disposition(generation, logged, &named.slots),
-        AreaEntry::Reclaim(generation) if named.retired.contains(&generation) => Disposition::Keep,
-        AreaEntry::Reclaim(_) | AreaEntry::Unknown => Disposition::Foreign,
-        AreaEntry::Own => Disposition::Keep,
-    }
-}
-
-fn slot_disposition(generation: GenId, logged: Logged, named: &BTreeSet<GenId>) -> Disposition {
-    match logged {
-        Logged::No => Disposition::Foreign,
-        _ if named.contains(&generation) => Disposition::Keep,
-        Logged::OtherIdentity => Disposition::Foreign,
-        Logged::SameIdentity => Disposition::RemoveBuild,
+/// The disposition of an entry, given what the lane names at its path.
+pub fn disposition(entry: AreaEntry, naming: Naming) -> Disposition {
+    match (entry, naming) {
+        (AreaEntry::Own, _) => Disposition::Keep,
+        (AreaEntry::Unknown, _) | (_, Naming::NamedOther) => Disposition::Foreign,
+        (_, Naming::Named) => Disposition::Keep,
+        (AreaEntry::Slot { logged: Logged::SameIdentity, .. }, Naming::Unnamed) => Disposition::RemoveBuild,
+        (AreaEntry::Slot { .. } | AreaEntry::Reclaim(_), Naming::Unnamed) => Disposition::Foreign,
     }
 }
 
@@ -78,35 +71,37 @@ fn slot_disposition(generation: GenId, logged: Logged, named: &BTreeSet<GenId>) 
 mod tests {
     use super::*;
 
-    fn named(ids: &[u64]) -> Named {
-        let ids: BTreeSet<GenId> = ids.iter().map(|n| GenId(*n)).collect();
-        Named { slots: ids.clone(), retired: ids }
-    }
+    const ALL: [Naming; 3] = [Naming::Unnamed, Naming::Named, Naming::NamedOther];
 
     #[test]
-    fn only_a_logged_build_with_its_identity_and_no_lane_naming_it_is_removed() {
+    fn only_a_logged_build_with_its_identity_at_a_path_no_lane_names_is_removed() {
         let slot = |logged| AreaEntry::Slot { generation: GenId(2), logged };
-        assert_eq!(disposition(slot(Logged::SameIdentity), &named(&[])), Disposition::RemoveBuild);
-        assert_eq!(disposition(slot(Logged::SameIdentity), &named(&[2])), Disposition::Keep);
-        assert_eq!(disposition(slot(Logged::OtherIdentity), &named(&[])), Disposition::Foreign);
-        assert_eq!(disposition(slot(Logged::No), &named(&[])), Disposition::Foreign);
+        assert_eq!(disposition(slot(Logged::SameIdentity), Naming::Unnamed), Disposition::RemoveBuild);
+        assert_eq!(disposition(slot(Logged::SameIdentity), Naming::Named), Disposition::Keep);
+        assert_eq!(disposition(slot(Logged::OtherIdentity), Naming::Unnamed), Disposition::Foreign);
+        assert_eq!(disposition(slot(Logged::No), Naming::Unnamed), Disposition::Foreign);
     }
 
+    /// A named path hides nothing: whatever holds it in place of the named generation is foreign.
     #[test]
-    fn a_reclaim_entry_no_lane_names_is_foreign() {
-        assert_eq!(disposition(AreaEntry::Reclaim(GenId(2)), &named(&[2])), Disposition::Keep);
-        assert_eq!(disposition(AreaEntry::Reclaim(GenId(2)), &named(&[3])), Disposition::Foreign);
-        assert_eq!(disposition(AreaEntry::Unknown, &named(&[])), Disposition::Foreign);
-        assert_eq!(disposition(AreaEntry::Own, &named(&[])), Disposition::Keep);
+    fn an_entry_at_a_named_path_that_is_not_the_named_generation_is_foreign() {
+        for logged in [Logged::No, Logged::SameIdentity, Logged::OtherIdentity] {
+            let slot = AreaEntry::Slot { generation: GenId(2), logged };
+            assert_eq!(disposition(slot, Naming::NamedOther), Disposition::Foreign, "{logged:?}");
+        }
+        assert_eq!(disposition(AreaEntry::Reclaim(GenId(2)), Naming::NamedOther), Disposition::Foreign);
+        assert_eq!(disposition(AreaEntry::Reclaim(GenId(2)), Naming::Named), Disposition::Keep);
+        assert_eq!(disposition(AreaEntry::Reclaim(GenId(2)), Naming::Unnamed), Disposition::Foreign);
     }
 
     #[test]
     fn nothing_but_a_slot_is_ever_removed() {
-        let entries = [AreaEntry::Reclaim(GenId(1)), AreaEntry::Own, AreaEntry::Unknown];
-        for entry in entries {
-            for set in [named(&[]), named(&[1])] {
-                assert_ne!(disposition(entry, &set), Disposition::RemoveBuild, "{entry:?}");
+        for entry in [AreaEntry::Reclaim(GenId(1)), AreaEntry::Own, AreaEntry::Unknown] {
+            for naming in ALL {
+                assert_ne!(disposition(entry, naming), Disposition::RemoveBuild, "{entry:?} {naming:?}");
             }
         }
+        assert_eq!(disposition(AreaEntry::Unknown, Naming::Unnamed), Disposition::Foreign);
+        assert_eq!(disposition(AreaEntry::Own, Naming::Unnamed), Disposition::Keep);
     }
 }
