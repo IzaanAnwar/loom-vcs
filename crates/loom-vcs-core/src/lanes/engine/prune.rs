@@ -15,7 +15,7 @@
 use super::area::{self, Found};
 use super::transact::{self, Saved};
 use super::{Backup, Why, lane_at};
-use crate::lanes::backend::{CaptureSet, CopyBackend, CopyLock, Holders, Moved, PruneCapture, RootRemoval, Size};
+use crate::lanes::backend::{CopyBackend, CopyLock, Holders, Moved, PruneCapture, RootRemoval, Size};
 use crate::lanes::decide::prune::{self, Capture, Left, Next, State as PruneState};
 use crate::lanes::history::History;
 use crate::lanes::ids::{CopyId, GenId};
@@ -168,7 +168,8 @@ enum Stage {
     Fence(AfterFence),
     Capture(Capture),
     Commit(PruneCapture),
-    Remove(CaptureSet),
+    /// What the commit saved: the walk removes only what it holds.
+    Remove(PruneCapture),
     RemoveRoot,
     Clear(Disposition),
 }
@@ -309,8 +310,9 @@ impl<'a> Pruning<'a> {
                 )?))
             }
             Stage::Commit(capture) => self.commit(flight, capture)?,
-            Stage::Remove(set) => {
-                let left = self.backend.remove_captured(&flight.retired.generation, &set)?;
+            Stage::Remove(committed) => {
+                let trees = self.history.trees();
+                let left = self.backend.remove_captured(trees, &flight.retired.generation, &committed)?;
                 if left.is_empty() {
                     Done::Next(Stage::RemoveRoot)
                 } else {
@@ -382,7 +384,7 @@ impl<'a> Pruning<'a> {
     /// captured the generation meanwhile saved a newer tree, and carrying this read onto it would undo that save.
     fn commit(&mut self, flight: &mut InFlight, capture: PruneCapture) -> Result<Done> {
         self.state.copy_lock = Some(self.backend.lock_copy(&self.state.place)?);
-        let PruneCapture { tree, ignored, set } = capture;
+        let PruneCapture { tree, ignored, .. } = &capture;
         let (copy, read_from) = (self.state.copy, &flight.retired);
         let ((outcome, backups), _) = transact::save_following(self.history, read_from.change.as_ref(), |c| {
             let now = c
@@ -392,7 +394,7 @@ impl<'a> Pruning<'a> {
             if now.prune != read_from.prune || now.last_capture != read_from.last_capture {
                 return Ok((Committed::CapturedMeanwhile, vec![]));
             }
-            let saved = c.keep(&read_from.last_capture, &tree)?;
+            let saved = c.keep(&read_from.last_capture, tree)?;
             c.backups.extend(ignored.clone().map(|tree| Backup { tree, why: Why::Ignored }));
             let backups = c.backups.clone();
             if saved == Saved::Frozen {
@@ -407,7 +409,7 @@ impl<'a> Pruning<'a> {
             Committed::Removing(removing) => {
                 flight.retired = removing;
                 self.state.copy_lock = None;
-                Done::Next(Stage::Remove(set))
+                Done::Next(Stage::Remove(capture))
             }
             Committed::Divergent => Done::Finished(Disposition::Kept(Kept::ChangeDivergent)),
             Committed::CapturedMeanwhile => Done::Finished(Disposition::Kept(Kept::CapturedMeanwhile)),

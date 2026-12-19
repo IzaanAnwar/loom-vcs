@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use loom_vcs_core::lanes::decide::prune::{
-    self, Capture, Captured, Left, Location, Met, Next, Read, Stat, State as Recorded,
+    self, Capture, Captured, Held, Left, Location, Met, Next, Read, Stat, State as Recorded,
 };
 use loom_vcs_core::lanes::engine::PruneStep;
 
@@ -466,9 +466,9 @@ impl PruneModel {
                     Some(Captured::Saved { ctime }) => ctime,
                     _ => ctime,
                 };
-                prune::may_remove(Met { directory, same_mount, ctime }, captured)
+                prune::may_remove(Met { directory, same_mount, ctime }, captured, Held::Saved)
             }
-            _ => prune::may_remove(Met { directory, same_mount, ctime }, captured),
+            _ => prune::may_remove(Met { directory, same_mount, ctime }, captured, Held::Saved),
         };
         Some(match decision {
             Err(why) => {

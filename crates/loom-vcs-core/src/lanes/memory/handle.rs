@@ -7,8 +7,7 @@ use std::rc::Rc;
 use super::world::{Act, AreaView, During, State};
 use crate::Result;
 use crate::lanes::backend::{
-    AreaItem, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, HeldBy, Holders, Moved, PruneCapture, RootRemoval,
-    Size,
+    AreaItem, Capture, CopyBackend, CopyLock, Epoch, HeldBy, Holders, Moved, PruneCapture, RootRemoval, Size,
 };
 use crate::lanes::decide::Found;
 use crate::lanes::decide::prune::{Left, Location};
@@ -256,8 +255,13 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().capture_for_prune(trees, generation, since, mode)
     }
 
-    fn remove_captured(&mut self, generation: &Gen, set: &CaptureSet) -> Result<Vec<(String, Left)>> {
-        self.state.borrow_mut().remove_captured(generation, set)
+    fn remove_captured(
+        &mut self,
+        trees: &dyn Trees,
+        generation: &Gen,
+        committed: &PruneCapture,
+    ) -> Result<Vec<(String, Left)>> {
+        self.state.borrow_mut().remove_captured(trees, generation, committed)
     }
 
     fn remove_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval> {

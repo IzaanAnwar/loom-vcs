@@ -12,7 +12,7 @@ use crate::lanes::backend::{
 };
 use crate::lanes::decide::Found;
 use crate::lanes::decide::area::{AreaEntry, Logged};
-use crate::lanes::decide::prune::{self, Captured, Left, Location, Met, Read, Stat};
+use crate::lanes::decide::prune::{self, Captured, Held, Left, Location, Met, Read, Stat};
 use crate::lanes::decide::recovery::Evidence;
 use crate::lanes::history::{File, FileBytes, FileKind, Trees};
 use crate::lanes::ids::{CopyId, GenId, TreeId};
@@ -327,9 +327,15 @@ impl CopyBackend for State {
         Ok(PruneCapture { tree, ignored, set })
     }
 
-    fn remove_captured(&mut self, generation: &Gen, set: &CaptureSet) -> Result<Vec<(String, Left)>> {
+    fn remove_captured(
+        &mut self,
+        trees: &dyn Trees,
+        generation: &Gen,
+        committed: &PruneCapture,
+    ) -> Result<Vec<(String, Left)>> {
         self.run_scheduled(During::Walk)?;
-        let read = self.generation_mut(&generation.binding)?;
+        let set = &committed.set;
+        let read = self.generation(&generation.binding)?;
         let mut left = vec![];
         let mut removed = vec![];
         for (path, bytes) in &read.files {
@@ -339,19 +345,21 @@ impl CopyBackend for State {
             }
             let ctime = i128::from(read.stamps.get(path).copied().unwrap_or(0));
             let met = Met { directory: false, same_mount: true, ctime };
-            match prune::may_remove(met, set.entries.get(path_key(path).as_ref()).copied()) {
+            let held = self.held(trees, read, committed, path)?;
+            match prune::may_remove(met, set.entries.get(path_key(path).as_ref()).copied(), held) {
                 Ok(()) => removed.push(path.clone()),
                 Err(why) => left.push((path.clone(), why)),
             }
         }
+        // The base's files are the base tree's, which the store keeps.
+        let base = Met { directory: true, same_mount: true, ctime: 0 };
+        let base_removed = prune::may_remove(base, set.entries.get(BASE).copied(), Held::Saved).is_ok();
+        let read = self.generation_mut(&generation.binding)?;
         for path in removed {
             read.files.remove(&path);
             read.stamps.remove(&path);
         }
-        let base = Met { directory: true, same_mount: true, ctime: 0 };
-        if prune::may_remove(base, set.entries.get(BASE).copied()).is_ok() {
-            read.base_removed = true;
-        }
+        read.base_removed |= base_removed;
         Ok(left)
     }
 
@@ -451,6 +459,21 @@ impl State {
             aside.push((path.clone(), *stamp, file));
         }
         Ok(aside)
+    }
+
+    /// What keeps a written file's bytes once the walk removes it: the committed change or backup, holding exactly the
+    /// bytes it has now at its path, or else a declared cache it is under and its base does not track.
+    fn held(&self, trees: &dyn Trees, read: &Generation, committed: &PruneCapture, path: &str) -> Result<Held> {
+        let written = as_written(trees, &read.base, path, &read.files[path])?;
+        for tree in std::iter::once(&committed.tree).chain(&committed.ignored) {
+            if written.is_some() && trees.file(tree, path)? == written {
+                return Ok(Held::Saved);
+            }
+        }
+        if self.is_cache(path) && trees.file(&read.base, path)?.is_none() {
+            return Ok(Held::Cache);
+        }
+        Ok(Held::Nowhere)
     }
 
     /// Where an area entry is: its slot, or its name in the prune area, found by identity.

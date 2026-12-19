@@ -106,9 +106,15 @@ pub trait CopyBackend {
         since: &TreeId,
         mode: Capture,
     ) -> Result<PruneCapture>;
-    /// Removes, bottom up and never through a link or into another mount, only what `set` saved and has not changed
-    /// since. Returns what it left, with why.
-    fn remove_captured(&mut self, generation: &Gen, set: &CaptureSet) -> Result<Vec<(String, Left)>>;
+    /// Removes, bottom up and never through a link or into another mount, only what the committed capture's set saved
+    /// and has not changed since, and of files only those whose bytes its tree or its backup holds at their path, or
+    /// that are under a declared cache. Returns what it left, with why.
+    fn remove_captured(
+        &mut self,
+        trees: &dyn Trees,
+        generation: &Gen,
+        committed: &PruneCapture,
+    ) -> Result<Vec<(String, Left)>>;
     /// Removes the generation's root from the prune area, only while it is the generation and empty, then flushes the
     /// prune area.
     fn remove_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval>;

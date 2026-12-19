@@ -316,6 +316,33 @@ fn an_ignored_file_written_after_removal_began_is_backed_up_before_it_is_removed
     assert_eq!(store.change_file("notes/secret.txt"), None, "ignored files never enter the change");
 }
 
+/// A file carried into a generation at its build was never written there. However the read judged it, the walk
+/// removes it only while what the commit saved holds its bytes.
+#[test]
+fn a_file_is_removed_only_while_what_the_prune_saved_holds_its_bytes() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    store.backend.ignore("notes/");
+    let copy = store.create("main");
+    let first = store.lane(copy).live.unwrap().binding;
+    store.write(copy, "notes/n.txt", "mine");
+    store.move_change(&[("a.txt", "2")]);
+    store.lanes().update(copy).unwrap();
+    let carried = store.lane(copy).live.unwrap();
+    store.move_change(&[("a.txt", "3")]);
+    store.lanes().update(copy).unwrap();
+    store.outside.write(&first, "notes/n.txt", Some(b"changed")).unwrap();
+    store.write(copy, "notes/n.txt", "edited");
+
+    let report = run(&mut store, copy, false);
+    let of_carried = report.generations.iter().find(|g| g.generation == carried.id).expect("the carried generation");
+    assert_eq!(
+        of_carried.disposition,
+        Disposition::Partial { left: vec![("notes/n.txt".to_string(), Left::NotSaved)] },
+        "{report:?}"
+    );
+    assert_eq!(store.read_generation(&carried.binding, "notes/n.txt").as_deref(), Some("mine"));
+}
+
 /// Lane operations take the copy lock as usual while a prune holds its own lock for its long reads and removals.
 #[test]
 fn a_lane_operation_runs_while_a_prune_holds_its_lock() {

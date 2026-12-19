@@ -73,6 +73,8 @@ pub enum Left {
     Racy,
     /// Its ctime differs from the one recorded at capture: the next run saves the new bytes.
     ChangedAfterCapture,
+    /// Neither the change nor the backup this run saved holds its bytes, so removing it would lose them.
+    NotSaved,
     OtherMount,
     /// A directory was replaced between its check and its open.
     SwappedBeforeOpen,
@@ -140,15 +142,29 @@ pub struct Met {
     pub ctime: i128,
 }
 
-/// Whether the delete walk may remove what it met. Only what the capture saved, unchanged since, is removed.
-pub fn may_remove(met: Met, captured: Option<Captured>) -> Result<(), Left> {
+/// What keeps a file's bytes once the walk removes it, found by content in what the run's commit saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Held {
+    /// The saved change or the saved backup holds these exact bytes at this path.
+    Saved,
+    /// Nothing saved holds them, and the path is under a declared cache, which its tools rebuild.
+    Cache,
+    Nowhere,
+}
+
+/// Whether the delete walk may remove what it met. Only what the capture saved, unchanged since, is removed, and a
+/// file only while what the commit saved holds its bytes: the capture set says the read was sound, and `held` that
+/// nothing is lost, so a file the set and the saved trees disagree about stays.
+pub fn may_remove(met: Met, captured: Option<Captured>, held: Held) -> Result<(), Left> {
     if !met.same_mount {
         return Err(Left::OtherMount);
     }
     match captured {
         None => Err(Left::UnknownIdentity),
         Some(Captured::Left(why)) => Err(why),
-        Some(Captured::Saved { ctime }) if !met.directory && ctime != met.ctime => Err(Left::ChangedAfterCapture),
+        Some(Captured::Saved { .. }) if met.directory => Ok(()),
+        Some(Captured::Saved { ctime }) if ctime != met.ctime => Err(Left::ChangedAfterCapture),
+        Some(Captured::Saved { .. }) if held == Held::Nowhere => Err(Left::NotSaved),
         Some(Captured::Saved { .. }) => Ok(()),
     }
 }
@@ -233,11 +249,21 @@ mod tests {
     #[test]
     fn only_saved_unchanged_entries_on_the_same_mount_are_removed() {
         let saved = Some(Captured::Saved { ctime: 5 });
-        assert_eq!(may_remove(met(false, true, 5), saved), Ok(()));
-        assert_eq!(may_remove(met(false, true, 6), saved), Err(Left::ChangedAfterCapture));
-        assert_eq!(may_remove(met(true, true, 6), saved), Ok(()));
-        assert_eq!(may_remove(met(false, false, 5), saved), Err(Left::OtherMount));
-        assert_eq!(may_remove(met(false, true, 5), None), Err(Left::UnknownIdentity));
-        assert_eq!(may_remove(met(false, true, 5), Some(Captured::Left(Left::Racy))), Err(Left::Racy));
+        assert_eq!(may_remove(met(false, true, 5), saved, Held::Saved), Ok(()));
+        assert_eq!(may_remove(met(false, true, 6), saved, Held::Saved), Err(Left::ChangedAfterCapture));
+        assert_eq!(may_remove(met(true, true, 6), saved, Held::Saved), Ok(()));
+        assert_eq!(may_remove(met(false, false, 5), saved, Held::Saved), Err(Left::OtherMount));
+        assert_eq!(may_remove(met(false, true, 5), None, Held::Saved), Err(Left::UnknownIdentity));
+        assert_eq!(may_remove(met(false, true, 5), Some(Captured::Left(Left::Racy)), Held::Saved), Err(Left::Racy));
+    }
+
+    /// A sound read is not enough: a file goes only while the saved change or backup holds its bytes, or it is a
+    /// cache's. A directory holds no bytes of its own.
+    #[test]
+    fn a_file_nothing_saved_holds_is_never_removed() {
+        let saved = Some(Captured::Saved { ctime: 5 });
+        assert_eq!(may_remove(met(false, true, 5), saved, Held::Nowhere), Err(Left::NotSaved));
+        assert_eq!(may_remove(met(false, true, 5), saved, Held::Cache), Ok(()));
+        assert_eq!(may_remove(met(true, true, 5), saved, Held::Nowhere), Ok(()));
     }
 }
