@@ -14,17 +14,18 @@ use crate::{Error, Result};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CloseTarget {
     Copy(CopyId),
-    /// More than one copy could be meant: the copy holding the name now, and archived copies that had it and still
-    /// keep retired generations. Nothing is done; a person picks one by its id.
+    /// More than one copy could be meant: the copy holding the name now and archived copies that had it and still keep
+    /// retired generations, or, when none does, every archived copy that had it. Nothing is done; a person picks one by
+    /// its id.
     Unclear {
         copies: Vec<CopyId>,
     },
 }
 
-/// Resolves the name a person gave to close, once. The copy holding the name is meant, unless an archived copy that
-/// had the name was not fully pruned: a close cut short and retried by name after the name was reused must not prune
-/// the new copy. A name no copy holds means the archived copy that had it and still keeps generations, or, when every
-/// one of them is pruned, the last one, which a close finishes at once.
+/// Resolves the name a person gave to close, once, and only when exactly one copy can be meant. The copy holding the
+/// name is meant, unless an archived copy that had the name was not fully pruned: a close cut short and retried by name
+/// after the name was reused must not prune the new copy. A name no copy holds means the archived copy that had it and
+/// still keeps generations, or, when every one is pruned, the only copy that had it, which a close finishes at once.
 pub fn close_target(history: &dyn History, name: &str) -> Result<CloseTarget> {
     let key = NameKey::of(name)?;
     let head = history.head()?;
@@ -39,9 +40,10 @@ pub fn close_target(history: &dyn History, name: &str) -> Result<CloseTarget> {
     }
     Ok(match (holder, &unfinished[..]) {
         (Some(copy), []) | (None, &[copy]) => CloseTarget::Copy(copy),
-        (None, []) => match archived.last() {
-            Some(&copy) => CloseTarget::Copy(copy),
-            None => return Err(Error::NotFound(format!("no copy was ever named {name:?}"))),
+        (None, []) => match archived[..] {
+            [copy] => CloseTarget::Copy(copy),
+            [] => return Err(Error::NotFound(format!("no copy was ever named {name:?}"))),
+            _ => CloseTarget::Unclear { copies: archived },
         },
         (holder, _) => CloseTarget::Unclear { copies: holder.into_iter().chain(unfinished).collect() },
     })

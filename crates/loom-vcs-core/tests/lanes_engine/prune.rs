@@ -427,6 +427,18 @@ fn a_name_no_copy_holds_means_the_archived_copy_that_had_it() {
     assert!(matches!(err, Error::NotFound(_)), "{err}");
 }
 
+/// Two copies that had a name, both closed: the name could mean either, so it resolves to neither.
+#[test]
+fn a_name_two_closed_copies_had_resolves_to_neither() {
+    let (mut store, first, _) = retired_one();
+    close(&mut store.history, &mut store.backend, first, PruneOptions::default()).unwrap();
+    let second = store.create("main");
+    close(&mut store.history, &mut store.backend, second, PruneOptions::default()).unwrap();
+
+    let target = close_target(&store.history, "main").unwrap();
+    assert_eq!(target, CloseTarget::Unclear { copies: vec![first, second] });
+}
+
 /// A build a killed update left behind is never removed by a sweep: it is recorded as abandoned, and a prune saves
 /// what was written into it to a backup, never into the change, before freeing it.
 #[test]
