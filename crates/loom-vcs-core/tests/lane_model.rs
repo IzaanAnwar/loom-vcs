@@ -250,7 +250,6 @@ fn each_prune_guard_removed_gives_a_counterexample() {
         (PruneWeakening::NoContainment, Names, "contained"),
         (PruneWeakening::NoMoveCheck, Names, "foreign put back"),
         (PruneWeakening::NoMoveBack, Names, "foreign put back"),
-        (PruneWeakening::ClearsPruneArea, Names, "stranded kept"),
         (PruneWeakening::NoHeldCheck, Writes, "nothing lost"),
         (PruneWeakening::NoMoveFence, Names, "record outlives generation"),
         (PruneWeakening::NoRootFence, Names, "record outlives generation"),
@@ -263,6 +262,17 @@ fn each_prune_guard_removed_gives_a_counterexample() {
         let checker = prune_until(scenario, weakening, property);
         assert!(checker.discovery(property).is_some(), "{weakening:?} in {scenario:?} kept {property:?}");
     }
+}
+
+/// "stranded kept" can fail: a run that clears the prune area of entries no record names breaks it. This adds a
+/// behaviour rather than removing a guard. The guards that keep stranded entries (Locate finding a generation by
+/// identity, and RemoveRoot's fresh names and emptiness check) cannot be weakened into a counterexample in these
+/// scenarios; the engine test `something_else_a_stopped_run_moved_is_reported_by_the_next_run_and_never_touched` is
+/// their proof.
+#[test]
+fn stranded_kept_is_live() {
+    let checker = prune_until(PruneScenario::Names, PruneWeakening::ClearsPruneArea, "stranded kept");
+    assert!(checker.discovery("stranded kept").is_some(), "clearing the prune area kept every stranded entry");
 }
 
 /// The walk's check of what the commit saved is a guard of its own: under a backup that misses a carried file, that
