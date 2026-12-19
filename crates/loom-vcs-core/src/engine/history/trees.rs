@@ -20,6 +20,7 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf, RepoPathComponentBuf};
 use jj_lib::store::Store;
 
+use super::markers;
 use crate::engine::store_git::block_on;
 use crate::error::{EngineContext as _, Error, Result};
 use crate::lanes::history::{File, FileKind, Trees};
@@ -101,10 +102,13 @@ impl JjTrees {
         Ok(Merge::from_vec(terms))
     }
 
-    /// What a tree holds at a path, or `None` when nothing or a directory is there.
+    /// What a tree holds at a path, or `None` when nothing or a directory is there. A conflict is its file with
+    /// markers.
     fn file_of(&self, path: &RepoPath, value: &MergedTreeValue) -> Result<Option<File>> {
         let Some(value) = value.as_resolved() else {
-            return Err(Error::Refused(format!("{} is conflicted", path.as_internal_file_string())));
+            let file = markers::materialize(&self.store, path, value)?;
+            let kind = if file.executable { FileKind::Executable } else { FileKind::Normal };
+            return Ok(Some(File { kind, bytes: file.bytes.into() }));
         };
         Ok(match value {
             None | Some(TreeValue::Tree(_)) => None,
@@ -184,11 +188,28 @@ impl Trees for JjTrees {
     }
 
     fn edit(&mut self, base: &TreeId, edits: &[(String, Option<File>)]) -> Result<TreeId> {
-        let mut builder = MergedTreeBuilder::new(self.merged(base)?);
+        let base = self.merged(base)?;
+        let mut builder = MergedTreeBuilder::new(base.clone());
         for (path, file) in edits {
             let path = repo_path(path)?;
-            let value = file.as_ref().map(|file| self.value_of(&path, file)).transpose()?;
-            builder.set_or_remove(path, value);
+            let conflict = match file {
+                Some(file) if base.has_conflict() && matches!(file.kind, FileKind::Normal | FileKind::Executable) => {
+                    let value = block_on(base.path_value(&path)).ctx("reading a path")?;
+                    (!value.is_resolved()).then_some((value, file))
+                }
+                _ => None,
+            };
+            match conflict {
+                Some((value, file)) => {
+                    let executable = file.kind == FileKind::Executable;
+                    let parsed = markers::parse(&self.store, &path, &value, &file.bytes, executable)?;
+                    builder.set_or_remove_merge(path, parsed).ctx("updating a conflict")?;
+                }
+                None => {
+                    let value = file.as_ref().map(|file| self.value_of(&path, file)).transpose()?;
+                    builder.set_or_remove(path, value);
+                }
+            }
         }
         let written = block_on(builder.write_tree()).ctx("writing a tree")?;
         let tree =
@@ -209,6 +230,22 @@ impl Trees for JjTrees {
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
+    }
+
+    fn markers_left(&self, base: &TreeId, edited: &TreeId) -> Result<Vec<String>> {
+        let (base, edited) = (self.merged(base)?, self.merged(edited)?);
+        let mut conflicts = base.conflicts();
+        let mut left = vec![];
+        while let Some((path, value)) = block_on(conflicts.next()) {
+            let value = value.ctx("listing conflicts")?;
+            let now = block_on(edited.path_value(&path)).ctx("reading a path")?;
+            let Some(Some(TreeValue::File { id, .. })) = now.as_resolved() else { continue };
+            let marker_len = markers::materialize(&self.store, &path, &value)?.marker_len;
+            if marker_len > 0 && markers::has_marker_lines(&read_bytes(&self.store, &path, id)?, marker_len) {
+                left.push(path.as_internal_file_string().to_owned());
+            }
+        }
+        Ok(left)
     }
 
     fn paths(&self, tree: &TreeId) -> Result<Vec<(String, FileKind)>> {

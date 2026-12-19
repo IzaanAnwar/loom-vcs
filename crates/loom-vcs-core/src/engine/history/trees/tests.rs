@@ -119,3 +119,79 @@ fn a_gitlink_survives_edits_and_is_never_read_inside() {
 fn hex_bytes(hex: &str) -> Vec<u8> {
     (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
 }
+
+/// A tree whose `f` is in conflict between `sides` sides, each changing the middle line of a common base.
+fn text_conflict(trees: &mut JjTrees, sides: usize) -> TreeId {
+    let mut terms = vec![];
+    for n in 0..2 * sides - 1 {
+        let middle = if n % 2 == 0 { format!("side {}", n / 2) } else { "base".to_string() };
+        let term = with(trees, &[("f", &format!("a\n{middle}\nc\n")), ("g", "g\n")]);
+        terms.push(git_id(trees, &term));
+    }
+    let tree = MergedTree::new(trees.store.clone(), Merge::from_vec(terms), ConflictLabels::unlabeled());
+    trees.intern(&tree).unwrap()
+}
+
+fn text_of(trees: &JjTrees, tree: &TreeId, path: &str) -> String {
+    String::from_utf8(trees.file(tree, path).unwrap().unwrap().bytes.into_vec()).unwrap()
+}
+
+fn set(trees: &mut JjTrees, tree: &TreeId, path: &str, text: &str) -> TreeId {
+    trees.edit(tree, &[(path.into(), Some(File::normal(text.as_bytes())))]).unwrap()
+}
+
+#[test]
+fn markers_read_back_as_the_same_conflict_with_two_and_three_sides() {
+    let (_dir, _repo, mut trees) = trees();
+    for sides in [2, 3] {
+        let tree = text_conflict(&mut trees, sides);
+        let text = text_of(&trees, &tree, "f");
+        assert!(text.contains("<<<<<<<") && text.contains("side 0") && text.contains("base"), "{text}");
+        assert_eq!(set(&mut trees, &tree, "f", &text), tree, "{sides} sides");
+    }
+}
+
+#[test]
+fn an_edit_inside_one_side_updates_that_side_and_keeps_the_conflict() {
+    let (_dir, _repo, mut trees) = trees();
+    let tree = text_conflict(&mut trees, 2);
+    let text = text_of(&trees, &tree, "f").replace("side 1\n", "side 1, edited\n");
+    let edited = set(&mut trees, &tree, "f", &text);
+    assert_eq!(edited.as_bytes()[0], CONFLICTED, "still a conflict");
+    let terms = trees.merged(&edited).unwrap().tree_ids().clone();
+    let theirs = trees.intern(&MergedTree::resolved(trees.store.clone(), terms.get_add(1).unwrap().clone())).unwrap();
+    assert_eq!(text_of(&trees, &theirs, "f"), "a\nside 1, edited\nc\n");
+    assert_eq!(trees.markers_left(&tree, &edited).unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn a_broken_marker_or_a_setext_underline_resolves_with_markers_left() {
+    let (_dir, _repo, mut trees) = trees();
+    let tree = text_conflict(&mut trees, 2);
+    let text = text_of(&trees, &tree, "f");
+    let end = text.lines().find(|l| l.starts_with(">>>>>>>")).unwrap().to_string() + "\n";
+    let partial = text.replace(&end, "");
+    let underline = text.replace("side 0\n", "Title\n=======\nside 0\n");
+    for broken in [partial, underline] {
+        let edited = set(&mut trees, &tree, "f", &broken);
+        assert_eq!(edited.as_bytes().len(), 20, "resolved: {broken}");
+        assert_eq!(text_of(&trees, &edited, "f"), broken, "the bytes are kept as written");
+        assert_eq!(trees.markers_left(&tree, &edited).unwrap(), vec!["f".to_string()], "{broken}");
+    }
+    let clean = set(&mut trees, &tree, "f", "a\nside 0\nc\n");
+    assert_eq!(trees.markers_left(&tree, &clean).unwrap(), Vec::<String>::new(), "a clean resolution");
+}
+
+#[test]
+fn markers_in_a_path_that_was_not_conflicted_stay_text() {
+    let (_dir, _repo, mut trees) = trees();
+    let tree = text_conflict(&mut trees, 2);
+    let markers = "<<<<<<< x\nours\n=======\ntheirs\n>>>>>>> y\n";
+    for base in [with(&mut trees, &[("g", "g\n")]), tree] {
+        let edited = set(&mut trees, &base, "g", markers);
+        assert_eq!(text_of(&trees, &edited, "g"), markers);
+        let value = block_on(trees.merged(&edited).unwrap().path_value(&repo_path("g").unwrap())).unwrap();
+        assert!(value.is_resolved(), "g is content, not a conflict");
+        assert_eq!(trees.markers_left(&base, &edited).unwrap(), Vec::<String>::new());
+    }
+}

@@ -1,5 +1,6 @@
 //! The lanes engine's history over a store: lanes and changes as the store's one commit point names them.
 
+mod markers;
 mod trees;
 
 use self::trees::JjTrees;

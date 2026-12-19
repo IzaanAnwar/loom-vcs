@@ -170,6 +170,11 @@ impl Trees for MemoryTrees {
         Ok(diff)
     }
 
+    fn markers_left(&self, _base: &TreeId, _edited: &TreeId) -> Result<Vec<String>> {
+        // Memory trees hold no conflicts: their merge keeps both versions as text.
+        Ok(vec![])
+    }
+
     fn paths(&self, tree: &TreeId) -> Result<Vec<(String, FileKind)>> {
         let mut paths = vec![];
         for (path, value) in trie::entries(self, root_of(tree)?)? {

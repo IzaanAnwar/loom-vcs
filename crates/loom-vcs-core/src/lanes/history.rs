@@ -86,6 +86,9 @@ pub trait Trees {
     fn diff(&self, from: &TreeId, to: &TreeId) -> Result<Vec<(String, Option<File>)>>;
     /// Every path the tree holds and its kind, in path order, without reading any file's bytes.
     fn paths(&self, tree: &TreeId) -> Result<Vec<(String, FileKind)>>;
+    /// The paths `base` holds conflicted and `edited` holds resolved with marker lines still in them: a resolution
+    /// nobody may publish until a person confirms the lines are content.
+    fn markers_left(&self, base: &TreeId, edited: &TreeId) -> Result<Vec<String>>;
 }
 
 /// The operation log, as lane code sees it.
