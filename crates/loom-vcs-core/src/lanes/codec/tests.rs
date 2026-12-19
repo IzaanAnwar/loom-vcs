@@ -35,6 +35,13 @@ fn every_lane_shape_reads_back_as_written() {
 }
 
 #[test]
+fn a_lane_whose_name_folds_longer_reads_back_as_written() {
+    let mut lane = lane(None);
+    lane.name_key = NameKey::of(&"\u{130}".repeat(86)).unwrap();
+    assert_eq!(decode_lane(&encode_lane(&lane)).unwrap(), lane);
+}
+
+#[test]
 fn retired_and_foreign_records_read_back_as_written() {
     let retired = Retired {
         generation: generation(3),
