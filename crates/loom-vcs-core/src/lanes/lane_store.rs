@@ -55,10 +55,14 @@ impl LaneRoot {
                 self.names = trie::remove(nodes, self.names, key)?;
             }
         } else {
-            if let Some(other) = holder.filter(|other| *other != lane.id) {
-                return Err(Error::Refused(format!("copy {other} already has the name {:?}", lane.name_key.as_str())));
+            match holder {
+                Some(other) if other != lane.id => {
+                    let name = lane.name_key.as_str();
+                    return Err(Error::Refused(format!("copy {other} already has the name {name:?}")));
+                }
+                Some(_) => {}
+                None => self.names = Some(trie::insert(nodes, self.names, key, &lane.id.0.to_be_bytes())?),
             }
-            self.names = Some(trie::insert(nodes, self.names, key, &lane.id.0.to_be_bytes())?);
         }
         self.lanes = Some(trie::insert(nodes, self.lanes, &lane.id.0.to_be_bytes(), &codec::encode_lane(lane)?)?);
         Ok(())
