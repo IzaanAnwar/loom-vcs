@@ -32,6 +32,7 @@ libc = "0.2.177"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
 
 [dev-dependencies]
+loom-vcs-fakehub = { path = "../loom-vcs-fakehub" }
 loom-vcs-fixtures = { path = "../loom-vcs-fixtures" }
 stateright = "0.31.0"
 tempfile = "3"

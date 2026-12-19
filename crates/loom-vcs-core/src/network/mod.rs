@@ -334,6 +334,21 @@ mod tests {
         cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
     }
 
+    #[test]
+    fn an_https_request_takes_the_proxy_curl_would_and_skips_it_where_no_proxy_says() {
+        let network = |vars: &[(&str, &str)]| Network::with_env(vars.iter().copied());
+        let proxied = network(&[("https_proxy", "http://p:3128"), ("no_proxy", "internal.example, .corp")]);
+        assert_eq!(proxied.https_proxy("api.github.com").as_deref(), Some("http://p:3128"));
+        for host in ["internal.example", "ghe.internal.example:8443", "git.corp", "GIT.CORP"] {
+            assert_eq!(proxied.https_proxy(host), None, "{host}");
+        }
+        assert_eq!(proxied.https_proxy("notinternal.example"), Some("http://p:3128".to_string()));
+        let all = network(&[("ALL_PROXY", "socks5://p:1080")]);
+        assert_eq!(all.https_proxy("api.github.com").as_deref(), Some("socks5://p:1080"));
+        assert_eq!(network(&[("HTTPS_PROXY", "http://p"), ("NO_PROXY", "*")]).https_proxy("a.b"), None);
+        assert_eq!(network(&[]).https_proxy("api.github.com"), None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_login_reaches_git_in_no_argument_and_no_variable_and_only_for_the_remote_s_own_url() {

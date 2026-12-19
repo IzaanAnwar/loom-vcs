@@ -2303,6 +2303,7 @@ dependencies = [
  "gix",
  "jj-lib",
  "libc",
+ "loom-vcs-fakehub",
  "loom-vcs-fixtures",
  "pollster",
  "serde_json",
