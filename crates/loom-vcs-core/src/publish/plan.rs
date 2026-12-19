@@ -1,4 +1,4 @@
-//! Which changes of a stack are sent, to which branches, on which bases: the D40 rule.
+//! Which changes of a stack are sent, to which branches, on which bases.
 
 use super::naming::{first_name, renewed_name};
 use super::{Change, Contents, Reason, Stack};
