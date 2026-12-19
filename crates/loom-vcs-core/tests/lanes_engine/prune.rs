@@ -220,6 +220,26 @@ fn something_else_that_cannot_be_put_back_is_left_in_the_prune_area_and_reported
     assert_eq!(store.read_generation(&found, "theirs.txt").as_deref(), Some("theirs"), "never touched");
 }
 
+/// A run stopped after it moved something else out of the slot by mistake, and before it moved it back, leaves it in
+/// the prune area: the next run reports it and touches nothing of it.
+#[test]
+fn something_else_a_stopped_run_moved_is_reported_by_the_next_run_and_never_touched() {
+    let (mut store, copy, _) = retired_one();
+    let place = store.lane(copy).place;
+    let slot = store.retired(copy)[0].slot;
+    let theirs = vec![("theirs.txt".to_string(), b"theirs".as_slice().into())];
+    store.outside.during(During::Move, Act::ReplaceSlot { place: place.clone(), generation: slot, files: theirs });
+    store.outside.during(During::MoveBack, Act::Stop);
+    let stopped = prune(&mut store.history, &mut store.backend, copy, PruneOptions::default());
+    assert!(stopped.is_err(), "stopped before the move back");
+
+    let next = run(&mut store, copy, false);
+    let stranded = next.found.iter().find(|entry| entry.at == AreaEntry::Prune);
+    let stranded = stranded.unwrap_or_else(|| panic!("reported by the next run: {next:?}"));
+    assert_eq!(stranded.backup, None, "only reported: a person decides what it is");
+    assert_eq!(store.read_generation(&stranded.binding, "theirs.txt").as_deref(), Some("theirs"), "never touched");
+}
+
 #[test]
 fn a_generation_moved_away_is_reported_missing_and_its_record_removed() {
     let (mut store, copy, old) = retired_one();

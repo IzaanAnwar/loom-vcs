@@ -275,7 +275,10 @@ fn a_file_a_backup_missed_is_left_and_nothing_is_lost() {
 
 /// The path to each example the replay mode reaches, run again through the engine's stepped prune over the memory
 /// backend: the model and the engine agree on the record, the generation's place and files, and the change, wherever
-/// they meet.
+/// they meet. The other examples are out of the replay mode's reach: the memory backend has no swap at a path, mount
+/// or granule (the swaps in the gap, swapped before open, other mount, racy), no hook inside the walk's removal (a
+/// write in the gap), and kills only between steps, never between a mistaken move and the move back (stranded by a
+/// kill; the engine's own test stops it at that hook).
 #[test]
 fn the_engine_follows_the_prune_model_on_each_example() {
     use PruneScenario::{Cut, Names, Unreadable, Writes};
@@ -285,6 +288,8 @@ fn the_engine_follows_the_prune_model_on_each_example() {
         (Names, "stranded reported"),
         (Names, "missing"),
         (Names, "plant saved"),
+        (Names, "not empty left"),
+        (Names, "unknown identity left"),
         (Writes, "unstable left"),
         (Writes, "changed after capture left"),
         (Writes, "lane capture during walk"),
