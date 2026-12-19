@@ -220,7 +220,7 @@ impl Run<'_> {
         report: &mut GenerationReport,
     ) -> Result<Option<Retired>> {
         let copy = self.copy;
-        let ((removing, backups), _) = transact::save_following(self.history, Some(&retired.change), |c| {
+        let ((removing, backups), _) = transact::save_following(self.history, retired.change.as_ref(), |c| {
             let Some(now) = c.lanes.retired_generation(c.nodes, copy, retired.generation.id)? else {
                 return Ok((None, vec![]));
             };

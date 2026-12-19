@@ -48,11 +48,13 @@ pub struct Lane {
     pub foreign_found: BTreeSet<Place>,
 }
 
-/// A retired generation: its tracked file as last read, and the slot it is in.
+/// A retired generation: its tracked file as last read, the slot it is in, and whether its writes are carried into the
+/// change; a build never published is only saved to a backup when pruned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RetiredAt {
     pub seen: u8,
     pub slot: Num,
+    pub carry: bool,
 }
 
 /// One generation's tracked file.
@@ -123,8 +125,6 @@ pub struct World {
     /// The change's tree at the point the last operation committed to: where it recorded a publish, or found nothing
     /// to publish. A copy moves only when asked, so a settled lane may be behind by moves made after that point.
     pub asked: Option<u8>,
-    /// Whether a generation holding bytes loom never captured was removed: the oracle's account.
-    pub bytes_lost: bool,
     pub chained: bool,
     pub foreign_home: BTreeMap<Num, Place>,
     pub foreign_removed: bool,

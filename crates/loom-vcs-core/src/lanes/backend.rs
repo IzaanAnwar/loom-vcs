@@ -80,9 +80,6 @@ pub trait CopyBackend {
     fn same_entry(&self, entry: &Binding, generation: &Binding) -> Result<bool>;
     /// Reads an entry loom did not make into a tree, so a backup keeps what it holds.
     fn capture_entry(&mut self, trees: &mut dyn Trees, entry: &Binding) -> Result<TreeId>;
-    /// Removes an unpublished build that `decide::area` allowed to be removed, only while its slot still holds `entry`
-    /// by identity: whatever replaced it after the listing is left in place.
-    fn remove_build(&mut self, place: &Binding, generation: GenId, entry: &Binding) -> Result<()>;
 
     /// Held by one prune or close of the copy at a time, while lane operations take the copy lock as usual.
     fn lock_prune(&mut self, place: &Binding) -> Result<Box<dyn CopyLock>>;

@@ -7,15 +7,15 @@ use loom_vcs_core::lanes::decide::Obstruction;
 use loom_vcs_core::lanes::decide::area::AreaEntry;
 use loom_vcs_core::lanes::decide::prune::{Left, Location, State as PruneState};
 use loom_vcs_core::lanes::engine::{
-    ArchiveOutcome, CloseTarget, Disposition, GenerationReport, Kept, PruneOptions, PruneReport, close, close_target,
-    costs, prune,
+    ArchiveOutcome, CloseTarget, Disposition, GenerationReport, Kept, Op, PruneOptions, PruneReport, Step, close,
+    close_target, costs, prune,
 };
 use loom_vcs_core::lanes::history::History;
 use loom_vcs_core::lanes::ids::CopyId;
 use loom_vcs_core::lanes::lane::Binding;
 use loom_vcs_core::lanes::memory::{Act, During};
 
-use super::fixture::Store;
+use super::fixture::{Store, run_to};
 
 /// A store whose copy has one retired generation, written to since it retired; returns the copy and that generation.
 fn retired_one() -> (Store, CopyId, Binding) {
@@ -351,4 +351,39 @@ fn a_name_no_copy_holds_means_the_archived_copy_that_had_it() {
 
     let err = close_target(&store.history, "never").unwrap_err();
     assert!(matches!(err, Error::NotFound(_)), "{err}");
+}
+
+/// A build a killed update left behind is never removed by a sweep: it is recorded as abandoned, and a prune saves
+/// what was written into it to a backup, never into the change, before freeing it.
+#[test]
+fn an_abandoned_build_is_backed_up_then_freed_and_never_reaches_the_change() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    store.move_change(&[("a.txt", "2")]);
+    let mut lanes = store.lanes();
+    let mut killed = lanes.start(copy, Op::Update).unwrap();
+    run_to(&mut killed, Step::WritePending);
+    drop(killed);
+    let place = store.lane(copy).place;
+    let build = store.backend.area(&place).unwrap().into_iter().find_map(|item| match item.entry {
+        AreaEntry::Slot { generation, .. } => Some((generation, item.binding)),
+        _ => None,
+    });
+    let (number, binding) = build.expect("the build is in its slot");
+    store.outside.write(&binding, "stray.txt", Some(b"stray")).unwrap();
+
+    store.move_change(&[("a.txt", "3")]);
+    store.lanes().update(copy).unwrap();
+    let abandoned = store.retired(copy).into_iter().find(|r| r.generation.id == number).expect("recorded");
+    assert_eq!((abandoned.change, abandoned.slot), (None, number));
+
+    let report = run(&mut store, copy, false);
+    let freed = report.generations.iter().find(|g| g.generation == number).expect("pruned");
+    assert_eq!(freed.disposition, Disposition::Freed);
+    let trees = store.history.trees();
+    let backed_up = store.history.backups().iter().any(|t| trees.file(t, "stray.txt").unwrap().is_some());
+    assert!(backed_up, "saved to a backup, by the update that saw the write or by the prune");
+    assert_eq!(store.change_file("stray.txt"), None, "never into the change");
+    assert_eq!(store.change_file("a.txt").as_deref(), Some("3"));
+    store.assert_no_leak(copy);
 }

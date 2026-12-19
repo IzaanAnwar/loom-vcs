@@ -62,7 +62,11 @@ pub fn encode_retired(retired: &Retired) -> Result<Vec<u8>> {
     let mut w = header();
     put_gen(&mut w, &retired.generation);
     w.u64(retired.slot.0);
-    w.bytes(retired.change.as_bytes()).u8(match retired.prune {
+    match &retired.change {
+        None => w.u8(0),
+        Some(change) => w.u8(1).bytes(change.as_bytes()),
+    };
+    w.u8(match retired.prune {
         PruneState::Retired => 0,
         PruneState::Removing => 1,
         PruneState::RootRemoving => 2,
@@ -75,7 +79,11 @@ pub fn decode_retired(bytes: &[u8]) -> Result<Retired> {
     let mut r = open(bytes, "a retired generation")?;
     let generation = get_gen(&mut r)?;
     let slot = GenId(r.u64()?);
-    let change = ChangeId::new(r.bytes()?)?;
+    let change = match r.u8()? {
+        0 => None,
+        1 => Some(ChangeId::new(r.bytes()?)?),
+        n => return Err(r.corrupt(&format!("change marker {n}"))),
+    };
     let prune = match r.u8()? {
         0 => PruneState::Retired,
         1 => PruneState::Removing,

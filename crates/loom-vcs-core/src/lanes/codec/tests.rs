@@ -51,7 +51,7 @@ fn retired_and_foreign_records_read_back_as_written() {
     let retired = Retired {
         generation: generation(3),
         slot: GenId(4),
-        change: ChangeId::new(&[1; 16]).unwrap(),
+        change: Some(ChangeId::new(&[1; 16]).unwrap()),
         prune: PruneState::RootRemoving,
         last_capture: TreeId::new(&[2; 20]).unwrap(),
     };

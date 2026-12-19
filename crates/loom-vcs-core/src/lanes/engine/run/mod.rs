@@ -4,6 +4,8 @@
 
 mod publishing;
 
+pub(super) use self::publishing::abandoned;
+
 use super::area;
 use super::transact::{self, Change};
 use super::{Op, Report, lane_at, wanted_tree};

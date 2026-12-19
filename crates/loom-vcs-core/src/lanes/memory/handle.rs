@@ -205,10 +205,6 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow().same_entry(entry, generation)
     }
 
-    fn remove_build(&mut self, place: &Binding, generation: GenId, entry: &Binding) -> Result<()> {
-        self.state.borrow_mut().remove_build(place, generation, entry)
-    }
-
     fn lock_prune(&mut self, place: &Binding) -> Result<Box<dyn CopyLock>> {
         self.state.borrow_mut().lock_prune(place)
     }

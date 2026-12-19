@@ -48,8 +48,9 @@ fn each_publish_guard_removed_gives_a_counterexample() {
         (Weakening::NoFlushBeforeObserve, Scenario::Archive, "settles"),
         (Weakening::NoIdentityCheck, Scenario::Update, "settles"),
         (Weakening::NoIdentityCheck, Scenario::Archive, "settles"),
-        (Weakening::NoNamedBuildRule, Scenario::Update, "settles"),
+        (Weakening::NoNamedBuildRule, Scenario::Update, "one role"),
         (Weakening::NoBuildLog, Scenario::Update, "foreign kept"),
+        (Weakening::NoAbandonFence, Scenario::Update, "retired in place"),
         (Weakening::NoTargetCheck, Scenario::Update, "settles"),
         (Weakening::NoTargetCheck, Scenario::Create, "settles"),
     ];

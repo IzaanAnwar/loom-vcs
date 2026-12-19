@@ -25,7 +25,7 @@ fn retired(generation: u64) -> Retired {
     Retired {
         generation: Gen { id: GenId(generation), binding: binding(generation), seen: seen.clone() },
         slot: GenId(generation + 1),
-        change: ChangeId::new(&[1; 16]).unwrap(),
+        change: Some(ChangeId::new(&[1; 16]).unwrap()),
         prune: PruneState::Retired,
         last_capture: seen,
     }

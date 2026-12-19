@@ -94,11 +94,13 @@ impl Run<'_> {
         self.rebuild(&lane)
     }
 
-    /// Removes a build whose tree the change moved away from, and starts the publish over from the change. After a
-    /// few rebuilds the publisher lock is held until the record is written, so a busy change cannot starve the copy.
+    /// Records a build whose tree the change moved away from as abandoned, and starts the publish over from the
+    /// change. After a few rebuilds the publisher lock is held until the record is written, so a busy change cannot
+    /// starve the copy.
     fn rebuild(&mut self, lane: &Lane) -> Result<Option<Step>> {
         if let Some(built) = self.building.take() {
-            self.backend.remove_build(&lane.place, built.id, &built.binding)?;
+            let copy = lane.id;
+            transact::save(self.history, |c| c.lanes.put_retired(c.nodes, copy, &abandoned(&built)))?;
         }
         self.rebuilds += 1;
         if self.rebuilds >= LOST_BEFORE_LOCK && self.publisher.is_none() {
@@ -181,11 +183,22 @@ impl Run<'_> {
 }
 
 /// A generation leaving the name, or never reaching it, as a retired entry. `slot` is where it now is.
+/// A build that was never published, in its own slot. A prune saves what was written into it to a backup and frees it.
+pub(in crate::lanes::engine) fn abandoned(build: &Gen) -> Retired {
+    Retired {
+        generation: build.clone(),
+        slot: build.id,
+        change: None,
+        prune: PruneState::Retired,
+        last_capture: build.seen.clone(),
+    }
+}
+
 fn retire(generation: &Gen, slot: GenId, lane: &Lane) -> Retired {
     Retired {
         generation: generation.clone(),
         slot,
-        change: lane.change.clone(),
+        change: Some(lane.change.clone()),
         prune: PruneState::Retired,
         last_capture: generation.seen.clone(),
     }

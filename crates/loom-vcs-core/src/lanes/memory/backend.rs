@@ -194,16 +194,6 @@ impl CopyBackend for State {
         Ok(number_of(entry)? == number_of(generation)?)
     }
 
-    fn remove_build(&mut self, place: &Binding, generation: GenId, entry: &Binding) -> Result<()> {
-        let expected = number_of(entry)?;
-        let slots = &mut self.area_of_mut(place)?.slots;
-        if slots.get(&generation) == Some(&Entry::Generation(expected)) {
-            slots.remove(&generation);
-            self.generations.remove(&expected);
-        }
-        Ok(())
-    }
-
     fn lock_prune(&mut self, place: &Binding) -> Result<Box<dyn CopyLock>> {
         take_lock(&self.prune_locked, number_of(place)?, "prune of copy")
     }

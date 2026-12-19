@@ -49,8 +49,9 @@ pub enum Naming {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Disposition {
-    /// A build of loom's that no lane names: never published, and never about to be.
-    RemoveBuild,
+    /// A build of loom's that no lane names: never published, and never about to be. It is recorded as abandoned, so
+    /// a prune saves what was written into it to a backup before freeing it; a sweep never removes anything.
+    Abandoned,
     /// Loom's own, in use.
     Keep,
     /// Not loom's: keep, capture into a backup tree, record and report.
@@ -67,7 +68,7 @@ pub fn disposition(entry: AreaEntry, naming: Naming) -> Disposition {
         (AreaEntry::Prune, Naming::Unnamed | Naming::NamedOther) => Disposition::Report,
         (AreaEntry::Unknown, _) | (_, Naming::NamedOther) => Disposition::Foreign,
         (_, Naming::Named) => Disposition::Keep,
-        (AreaEntry::Slot { logged: Logged::SameIdentity, .. }, Naming::Unnamed) => Disposition::RemoveBuild,
+        (AreaEntry::Slot { logged: Logged::SameIdentity, .. }, Naming::Unnamed) => Disposition::Abandoned,
         (AreaEntry::Slot { .. }, Naming::Unnamed) => Disposition::Foreign,
     }
 }
@@ -79,9 +80,9 @@ mod tests {
     const ALL: [Naming; 3] = [Naming::Unnamed, Naming::Named, Naming::NamedOther];
 
     #[test]
-    fn only_a_logged_build_with_its_identity_at_a_path_no_lane_names_is_removed() {
+    fn only_a_logged_build_with_its_identity_at_a_path_no_lane_names_is_abandoned() {
         let slot = |logged| AreaEntry::Slot { generation: GenId(2), logged };
-        assert_eq!(disposition(slot(Logged::SameIdentity), Naming::Unnamed), Disposition::RemoveBuild);
+        assert_eq!(disposition(slot(Logged::SameIdentity), Naming::Unnamed), Disposition::Abandoned);
         assert_eq!(disposition(slot(Logged::SameIdentity), Naming::Named), Disposition::Keep);
         assert_eq!(disposition(slot(Logged::OtherIdentity), Naming::Unnamed), Disposition::Foreign);
         assert_eq!(disposition(slot(Logged::No), Naming::Unnamed), Disposition::Foreign);
@@ -105,10 +106,10 @@ mod tests {
     }
 
     #[test]
-    fn nothing_but_a_slot_is_ever_removed() {
+    fn nothing_but_a_slot_is_ever_abandoned() {
         for entry in [AreaEntry::Prune, AreaEntry::Own, AreaEntry::Unknown] {
             for naming in ALL {
-                assert_ne!(disposition(entry, naming), Disposition::RemoveBuild, "{entry:?} {naming:?}");
+                assert_ne!(disposition(entry, naming), Disposition::Abandoned, "{entry:?} {naming:?}");
             }
         }
         assert_eq!(disposition(AreaEntry::Unknown, Naming::Unnamed), Disposition::Foreign);

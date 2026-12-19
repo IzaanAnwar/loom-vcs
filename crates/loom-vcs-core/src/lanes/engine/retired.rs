@@ -21,7 +21,7 @@ pub(super) fn capture(
 ) -> Result<Option<(Retired, Saved)>> {
     let mode = if retired.prune == PruneState::Retired { Capture::Whole } else { Capture::AfterRemovalBegan };
     let captured = backend.capture(history.trees_mut(), &retired.generation, &retired.last_capture, mode)?;
-    let (saved, _) = transact::save_following(history, Some(&retired.change), |c| {
+    let (saved, _) = transact::save_following(history, retired.change.as_ref(), |c| {
         let generation = retired.generation.id;
         let Some(now) = c.lanes.retired_generation(c.nodes, copy, generation)? else { return Ok(None) };
         if mode == Capture::Whole && now.prune != PruneState::Retired {

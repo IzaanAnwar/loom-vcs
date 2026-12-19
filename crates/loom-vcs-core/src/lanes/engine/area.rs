@@ -1,15 +1,16 @@
 //! Sweeping what changed in a copy's private area before any operation or prune: loom's own unnamed builds are
-//! removed, and anything loom did not make, including whatever holds a path the lane names in place of the named
+//! recorded as abandoned, for a prune to save and free, and anything loom did not make, including whatever holds a path the lane names in place of the named
 //! generation, is captured into a backup, recorded and reported. An entry of the prune area that no record names is
 //! reported on every sweep and never touched. Every path is judged by identity, never by its name alone.
 
+use super::run::abandoned;
 use super::transact;
 use crate::Result;
 use crate::lanes::backend::{AreaItem, CopyBackend};
 use crate::lanes::decide::area::{self, AreaEntry, Disposition, Naming};
 use crate::lanes::history::History;
 use crate::lanes::ids::CopyId;
-use crate::lanes::lane::{Binding, Lane};
+use crate::lanes::lane::{Binding, Gen, Lane};
 
 /// What a sweep found that loom did not make.
 #[derive(Default)]
@@ -21,18 +22,22 @@ pub(super) struct Found {
 }
 
 /// Sweeps the entries of the area of `lane` that changed since the last sweep, and every prune-area entry no record
-/// names. Each entry is looked up by the number it records, so a sweep costs what changed, not what the area holds.
+/// names. Each slot is one lookup in the store's slot index, so a sweep costs what changed, not what the area holds.
 pub(super) fn sweep(history: &mut dyn History, backend: &mut dyn CopyBackend, lane: &Lane) -> Result<Found> {
     let mut found = Found::default();
     for item in backend.unsettled(&lane.place)? {
         let names = names_of(history, lane, &item)?;
         let named: Vec<&Binding> = names.retired.iter().chain(&names.pending).collect();
         match area::disposition(item.entry, naming(backend, &item, &named)?) {
-            Disposition::RemoveBuild => {
+            Disposition::Abandoned => {
                 if let AreaEntry::Slot { generation, .. } = item.entry {
-                    backend.remove_build(&lane.place, generation, &item.binding)?;
+                    // A build a power cut could still undo is made durable before a record names it.
+                    backend.fence(&lane.place)?;
+                    let empty = history.trees_mut().empty_tree()?;
+                    let build = Gen { id: generation, binding: item.binding.clone(), seen: empty };
+                    let copy = lane.id;
+                    transact::save(history, |c| c.lanes.put_retired(c.nodes, copy, &abandoned(&build)))?;
                 }
-                continue;
             }
             Disposition::Foreign => {
                 if !history.head()?.lanes.is_foreign(history.nodes(), lane.id, &item.binding)? {

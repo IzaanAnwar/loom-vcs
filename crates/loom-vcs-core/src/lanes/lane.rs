@@ -84,8 +84,9 @@ pub struct Retired {
     /// The slot it is in: the slot of the generation that replaced it at the name, or its own after an archive or a
     /// publish that did not happen.
     pub slot: GenId,
-    /// The change the copy followed when this generation retired; late writes into it are carried there.
-    pub change: ChangeId,
+    /// The change the copy followed when this generation retired; late writes into it are carried there. `None` for a
+    /// build that was never published: what is written into it is saved to a backup, never into a change.
+    pub change: Option<ChangeId>,
     /// How far a prune got. From `Removing` on, an absent file is never read as a deletion.
     pub prune: PruneState,
     /// The tree read at the last capture: later captures record only what was added or changed since.

@@ -54,21 +54,22 @@ impl Change<'_> {
     }
 
     /// Saves a capture of the followed change, by what the change resolves to at this change's head: never against an
-    /// earlier look, which another writer may have made stale.
+    /// earlier look, which another writer may have made stale. With no change followed, as for a build never
+    /// published, the capture goes to a backup.
     pub fn keep(&mut self, base: &TreeId, captured: &TreeId) -> Result<Saved> {
-        let Some((change, tree)) = &self.followed else { return Err(Error::Refused("no change is followed".into())) };
-        let kept = match tree {
-            ChangeTree::One(_) => Saved::Carried,
-            ChangeTree::Gone => Saved::BackedUp,
-            ChangeTree::Divergent => Saved::Frozen,
+        let (change, kept) = match &self.followed {
+            None => (None, Saved::BackedUp),
+            Some((change, ChangeTree::One(_))) => (Some(change), Saved::Carried),
+            Some((_, ChangeTree::Gone)) => (None, Saved::BackedUp),
+            Some((_, ChangeTree::Divergent)) => (None, Saved::Frozen),
         };
         if base != captured {
-            match kept {
-                Saved::Carried => {
+            match change {
+                Some(change) => {
                     let (change, base, captured) = (change.clone(), base.clone(), captured.clone());
                     self.carries.push(Carry { change, base, captured });
                 }
-                Saved::BackedUp | Saved::Frozen => self.backups.push(captured.clone()),
+                None => self.backups.push(captured.clone()),
             }
         }
         Ok(kept)

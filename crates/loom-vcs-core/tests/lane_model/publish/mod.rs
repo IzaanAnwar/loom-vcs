@@ -4,13 +4,14 @@
 //!
 //! Properties:
 //! - `honest`: a live generation at the name holds what its lane says it holds, unless the writer changed it (I2).
-//! - `foreign kept`: nothing loom did not make is ever removed (I7).
+//! - `foreign kept`: nothing loom did not make is ever removed, or recorded as a build of loom's that a prune would free
+//!   (I7).
 //! - `no leak`: once the process is done, every generation in loom's area is in a slot the lane names, so it will be
 //!   freed.
 //! - `retired in place`: once the process is done, every retired generation is in the slot its entry records.
+//! - `one role`: no generation the lane has live, or is publishing, is also retired, where a prune would free it.
 //! - examples the checker must find, so the properties are not met by never reaching the cases: a fault the copy
 //!   recovers from, and an obstruction.
-//! - `no write lost`: no generation holding bytes loom has not captured is ever removed (I9).
 //! - `settles`: once the process is done, the copy is live at its name with the change's tree, or archived, or
 //!   obstructed only by what the outside world did; every foreign entry is where its maker put it; and every byte
 //!   written into a generation is captured or in a generation the lane names, where a later capture finds it (L1, I7).
@@ -42,10 +43,12 @@ pub enum Weakening {
     NoFlushBeforeObserve,
     /// A publish finishes without checking by identity what the act did.
     NoIdentityCheck,
-    /// Area cleanup may remove a build that a pending record names.
+    /// Area cleanup may record a build that a pending record names as abandoned.
     NoNamedBuildRule,
     /// Area cleanup takes any slot for one of loom's builds, without the build log.
     NoBuildLog,
+    /// Area cleanup records an abandoned build without first making it durable.
+    NoAbandonFence,
     /// The pending record is written without checking that the change still resolves to the built tree.
     NoTargetCheck,
 }
@@ -110,7 +113,7 @@ impl Model for PublishModel {
             ),
         };
         let retired: BTreeMap<Num, RetiredAt> = match self.scenario {
-            Scenario::Archive => [(1, RetiredAt { seen: 0, slot: 2 })].into(),
+            Scenario::Archive => [(1, RetiredAt { seen: 0, slot: 2, carry: true })].into(),
             Scenario::Create | Scenario::Update => BTreeMap::new(),
         };
         let content = live.iter().map(|(g, _)| *g).chain(retired.keys().copied()).map(|g| (g, original)).collect();
@@ -138,7 +141,6 @@ impl Model for PublishModel {
             plants_left: self.plants,
             moves_left: self.moves,
             asked: None,
-            bytes_lost: false,
             chained: false,
             foreign_home: BTreeMap::new(),
             foreign_removed: false,
@@ -210,10 +212,10 @@ impl Model for PublishModel {
         vec![
             Property::always("honest", |_, w: &World| honest(w)),
             Property::always("foreign kept", |_, w: &World| !w.foreign_removed),
-            Property::always("no write lost", |_, w: &World| !w.bytes_lost),
             Property::always("settles", |_, w: &World| !is_done(w) || settled(w)),
             Property::always("no leak", |_, w: &World| !is_done(w) || !leaks(w)),
             Property::always("retired in place", |_, w: &World| !is_done(w) || retired_in_place(w)),
+            Property::always("one role", |_, w: &World| one_role(w)),
             Property::sometimes("recovers from a fault", |_, w: &World| {
                 w.faults_left == 0 && is_done(w) && settled(w) && w.lane.obstruction.is_none()
             }),
@@ -285,6 +287,13 @@ fn leaks(w: &World) -> bool {
         (Place::Slot(n), Entry::Gen(g)) => !named.get(&n).is_some_and(|gens| gens.contains(&g)),
         (Place::Name | Place::Away(_), _) | (_, Entry::Foreign(_)) => false,
     })
+}
+
+/// Whether no generation the lane has live, or is publishing, is also retired, where a prune would free it.
+fn one_role(w: &World) -> bool {
+    let lane = &w.lane;
+    let pending = lane.pending.iter().flat_map(|p| p.next.iter().chain(&p.prior));
+    !lane.live.iter().chain(pending).any(|(g, _)| lane.retired.contains_key(g))
 }
 
 /// Whether every retired generation is in the slot its entry records, where a prune looks for it.

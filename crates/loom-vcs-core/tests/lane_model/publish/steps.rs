@@ -90,10 +90,14 @@ fn cleanup(w: &mut World, weak: Weakening) -> Option<Step> {
             Some(_) => Naming::NamedOther,
         };
         match area::disposition(AreaEntry::Slot { generation: GenId(n.into()), logged }, naming) {
-            Disposition::RemoveBuild => {
+            Disposition::Abandoned => {
+                // Recorded as loom's own, a foreign entry would be freed by the next prune.
                 w.foreign_removed |= matches!(entry, Entry::Foreign(_));
-                w.bytes_lost |= w.content.get(&n).is_some_and(|c| c.written);
-                w.names.remove(place);
+                // A build a power cut could still undo is made durable before a record names it.
+                if weak != Weakening::NoAbandonFence {
+                    w.names.commit();
+                }
+                abandon(w, n);
             }
             Disposition::Foreign => {
                 w.lane.foreign_found.insert(place);
@@ -243,7 +247,7 @@ fn write_pending(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
     let built = (p.building, w.content.get(&p.building).map_or(w.lane.tree, |c| c.value));
     let moved = p.kind != PendingKind::Archive && built.1 != w.lane.tree;
     if moved && weak != Weakening::NoTargetCheck {
-        w.names.remove(Place::Slot(p.building));
+        abandon(w, p.building);
         let process = w.process.as_mut().expect("running");
         process.rebuilds += 1;
         process.build_attempts = 0;
@@ -276,7 +280,7 @@ fn finish(w: &mut World, p: &Process) -> Option<Step> {
     let pending = w.lane.pending.take().expect("pending");
     w.lane.obstruction = p.finish_with;
     if let Some((g, seen)) = pending.prior {
-        w.lane.retired.insert(g, RetiredAt { seen, slot: pending.slot });
+        w.lane.retired.insert(g, RetiredAt { seen, slot: pending.slot, carry: true });
     }
     match pending.kind {
         PendingKind::Create => {
@@ -312,6 +316,7 @@ fn capture_retired(w: &mut World) -> bool {
         .lane
         .retired
         .iter()
+        .filter(|(_, r)| r.carry)
         .filter_map(|(g, r)| w.content.get(g).filter(|c| c.value != r.seen).map(|c| (*g, *r, c.value)))
         .collect();
     for (g, retired, value) in &changed {
@@ -322,10 +327,16 @@ fn capture_retired(w: &mut World) -> bool {
     !changed.is_empty()
 }
 
+/// Records a build in its own slot that no lane names as abandoned: a prune saves it to a backup, then frees it.
+fn abandon(w: &mut World, n: Num) {
+    let seen = w.content.get(&n).map_or(0, |c| c.value);
+    w.lane.retired.insert(n, RetiredAt { seen, slot: n, carry: false });
+}
+
 fn retire_next(w: &mut World, p: &Process) -> Option<Step> {
     let pending = w.lane.pending.take().expect("pending");
     if let Some((g, seen)) = pending.next {
-        w.lane.retired.insert(g, RetiredAt { seen, slot: pending.slot });
+        w.lane.retired.insert(g, RetiredAt { seen, slot: pending.slot, carry: true });
     }
     w.lane.obstruction = p.finish_with;
     None
