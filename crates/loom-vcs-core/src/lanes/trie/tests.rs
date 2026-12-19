@@ -92,9 +92,26 @@ fn a_change_writes_bytes_that_grow_with_the_log_of_the_map() {
 #[test]
 fn a_corrupt_branch_is_refused_not_followed() {
     let mut store = MemoryNodes::default();
-    let tiny = Node::Branch { count: 3, children: vec![(0, NodeId([0; 32]))] }.encode();
+    let tiny = Node::Branch { count: 3, children: vec![(0, NodeId([0; 32]))] }.encode().unwrap();
     let id = store.put(tiny).unwrap();
     assert!(get(&store, Some(id), b"k").is_err());
+}
+
+#[test]
+fn a_branch_without_children_is_refused() {
+    let mut store = MemoryNodes::default();
+    let hollow = Node::Branch { count: 20, children: vec![] }.encode().unwrap();
+    let id = store.put(hollow).unwrap();
+    assert!(len(&store, Some(id)).is_err(), "its count would disagree with its entries");
+    assert!(entries(&store, Some(id)).is_err());
+}
+
+#[test]
+fn a_value_over_the_field_limit_is_refused_and_nothing_is_stored() {
+    let mut store = MemoryNodes::default();
+    let one_byte_over_a_field = vec![0; (1 << 16) + 1];
+    assert!(insert(&mut store, None, b"k", &one_byte_over_a_field).is_err());
+    assert!(store.is_empty());
 }
 
 #[test]

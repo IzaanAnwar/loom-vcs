@@ -15,7 +15,7 @@ use crate::{Error, Result};
 /// The lane format this loom writes and reads.
 pub const LANE_FORMAT: u8 = 1;
 
-pub fn encode_lane(lane: &Lane) -> Vec<u8> {
+pub fn encode_lane(lane: &Lane) -> Result<Vec<u8>> {
     let mut w = header();
     w.u64(lane.id.0).bytes(lane.name_key.as_str().as_bytes());
     put_binding(&mut w, &lane.place);
@@ -56,7 +56,7 @@ pub fn decode_lane(bytes: &[u8]) -> Result<Lane> {
     Ok(Lane { id, name_key, place, state, change, live, pending })
 }
 
-pub fn encode_retired(retired: &Retired) -> Vec<u8> {
+pub fn encode_retired(retired: &Retired) -> Result<Vec<u8>> {
     let mut w = header();
     put_gen(&mut w, &retired.generation);
     w.u64(retired.slot.0);
@@ -81,7 +81,7 @@ pub fn decode_retired(bytes: &[u8]) -> Result<Retired> {
     Ok(Retired { generation, slot, change, boot, unlinking, last_capture })
 }
 
-pub fn encode_binding(binding: &Binding) -> Vec<u8> {
+pub fn encode_binding(binding: &Binding) -> Result<Vec<u8>> {
     let mut w = header();
     put_binding(&mut w, binding);
     w.finish()

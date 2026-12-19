@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use super::trees::root_of;
+use super::trees::{blob, root_of};
 use crate::lanes::history::{Carry, ChangeTree, Edit, FileBytes, Head, History, Published, PublisherLock, Trees};
 use crate::lanes::ids::{ChangeId, OpId, TreeId};
 use crate::lanes::lane_store::LaneRoot;
@@ -173,9 +173,11 @@ impl Drop for MemoryPublisherLock {
 /// one file, so nothing is lost.
 fn merge(nodes: &mut MemoryNodes, head: &TreeId, base: &TreeId, captured: &TreeId) -> Result<TreeId> {
     let changes = trie::diff(nodes, root_of(base)?, root_of(captured)?)?;
+    let file = |id: Option<Box<[u8]>>| id.map(|id| blob(nodes, &id)).transpose();
     let mut edits: Vec<(String, Option<FileBytes>)> = vec![];
     for (path, before, after) in changes {
         let path = String::from_utf8(path.into_vec()).map_err(|_| Error::Refused("a path is not UTF-8".into()))?;
+        let (before, after) = (file(before)?, file(after)?);
         let ours = nodes.file(head, &path)?;
         if ours == before {
             edits.push((path, after));

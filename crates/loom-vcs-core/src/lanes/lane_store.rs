@@ -60,7 +60,7 @@ impl LaneRoot {
             }
             self.names = Some(trie::insert(nodes, self.names, key, &lane.id.0.to_be_bytes())?);
         }
-        self.lanes = Some(trie::insert(nodes, self.lanes, &lane.id.0.to_be_bytes(), &codec::encode_lane(lane))?);
+        self.lanes = Some(trie::insert(nodes, self.lanes, &lane.id.0.to_be_bytes(), &codec::encode_lane(lane)?)?);
         Ok(())
     }
 
@@ -78,7 +78,7 @@ impl LaneRoot {
     }
 
     pub fn put_retired(&mut self, nodes: &mut dyn NodeStore, copy: CopyId, retired: &Retired) -> Result<()> {
-        let value = codec::encode_retired(retired);
+        let value = codec::encode_retired(retired)?;
         self.retired = set_nested(nodes, self.retired, copy, &retired.generation.id.0.to_be_bytes(), Some(&value))?;
         Ok(())
     }
@@ -97,11 +97,11 @@ impl LaneRoot {
 
     pub fn add_foreign(&mut self, nodes: &mut dyn NodeStore, copy: CopyId, entry: &Binding) -> Result<()> {
         let key = self.allocate().to_be_bytes();
-        self.foreign = set_nested(nodes, self.foreign, copy, &key, Some(&codec::encode_binding(entry)))?;
+        self.foreign = set_nested(nodes, self.foreign, copy, &key, Some(&codec::encode_binding(entry)?))?;
         Ok(())
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let mut w = Writer::default();
         w.u8(codec::LANE_FORMAT);
         for root in [self.lanes, self.names, self.retired, self.foreign] {

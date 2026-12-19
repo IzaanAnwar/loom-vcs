@@ -108,7 +108,7 @@ fn the_root_reads_back_as_written() {
     root.put_lane(&mut nodes, &lane(1, "a", LaneState::Active)).unwrap();
     root.put_retired(&mut nodes, CopyId(1), &retired(1)).unwrap();
     root.allocate();
-    assert_eq!(LaneRoot::decode(&root.encode()).unwrap(), root);
+    assert_eq!(LaneRoot::decode(&root.encode().unwrap()).unwrap(), root);
 }
 
 /// A save rewrites its own lane's path and nothing else: other lanes and every copy's retired generations are in

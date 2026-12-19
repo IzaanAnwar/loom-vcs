@@ -27,7 +27,8 @@ const LEAF: u8 = 1;
 const BRANCH: u8 = 2;
 
 impl Node {
-    pub fn encode(&self) -> Vec<u8> {
+    /// The node's bytes, or a refusal if a key or value is longer than a field may be.
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let mut w = Writer::default();
         match self {
             Node::Leaf(entries) => {
@@ -60,6 +61,9 @@ impl Node {
                 }
                 if count <= BUCKET as u64 {
                     return Err(r.corrupt(&format!("a branch of only {count} entries")));
+                }
+                if children.is_empty() || count < children.len() as u64 {
+                    return Err(r.corrupt(&format!("a branch of {count} entries under {} children", children.len())));
                 }
                 Node::Branch { count, children }
             }
