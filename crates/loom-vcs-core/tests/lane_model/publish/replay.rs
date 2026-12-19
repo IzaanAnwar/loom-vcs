@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use loom_vcs_core::lanes::engine::{Op as EngineOp, Paused, Report, Step as EngineStep};
 use loom_vcs_core::lanes::history::FileBytes;
 use loom_vcs_core::lanes::ids::{CopyId, GenId};
-use loom_vcs_core::lanes::lane::{self, Binding, Gen, Lane as EngineLane};
+use loom_vcs_core::lanes::lane::{self, Binding, Gen, Lane as EngineLane, PendingKind};
 use loom_vcs_core::lanes::memory::{Act, AreaView, During};
 
 use super::world::{LaneState, Op, Process, Step, World};
@@ -62,6 +62,9 @@ struct Replay {
     foreign: HashMap<Binding, Num>,
     /// Saves to the change made while the engine is inside its build, which reads the change only before.
     moves: Vec<u8>,
+    /// Acts of the outside world the memory backend does only once the engine makes its next build: until then the
+    /// model's area is ahead of the engine's.
+    deferred: bool,
 }
 
 impl Replay {
@@ -87,6 +90,7 @@ impl Replay {
             gens: HashMap::new(),
             foreign: HashMap::new(),
             moves: vec![],
+            deferred: false,
         };
         // The model's first generations: the live one is the last made.
         let retired = replay.store.retired(copy);
@@ -120,6 +124,7 @@ impl Replay {
                     None => outside.write(&generation, FILE, Some(&bytes)).unwrap(),
                     Some((during, skip)) => {
                         let act = Act::Write { generation, path: FILE.into(), bytes: Some(bytes.into()) };
+                        self.deferred = true;
                         outside.during_later(during, skip, act);
                     }
                 }
@@ -128,6 +133,7 @@ impl Replay {
                 None => outside.take_name(&self.place, &[(THEIRS, b"theirs")]).unwrap(),
                 Some((during, skip)) => {
                     let act = Act::TakeName { place: self.place.clone(), files: theirs() };
+                    self.deferred = true;
                     outside.during_later(during, skip, act);
                 }
             },
@@ -136,6 +142,7 @@ impl Replay {
                 // A number the engine has not reached: the slot of a build it makes now or later.
                 None => {
                     let act = Act::PlantBuilding { place: self.place.clone(), files: theirs() };
+                    self.deferred = true;
                     outside.during_later(During::Allocate, attempt_of(before, n), act);
                 }
             },
@@ -143,6 +150,7 @@ impl Replay {
                 (Some(slot), None) => outside.replace_slot(&self.place, *slot, &[(THEIRS, b"theirs")]).unwrap(),
                 (None, Some((During::Occupy, skip))) => {
                     let act = Act::ReplaceBuilding { place: self.place.clone(), files: theirs() };
+                    self.deferred = true;
                     outside.during_later(During::Occupy, skip, act);
                 }
                 other => panic!("no replace of {n} at {other:?}"),
@@ -166,6 +174,12 @@ impl Replay {
         assert_eq!(run.at(), engine_step(at), "the model runs {at:?}");
         let report = run.step().unwrap();
         let paused = run.pause();
+        if let (Some(slot), Some(p)) = (paused.archive_slot(), &after.process)
+            && at == Step::Save
+            && p.kind == PendingKind::Archive
+        {
+            self.learn(p.building, slot, None);
+        }
         match (report, &after.process) {
             (None, Some(process)) => {
                 assert_eq!(paused.at(), engine_step(process.at), "after {at:?}");
@@ -178,6 +192,8 @@ impl Replay {
             for tree in std::mem::take(&mut self.moves) {
                 self.store.move_change(&[(FILE, &tree.to_string())]);
             }
+            assert_eq!(self.store.outside.scheduled(), 0, "after {at:?}, acts the engine's build never reached");
+            self.deferred = false;
         }
     }
 
@@ -190,7 +206,9 @@ impl Replay {
         let lane = self.store.lane(self.copy);
         let retired = self.store.retired(self.copy);
         let view = self.store.outside.area_view(&self.place).unwrap();
-        self.match_new(model, &lane, &view);
+        if !self.deferred {
+            self.match_new(model, &lane, &view);
+        }
 
         let ours = |numbers: &BTreeMap<Num, GenId>, n: Num| *numbers.get(&n).unwrap_or_else(|| panic!("{at}: {n}?"));
         let state = match model.lane.state {
@@ -221,6 +239,9 @@ impl Replay {
             retired.iter().map(|r| (r.generation.id, r.slot, r.change.is_some())).collect();
         assert_eq!(engine_retired, model_retired, "{at}: retired");
 
+        if self.deferred {
+            return;
+        }
         assert_eq!(self.entry(view.name.as_ref(), at), model.names.at(Place::Name), "{at}: the name");
         let back: BTreeMap<GenId, Num> = self.numbers.iter().map(|(n, id)| (*id, *n)).collect();
         for (slot, binding) in &view.slots {
@@ -280,6 +301,11 @@ impl Replay {
             .collect();
         let engine_new: Vec<(&GenId, &Binding)> =
             view.slots.iter().filter(|(id, b)| !known.contains(id) && !self.gens.contains_key(*b)).collect();
+        assert_eq!(
+            model_new.len(),
+            engine_new.len(),
+            "entries in slots not yet numbered: {model_new:?}, {engine_new:?}"
+        );
         for ((n, f), (id, binding)) in model_new.into_iter().zip(engine_new) {
             self.learn(n, *id, None);
             self.foreign.insert(binding.clone(), f);
@@ -339,7 +365,8 @@ fn attempt_of(w: &World, n: Num) -> u32 {
         Some(p) if p.at == Step::LogBuild => (w.next_number, p.build_attempts),
         _ => (w.next_number, 0),
     };
-    u32::from(n - first) + u32::try_from(attempt).expect("a few attempts")
+    let ahead = n.checked_sub(first).unwrap_or_else(|| panic!("{n} was handed out before {first}, and is not known"));
+    u32::from(ahead) + u32::try_from(attempt).expect("a few attempts")
 }
 
 fn engine_step(step: Step) -> EngineStep {

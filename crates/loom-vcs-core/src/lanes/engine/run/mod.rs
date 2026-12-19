@@ -68,6 +68,11 @@ impl Paused {
     pub fn at(&self) -> Step {
         self.at
     }
+
+    /// The fresh slot an archive moves the copy into, once its save allocated one.
+    pub fn archive_slot(&self) -> Option<GenId> {
+        self.archive_slot
+    }
 }
 
 impl<'a> Run<'a> {

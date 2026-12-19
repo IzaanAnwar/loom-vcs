@@ -14,11 +14,13 @@ mod prune;
 #[path = "lane_model/publish/mod.rs"]
 mod publish;
 
-use stateright::{Checker, Expectation, Model as _};
+use std::collections::BTreeSet;
+
+use stateright::{Checker, Expectation, HasDiscoveries, Model as _, Path};
 
 use self::progress::ProgressModel;
 use self::prune::{PruneModel, Scenario as PruneScenario, Weakening as PruneWeakening};
-use self::publish::{PublishModel, Scenario, Weakening};
+use self::publish::{Action, PublishModel, Scenario, Weakening, World};
 
 const SCENARIOS: [Scenario; 3] = [Scenario::Create, Scenario::Update, Scenario::Archive];
 /// Kills and power cuts per run. Two cover a cut during the recovery of an earlier cut.
@@ -37,12 +39,26 @@ const FULL: PublishModel = PublishModel {
     cuts: true,
 };
 
-fn publish(scenario: Scenario, weakening: Weakening) -> impl Checker<PublishModel> {
-    check(PublishModel { scenario, weakening, ..FULL })
+fn check(model: PublishModel) -> impl Checker<PublishModel> {
+    measured(&format!("{model:?}"), || model.checker().threads(2).spawn_bfs().join())
 }
 
-fn check(model: PublishModel) -> impl Checker<PublishModel> {
-    model.checker().threads(2).spawn_bfs().join()
+/// A path to `property`'s discovery in `model`: the search stops at the first, so a property a removed guard breaks
+/// early costs that much, not the whole state space.
+fn path_to(model: PublishModel, property: &'static str) -> Path<World, Action> {
+    let found = measured(&format!("{model:?} until {property:?}"), || {
+        let until = HasDiscoveries::AnyOf(BTreeSet::from([property]));
+        model.checker().finish_when(until).threads(2).spawn_bfs().join()
+    });
+    found.discovery(property).unwrap_or_else(|| panic!("{property:?} not reached in {model:?}"))
+}
+
+/// Runs a checker and prints how many states it explored and how long that took, the measure its bounds are set by.
+fn measured<M: stateright::Model, C: Checker<M>>(name: &str, run: impl FnOnce() -> C) -> C {
+    let started = std::time::Instant::now();
+    let checker = run();
+    println!("{name}: {} states in {:.1?}", checker.unique_state_count(), started.elapsed());
+    checker
 }
 
 /// Every safety property of `model` holds, and the checker reached each of `examples`.
@@ -122,8 +138,7 @@ fn each_publish_guard_removed_gives_a_counterexample() {
         (Weakening::NoTargetCheck, Scenario::Create, "settles"),
     ];
     for (weakening, scenario, property) in cases {
-        let checker = publish(scenario, weakening);
-        assert!(checker.discovery(property).is_some(), "{weakening:?} in {scenario:?} kept {property:?}");
+        path_to(PublishModel { scenario, weakening, ..FULL }, property);
     }
 }
 
@@ -147,8 +162,7 @@ fn the_engine_follows_the_model_on_each_example() {
         (PublishModel { scenario: Scenario::Create, faults: 1, plants: 1, ..quiet }, "recovers from a fault"),
     ];
     for (model, example) in cases {
-        let path = check(model).discovery(example).unwrap_or_else(|| panic!("{example:?} not reached in {model:?}"));
-        publish::replay(model.scenario, path.into_vec());
+        publish::replay(model.scenario, path_to(model, example).into_vec());
     }
 }
 
@@ -165,8 +179,8 @@ fn the_engine_does_not_follow_a_counterexample_of_a_removed_guard() {
     ];
     for (weakening, scenario, property) in cases {
         let model = PublishModel { scenario, weakening, cuts: false, ..FULL };
-        let path = check(model).discovery(property).unwrap_or_else(|| panic!("{weakening:?} kept {property:?}"));
-        let replayed = std::panic::catch_unwind(|| publish::replay(scenario, path.into_vec()));
+        let path = path_to(model, property).into_vec();
+        let replayed = std::panic::catch_unwind(|| publish::replay(scenario, path));
         assert!(replayed.is_err(), "the engine followed {weakening:?} to break {property:?}");
     }
 }
@@ -182,7 +196,16 @@ const PRUNE_SCENARIOS: [PruneScenario; 4] =
     [PruneScenario::Names, PruneScenario::Writes, PruneScenario::Cut, PruneScenario::Unreadable];
 
 fn prune(scenario: PruneScenario, weakening: PruneWeakening) -> impl Checker<PruneModel> {
-    PruneModel { scenario, weakening }.checker().threads(2).spawn_bfs().join()
+    let model = PruneModel { scenario, weakening };
+    measured(&format!("{model:?}"), || model.checker().threads(2).spawn_bfs().join())
+}
+
+fn prune_until(scenario: PruneScenario, weakening: PruneWeakening, property: &'static str) -> impl Checker<PruneModel> {
+    let model = PruneModel { scenario, weakening };
+    measured(&format!("{model:?} until {property:?}"), || {
+        let until = HasDiscoveries::AnyOf(BTreeSet::from([property]));
+        model.checker().finish_when(until).threads(2).spawn_bfs().join()
+    })
 }
 
 #[test]
@@ -210,7 +233,7 @@ fn each_prune_guard_removed_gives_a_counterexample() {
         (PruneWeakening::NoLaneSaveCheck, Writes, "no false deletion"),
     ];
     for (weakening, scenario, property) in cases {
-        let checker = prune(scenario, weakening);
+        let checker = prune_until(scenario, weakening, property);
         assert!(checker.discovery(property).is_some(), "{weakening:?} in {scenario:?} kept {property:?}");
     }
 }

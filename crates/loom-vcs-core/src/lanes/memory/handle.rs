@@ -124,6 +124,11 @@ impl Outside {
         self.state.borrow_mut().during(during, skip, act);
     }
 
+    /// How many scheduled acts have not happened yet.
+    pub fn scheduled(&self) -> usize {
+        self.state.borrow().scheduled.len()
+    }
+
     /// What a copy's area holds now.
     pub fn area_view(&self, place: &Binding) -> Result<AreaView> {
         self.state.borrow().area_view(place)
