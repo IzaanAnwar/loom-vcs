@@ -7,7 +7,7 @@ use loom_vcs_core::lanes::decide::Obstruction;
 use loom_vcs_core::lanes::decide::area::AreaEntry;
 use loom_vcs_core::lanes::decide::prune::{Left, Location, State as PruneState};
 use loom_vcs_core::lanes::engine::{
-    ArchiveOutcome, CloseTarget, Disposition, GenerationReport, Kept, Op, PruneOptions, PruneReport, Step, close,
+    ArchiveOutcome, CloseTarget, Disposition, GenerationReport, Kept, Op, PruneOptions, PruneReport, Step, Why, close,
     close_target, costs, prune,
 };
 use loom_vcs_core::lanes::history::History;
@@ -238,7 +238,8 @@ fn ignored_files_are_backed_up_and_caches_are_not_read() {
     assert_eq!(store.change_file("build/keep.txt").as_deref(), Some("late"), "a tracked file is never a cache's");
     assert_eq!(store.change_file("notes/late.txt"), None, "ignored files never enter the change");
     let trees = store.history.trees();
-    let in_backup = |path| report.backups.iter().any(|t| trees.file(t, path).unwrap().is_some());
+    let in_backup =
+        |path| report.backups.iter().any(|b| b.why == Why::Ignored && trees.file(&b.tree, path).unwrap().is_some());
     assert!(in_backup("notes/late.txt"), "the ignored file is backed up before its generation is removed");
     assert!(!in_backup("build/out.o"), "caches are rebuilt by their tools, not saved");
 }
@@ -374,7 +375,11 @@ fn an_abandoned_build_is_backed_up_then_freed_and_never_reaches_the_change() {
     store.outside.write(&binding, "stray.txt", Some(b"stray")).unwrap();
 
     store.move_change(&[("a.txt", "3")]);
-    store.lanes().update(copy).unwrap();
+    let update = store.lanes().update(copy).unwrap();
+    let never_published = update.backups.iter().filter(|b| b.why == Why::NeverPublished);
+    let trees = store.history.trees();
+    let saved = never_published.filter(|b| trees.file(&b.tree, "stray.txt").unwrap().is_some()).count();
+    assert_eq!(saved, 1, "the update that recorded it saved its write: {update:?}");
     let abandoned = store.retired(copy).into_iter().find(|r| r.generation.id == number).expect("recorded");
     assert_eq!((abandoned.change, abandoned.slot), (None, number));
 

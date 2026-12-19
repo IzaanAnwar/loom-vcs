@@ -41,6 +41,29 @@ pub struct Report {
     /// Where the copy stands against its change at the operation's last look; `None` once it is archived or not made
     /// yet.
     pub behind: Option<Behind>,
+    /// The backups this operation saved, each with why.
+    pub backups: Vec<Backup>,
+}
+
+/// A tree kept whole in the history, because no change could take it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Backup {
+    pub tree: TreeId,
+    pub why: Why,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// An entry loom did not make, found in the copy's area.
+    Foreign,
+    /// Ignored files of a generation a prune frees, which never enter a change.
+    Ignored,
+    /// A capture whose change has no visible commit.
+    ChangeGone,
+    /// A capture whose change has several visible commits; it is carried once a person picks one.
+    ChangeDivergent,
+    /// What was written into a build that was never published.
+    NeverPublished,
 }
 
 /// Writes that land in the generation an update retires, during its publish, are carried into the change and

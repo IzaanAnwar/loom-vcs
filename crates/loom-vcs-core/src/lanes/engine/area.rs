@@ -4,7 +4,7 @@
 //! reported on every sweep and never touched. Every path is judged by identity, never by its name alone.
 
 use super::run::abandoned;
-use super::{lane_at, transact};
+use super::{Backup, Why, lane_at, transact};
 use crate::Result;
 use crate::lanes::backend::{AreaItem, CopyBackend};
 use crate::lanes::decide::area::{self, AreaEntry, Disposition, Naming};
@@ -119,7 +119,7 @@ fn record(
     let (added, _) = transact::save(history, |c| {
         let added = c.lanes.add_foreign(c.nodes, copy, entry)?;
         if added {
-            c.backups.push(backup.clone());
+            c.backups.push(Backup { tree: backup.clone(), why: Why::Foreign });
         }
         Ok(added)
     })?;

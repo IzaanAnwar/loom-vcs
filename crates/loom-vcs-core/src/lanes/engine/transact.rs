@@ -2,6 +2,7 @@
 //! another writer published first. After three lost compares the publisher lock is taken, so a busy store cannot
 //! starve a save.
 
+use super::{Backup, Why};
 use crate::lanes::decide::publish::LOST_BEFORE_LOCK;
 use crate::lanes::history::{Carry, ChangeTree, Edit, Head, History, Published};
 use crate::lanes::ids::{ChangeId, CopyId, TreeId};
@@ -15,7 +16,7 @@ pub(super) struct Change<'a> {
     pub lanes: &'a mut LaneRoot,
     pub nodes: &'a mut dyn NodeStore,
     pub carries: Vec<Carry>,
-    pub backups: Vec<TreeId>,
+    pub backups: Vec<Backup>,
     /// The followed change and what it resolves to at the head this change applies to.
     followed: Option<(ChangeId, ChangeTree)>,
 }
@@ -57,19 +58,19 @@ impl Change<'_> {
     /// earlier look, which another writer may have made stale. With no change followed, as for a build never
     /// published, the capture goes to a backup.
     pub fn keep(&mut self, base: &TreeId, captured: &TreeId) -> Result<Saved> {
-        let (change, kept) = match &self.followed {
-            None => (None, Saved::BackedUp),
-            Some((change, ChangeTree::One(_))) => (Some(change), Saved::Carried),
-            Some((_, ChangeTree::Gone)) => (None, Saved::BackedUp),
-            Some((_, ChangeTree::Divergent)) => (None, Saved::Frozen),
+        let (kept, into) = match &self.followed {
+            None => (Saved::BackedUp, Err(Why::NeverPublished)),
+            Some((change, ChangeTree::One(_))) => (Saved::Carried, Ok(change)),
+            Some((_, ChangeTree::Gone)) => (Saved::BackedUp, Err(Why::ChangeGone)),
+            Some((_, ChangeTree::Divergent)) => (Saved::Frozen, Err(Why::ChangeDivergent)),
         };
         if base != captured {
-            match change {
-                Some(change) => {
+            match into {
+                Ok(change) => {
                     let (change, base, captured) = (change.clone(), base.clone(), captured.clone());
                     self.carries.push(Carry { change, base, captured });
                 }
-                None => self.backups.push(captured.clone()),
+                Err(why) => self.backups.push(Backup { tree: captured.clone(), why }),
             }
         }
         Ok(kept)
@@ -105,6 +106,7 @@ pub(super) fn save_following<T>(
         if lanes == head.lanes && carries.is_empty() && backups.is_empty() {
             return Ok((value, head));
         }
+        let backups = backups.into_iter().map(|backup| backup.tree).collect();
         match history.publish(&head, Edit { lanes, carries, backups })? {
             Published::Done(head) => return Ok((value, *head)),
             Published::Moved if lock.is_some() => {

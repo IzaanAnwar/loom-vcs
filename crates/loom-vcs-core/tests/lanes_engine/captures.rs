@@ -1,7 +1,7 @@
 //! Captures reach the change they belong to: through divergence, and from retired generations at every operation.
 
 use loom_vcs_core::lanes::decide::Obstruction;
-use loom_vcs_core::lanes::engine::{self, Disposition, Kept, Op, PruneOptions, Step};
+use loom_vcs_core::lanes::engine::{self, Disposition, Kept, Op, PruneOptions, Step, Why};
 use loom_vcs_core::lanes::history::{ChangeTree, History};
 
 use super::fixture::{Store, run_to};
@@ -93,7 +93,9 @@ fn a_generation_is_kept_while_its_change_is_divergent_and_freed_once_it_resolves
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].0, Disposition::Kept(Kept::ChangeDivergent));
     let trees = store.history.trees();
-    assert!(kept[0].1.iter().any(|t| trees.file(t, "late.txt").unwrap().is_some()), "the capture is backed up");
+    let backed_up =
+        kept[0].1.iter().any(|b| b.why == Why::ChangeDivergent && trees.file(&b.tree, "late.txt").unwrap().is_some());
+    assert!(backed_up, "the capture is backed up, and says why: {:?}", kept[0].1);
     assert_eq!(store.read_generation(&old, "late.txt").as_deref(), Some("late"));
 
     store.history.set_change(&change, resolved);

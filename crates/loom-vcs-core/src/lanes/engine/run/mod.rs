@@ -8,7 +8,7 @@ pub(super) use self::publishing::abandoned;
 
 use super::area;
 use super::transact::{self, Change};
-use super::{Behind, Chain, Op, Report, lane_at, wanted_tree};
+use super::{Backup, Behind, Chain, Op, Report, Why, lane_at, wanted_tree};
 use crate::lanes::backend::{CopyBackend, CopyLock};
 use crate::lanes::decide::recovery::{self, Recovery};
 use crate::lanes::decide::{Obstruction, publish};
@@ -181,6 +181,9 @@ impl<'a> Run<'a> {
     /// Sweeps the copy's area and reports what it found that loom did not make.
     fn sweep(&mut self) -> Result<()> {
         for found in area::sweep(self.history, self.backend, self.copy)? {
+            if let Some(tree) = &found.backup {
+                self.report.backups.push(Backup { tree: tree.clone(), why: Why::Foreign });
+            }
             if !self.report.found.iter().any(|f| f.binding == found.binding) {
                 self.report.found.push(found);
             }

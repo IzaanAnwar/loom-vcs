@@ -16,11 +16,11 @@ mod scale;
 
 use loom_vcs_core::Error;
 use loom_vcs_core::lanes::decide::Obstruction;
-use loom_vcs_core::lanes::engine::{Behind, Chain, Op, Step};
+use loom_vcs_core::lanes::engine::{Behind, Chain, Op, Step, Why};
 use loom_vcs_core::lanes::history::{ChangeTree, History};
 use loom_vcs_core::lanes::lane::LaneState;
 
-use self::fixture::{Store, run_to};
+use self::fixture::{Store, run_to, text};
 
 #[test]
 fn a_new_copy_shows_its_change_and_an_update_publishes_where_the_change_moved() {
@@ -158,8 +158,12 @@ fn a_stopped_copy_reports_how_far_behind_its_change_it_is() {
     let copy = store.create("main");
     let change = store.change.clone();
     store.history.set_change(&change, ChangeTree::Gone);
+    store.write(copy, "mine.txt", "edit");
     let report = store.lanes().update(copy).unwrap();
-    assert_eq!((report.obstruction, report.behind), (Some(Obstruction::ChangeGone), Some(Behind::ChangeGone)));
+    assert_eq!((report.obstruction, report.behind.clone()), (Some(Obstruction::ChangeGone), Some(Behind::ChangeGone)));
+    let [backup] = &report.backups[..] else { panic!("the copy's edit is backed up: {report:?}") };
+    assert_eq!(backup.why, Why::ChangeGone);
+    assert_eq!(store.history.trees().file(&backup.tree, "mine.txt").unwrap().map(text).as_deref(), Some("edit"));
     assert_eq!(store.lanes().archive(copy).unwrap().behind, None, "an archived copy stands nowhere");
 }
 

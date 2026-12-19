@@ -7,8 +7,8 @@
 //! lane operations on the copy go on during the long reads and removals.
 
 use super::area::{self, Found};
-use super::lane_at;
 use super::transact::{self, Saved};
+use super::{Backup, Why, lane_at};
 use crate::Result;
 use crate::lanes::backend::{CopyBackend, CopyLock, Holders, Moved, RootRemoval, Size};
 use crate::lanes::decide::prune::{self, Capture, Left, Next, State as PruneState};
@@ -47,7 +47,7 @@ pub struct GenerationReport {
     pub left: Option<Size>,
     pub holders: Holders,
     /// Backups this run saved: ignored files, and captures a change could not take.
-    pub backups: Vec<TreeId>,
+    pub backups: Vec<Backup>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,7 +226,7 @@ impl Run<'_> {
                 return Ok((None, vec![]));
             };
             let saved = c.keep(&retired.last_capture, tree)?;
-            c.backups.extend(ignored.clone());
+            c.backups.extend(ignored.clone().map(|tree| Backup { tree, why: Why::Ignored }));
             let backups = c.backups.clone();
             if saved == Saved::Frozen {
                 return Ok((None, backups));

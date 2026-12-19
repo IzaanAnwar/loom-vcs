@@ -22,15 +22,17 @@ impl Run<'_> {
         let written = self.backend.written(&lane.place)?;
         let captured = self.backend.capture(self.history.trees_mut(), &live, &live.seen, Capture::Whole)?;
         let copy = self.copy;
-        transact::save_following(self.history, Some(&lane.change), |c| {
+        let (backups, _) = transact::save_following(self.history, Some(&lane.change), |c| {
             if c.keep(&live.seen, &captured)?.advances_base() && captured != live.seen {
                 let mut lane = c.lane(copy)?;
                 lane.live = Some(Gen { seen: captured.clone(), ..live.clone() });
                 c.put(&lane)?;
             }
-            Ok(())
+            Ok(c.backups.clone())
         })?;
-        retired::capture_written(self.history, self.backend, copy, &written)?;
+        self.report.backups.extend(backups);
+        let (_, backups) = retired::capture_written(self.history, self.backend, copy, &written)?;
+        self.report.backups.extend(backups);
         if self.kind == PendingKind::Archive {
             let (number, _) = transact::save(self.history, |c| Ok(c.lanes.allocate()))?;
             self.archive_slot = Some(GenId(number));
@@ -161,7 +163,8 @@ impl Run<'_> {
     pub(super) fn window_capture(&mut self) -> Result<Option<Step>> {
         let place = self.lane()?.place;
         let written = self.backend.written(&place)?;
-        let carried = retired::capture_written(self.history, self.backend, self.copy, &written)?;
+        let (carried, backups) = retired::capture_written(self.history, self.backend, self.copy, &written)?;
+        self.report.backups.extend(backups);
         if !carried || self.report.obstruction.is_some() {
             return Ok(self.done());
         }
