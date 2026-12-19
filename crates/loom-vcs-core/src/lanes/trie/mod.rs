@@ -153,7 +153,7 @@ fn insert_at(
     hash: &[u8; 32],
     depth: usize,
 ) -> Result<(NodeId, bool)> {
-    let Some(id) = at else { return Ok((store.put(Node::Leaf(vec![entry]).encode())?, true)) };
+    let Some(id) = at else { return Ok((store.put(Node::Leaf(vec![entry]).encode()?)?, true)) };
     match load_at(store, &id, depth)? {
         Node::Leaf(mut entries) => {
             let added = match find(&entries, &entry.0) {
@@ -177,7 +177,7 @@ fn insert_at(
                 None => children.insert(children.partition_point(|(c, _)| *c < n), (n, child)),
             }
             let count = count + u64::from(added);
-            Ok((store.put(Node::Branch { count, children }.encode())?, added))
+            Ok((store.put(Node::Branch { count, children }.encode()?)?, added))
         }
     }
 }
@@ -188,7 +188,7 @@ fn remove_at(store: &mut dyn NodeStore, id: NodeId, key: &[u8], hash: &[u8; 32],
             Err(_) => Ok((Some(id), false)),
             Ok(i) => {
                 entries.remove(i);
-                Ok((if entries.is_empty() { None } else { Some(store.put(Node::Leaf(entries).encode())?) }, true))
+                Ok((if entries.is_empty() { None } else { Some(store.put(Node::Leaf(entries).encode()?)?) }, true))
             }
         },
         Node::Branch { count, mut children } => {
@@ -206,12 +206,12 @@ fn remove_at(store: &mut dyn NodeStore, id: NodeId, key: &[u8], hash: &[u8; 32],
             }
             let branch = Node::Branch { count: count - 1, children };
             if count - 1 > BUCKET as u64 {
-                return Ok((Some(store.put(branch.encode())?), true));
+                return Ok((Some(store.put(branch.encode()?)?), true));
             }
             let mut rest = vec![];
             collect_node(store, branch, &mut rest)?;
             rest.sort();
-            Ok((Some(store.put(Node::Leaf(rest).encode())?), true))
+            Ok((Some(store.put(Node::Leaf(rest).encode()?)?), true))
         }
     }
 }
@@ -219,7 +219,7 @@ fn remove_at(store: &mut dyn NodeStore, id: NodeId, key: &[u8], hash: &[u8; 32],
 /// The canonical subtree for `entries` (sorted by key) at `depth`.
 fn build(store: &mut dyn NodeStore, entries: Vec<Entry>, depth: usize) -> Result<NodeId> {
     if entries.len() <= BUCKET || depth == MAX_DEPTH {
-        return store.put(Node::Leaf(entries).encode());
+        return store.put(Node::Leaf(entries).encode()?);
     }
     let count = entries.len() as u64;
     let mut groups: [Vec<Entry>; 16] = Default::default();
@@ -230,7 +230,7 @@ fn build(store: &mut dyn NodeStore, entries: Vec<Entry>, depth: usize) -> Result
     for (n, group) in groups.into_iter().enumerate().filter(|(_, g)| !g.is_empty()) {
         children.push((n as u8, build(store, group, depth + 1)?));
     }
-    store.put(Node::Branch { count, children }.encode())
+    store.put(Node::Branch { count, children }.encode()?)
 }
 
 fn collect(store: &dyn NodeStore, id: &NodeId, out: &mut Vec<Entry>) -> Result<()> {

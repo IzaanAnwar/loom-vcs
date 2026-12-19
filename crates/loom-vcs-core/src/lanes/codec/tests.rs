@@ -30,7 +30,7 @@ fn every_lane_shape_reads_back_as_written() {
     ];
     for pending in shapes {
         let lane = lane(pending);
-        assert_eq!(decode_lane(&encode_lane(&lane)).unwrap(), lane);
+        assert_eq!(decode_lane(&encode_lane(&lane).unwrap()).unwrap(), lane);
     }
 }
 
@@ -38,7 +38,7 @@ fn every_lane_shape_reads_back_as_written() {
 fn a_lane_whose_name_folds_longer_reads_back_as_written() {
     let mut lane = lane(None);
     lane.name_key = NameKey::of(&"\u{130}".repeat(86)).unwrap();
-    assert_eq!(decode_lane(&encode_lane(&lane)).unwrap(), lane);
+    assert_eq!(decode_lane(&encode_lane(&lane).unwrap()).unwrap(), lane);
 }
 
 #[test]
@@ -51,13 +51,13 @@ fn retired_and_foreign_records_read_back_as_written() {
         unlinking: true,
         last_capture: TreeId::new(&[2; 20]).unwrap(),
     };
-    assert_eq!(decode_retired(&encode_retired(&retired)).unwrap(), retired);
-    assert_eq!(decode_binding(&encode_binding(&binding(5))).unwrap(), binding(5));
+    assert_eq!(decode_retired(&encode_retired(&retired).unwrap()).unwrap(), retired);
+    assert_eq!(decode_binding(&encode_binding(&binding(5)).unwrap()).unwrap(), binding(5));
 }
 
 #[test]
 fn a_record_from_a_newer_format_is_refused_by_name() {
-    let mut bytes = encode_lane(&lane(None));
+    let mut bytes = encode_lane(&lane(None)).unwrap();
     bytes[0] = LANE_FORMAT + 1;
     let err = decode_lane(&bytes).unwrap_err().to_string();
     assert!(err.contains("lane format 2") && err.contains("left unchanged"), "{err}");
@@ -65,7 +65,7 @@ fn a_record_from_a_newer_format_is_refused_by_name() {
 
 #[test]
 fn a_cut_or_padded_record_is_corrupt() {
-    let bytes = encode_lane(&lane(None));
+    let bytes = encode_lane(&lane(None)).unwrap();
     for cut in 1..bytes.len() {
         assert!(decode_lane(&bytes[..cut]).is_err(), "cut at {cut} was accepted");
     }
@@ -87,7 +87,7 @@ fn a_huge_length_is_refused_before_anything_is_allocated() {
 fn a_stored_name_that_is_not_one_component_is_refused() {
     let mut lane = lane(None);
     lane.name_key = NameKey::of("ab").unwrap();
-    let mut bytes = encode_lane(&lane);
+    let mut bytes = encode_lane(&lane).unwrap();
     let name_at = 1 + 8 + 4;
     assert_eq!(&bytes[name_at..name_at + 2], b"ab");
     bytes[name_at + 1] = b'/';

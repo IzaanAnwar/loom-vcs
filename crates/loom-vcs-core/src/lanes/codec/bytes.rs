@@ -6,40 +6,54 @@ use crate::{Error, Result};
 /// The largest variable-length field accepted. Lane records are a few hundred bytes; this bounds a corrupt length.
 pub const MAX_FIELD_LEN: usize = 1 << 16;
 
+/// Builds a record field by field. A field over the limit is remembered rather than written, and `finish` refuses the
+/// record, so encoders chain their fields and fail once, at the end.
 #[derive(Default)]
-pub struct Writer(Vec<u8>);
+pub struct Writer {
+    out: Vec<u8>,
+    too_long: Option<usize>,
+}
 
 impl Writer {
     pub fn u8(&mut self, v: u8) -> &mut Self {
-        self.0.push(v);
+        self.out.push(v);
         self
     }
 
     pub fn u16(&mut self, v: u16) -> &mut Self {
-        self.0.extend_from_slice(&v.to_be_bytes());
+        self.out.extend_from_slice(&v.to_be_bytes());
         self
     }
 
     pub fn u64(&mut self, v: u64) -> &mut Self {
-        self.0.extend_from_slice(&v.to_be_bytes());
+        self.out.extend_from_slice(&v.to_be_bytes());
         self
     }
 
     pub fn fixed(&mut self, v: &[u8]) -> &mut Self {
-        self.0.extend_from_slice(v);
+        self.out.extend_from_slice(v);
         self
     }
 
-    /// Writes a field of at most [`MAX_FIELD_LEN`] bytes; callers pass only values whose length the type bounds.
+    /// Writes a field of at most [`MAX_FIELD_LEN`] bytes, the most a reader accepts.
     pub fn bytes(&mut self, v: &[u8]) -> &mut Self {
-        assert!(v.len() <= MAX_FIELD_LEN, "a lane field of {} bytes", v.len());
-        self.0.extend_from_slice(&(v.len() as u32).to_be_bytes());
-        self.0.extend_from_slice(v);
+        if v.len() > MAX_FIELD_LEN {
+            self.too_long.get_or_insert(v.len());
+            return self;
+        }
+        self.out.extend_from_slice(&(v.len() as u32).to_be_bytes());
+        self.out.extend_from_slice(v);
         self
     }
 
-    pub fn finish(self) -> Vec<u8> {
-        self.0
+    /// The record, or a refusal if any field was over the limit.
+    pub fn finish(self) -> Result<Vec<u8>> {
+        match self.too_long {
+            None => Ok(self.out),
+            Some(len) => {
+                Err(Error::Refused(format!("a lane field of {len} bytes is over the {MAX_FIELD_LEN}-byte limit")))
+            }
+        }
     }
 }
 
