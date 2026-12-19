@@ -26,9 +26,6 @@ pub struct Probe {
     pub clone: bool,
     /// How far a fence reaches.
     pub fence: Fence,
-    /// The step of the timestamps the volume keeps, in nanoseconds, as seen on a few writes: a read is racy within a
-    /// second of a write, which covers every step up to one second.
-    pub timestamp_step: i128,
 }
 
 /// The scratch entries a probe makes and removes, beside the copies' areas.
@@ -69,8 +66,7 @@ fn try_each(dir: &Dir) -> Result<Probe> {
         Err(e) => return Err(io("clone a probe file")(e)),
     };
     let fence = sys::fence_reach(dir).map_err(io("fence a probe directory"))?;
-    let timestamp_step = timestamp_step(dir).map_err(io("time a probe file's writes"))?;
-    Ok(Probe { birth_time, exclusive_rename, exchange, clone, fence, timestamp_step })
+    Ok(Probe { birth_time, exclusive_rename, exchange, clone, fence })
 }
 
 /// Whether a rename onto a taken name is refused, and a rename onto a free one is done.
@@ -86,27 +82,13 @@ fn refuses_to_replace(dir: &Dir) -> io::Result<bool> {
     Ok(true)
 }
 
-/// The largest power of ten, up to a second, that divides the nanoseconds of every one of a few modification times.
-fn timestamp_step(dir: &Dir) -> io::Result<i128> {
-    let mut step = 1_000_000_000_i128;
-    for n in 0..8u8 {
-        drop(dir.create_file_at(c"t", &[n], 0o600)?);
-        let stat = dir.stat_at(c"t")?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        dir.unlink_at(c"t")?;
-        while step > 1 && i128::from(stat.mtime.nsec) % step != 0 {
-            step /= 10;
-        }
-    }
-    Ok(step)
-}
-
 fn unsupported(e: &io::Error) -> bool {
     e.raw_os_error().is_some_and(|n| [libc::ENOTSUP, libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP].contains(&n))
 }
 
 /// Removes the probe's own files: only names it made, never anything else.
 fn clear(dir: &Dir) -> io::Result<()> {
-    for name in [c"a", c"b", c"c", c"d", c"t"] as [&CStr; 5] {
+    for name in [c"a", c"b", c"c", c"d"] as [&CStr; 4] {
         match dir.unlink_at(name) {
             Err(e) if !sys::is_missing(&e) => return Err(e),
             _ => {}
@@ -126,12 +108,11 @@ mod tests {
         let backend = DiskBackend::new(Settings::new(scratch.path().into(), scratch.path().into()));
         let probe = backend.probe().unwrap();
         assert!(probe.exclusive_rename && probe.exchange, "{probe:?}");
-        assert!((1..=1_000_000_000).contains(&probe.timestamp_step), "{probe:?}");
         #[cfg(target_os = "macos")]
         assert_eq!(
-            (probe.birth_time, probe.clone, probe.fence, probe.timestamp_step),
-            (true, true, Fence::Stable, 1),
-            "APFS records birth times, clones, flushes the drive's cache and keeps nanoseconds"
+            (probe.birth_time, probe.clone, probe.fence),
+            (true, true, Fence::Stable),
+            "APFS records birth times, clones and flushes the drive's cache"
         );
         assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0, "the probe removed what it made");
     }
