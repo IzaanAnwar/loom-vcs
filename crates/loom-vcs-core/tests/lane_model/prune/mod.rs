@@ -150,6 +150,8 @@ pub enum Weakening {
     CarriedNotBackedUp,
     /// As `CarriedNotBackedUp`, and the walk removes a saved file whatever the commit saved holds.
     NoHeldCheck,
+    /// A run removes every prune-area entry no record names, as if loom had left it there.
+    ClearsPruneArea,
     /// The slots and the prune area are not flushed after the move.
     NoMoveFence,
     /// The prune area is not flushed after the root is removed.
@@ -521,8 +523,9 @@ impl Model for PruneModel {
                     || !(s.fs.named_anywhere_in(SLOTS, ROOT) || s.fs.named_anywhere_in(PRUNE, ROOT))
             }),
             Property::always("foreign put back", |_, s: &State| s.run.is_some() || s.misplaced.is_none()),
+            // Checked on the names as they are now, so an unlink that is not yet flushed breaks it too.
             Property::always("stranded kept", |_, s: &State| {
-                s.stranded.keys().all(|&obj| s.fs.named_anywhere_in(PRUNE, obj) || s.fs.at(SLOTS, SLOT) == Some(obj))
+                s.stranded.keys().all(|&obj| s.fs.name_of(PRUNE, obj).is_some() || s.fs.at(SLOTS, SLOT) == Some(obj))
             }),
             Property::always("settles", |m: &Self, s: &State| m.settles(s)),
         ];

@@ -363,6 +363,11 @@ impl PruneModel {
         if !listed.is_empty() {
             s.seen.insert(Seen::StrandedReported);
         }
+        if self.weakening == Weakening::ClearsPruneArea {
+            for name in s.fs.list(PRUNE).into_iter().filter(|name| Some(*name) != in_prune) {
+                s.fs.unlink(PRUNE, name);
+            }
+        }
         if s.stranded.iter().any(|(obj, by_kill)| *by_kill && listed.contains(obj)) {
             s.seen.insert(Seen::StrandedByKillListed);
         }

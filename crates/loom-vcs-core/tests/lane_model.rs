@@ -250,6 +250,7 @@ fn each_prune_guard_removed_gives_a_counterexample() {
         (PruneWeakening::NoContainment, Names, "contained"),
         (PruneWeakening::NoMoveCheck, Names, "foreign put back"),
         (PruneWeakening::NoMoveBack, Names, "foreign put back"),
+        (PruneWeakening::ClearsPruneArea, Names, "stranded kept"),
         (PruneWeakening::NoHeldCheck, Writes, "nothing lost"),
         (PruneWeakening::NoMoveFence, Names, "record outlives generation"),
         (PruneWeakening::NoRootFence, Names, "record outlives generation"),
