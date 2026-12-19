@@ -406,6 +406,18 @@ fn a_file_the_committed_trees_do_not_hold_is_left_in_place() {
     }
 }
 
+/// A file the change and the retired generation both moved is saved inside the change's conflict, both versions whole,
+/// and only then is the generation freed: the walk's "held" rests on the carry keeping both sides of a conflict.
+#[test]
+fn a_file_both_sides_moved_is_kept_whole_in_the_conflict_before_its_generation_is_freed() {
+    let (mut store, copy, old) = retired_one();
+    store.outside.write(&old, "a.txt", Some(b"mine")).unwrap();
+
+    assert_eq!(one(&mut store, copy).disposition, Disposition::Freed);
+    let merged = store.change_file("a.txt");
+    assert_eq!(merged.as_deref(), Some("<<<<<<< change\n2=======\nmine>>>>>>> copy\n"), "both versions are whole");
+}
+
 /// Lane operations take the copy lock as usual while a prune holds its own lock for its long reads and removals.
 #[test]
 fn a_lane_operation_runs_while_a_prune_holds_its_lock() {

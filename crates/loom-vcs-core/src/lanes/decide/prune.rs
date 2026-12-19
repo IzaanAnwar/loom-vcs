@@ -145,7 +145,8 @@ pub struct Met {
 /// What keeps a file's bytes once the walk removes it, found by content in what the run's commit saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Held {
-    /// The saved change or the saved backup holds these exact bytes at this path.
+    /// The committed capture or the saved backup holds these exact bytes at this path. The capture reaches the change
+    /// through the carry, which keeps both sides of a conflict whole, so "saved" holds only while that merge does.
     Saved,
     /// Nothing saved holds them, and the path is under a declared cache, which its tools rebuild.
     Cache,
