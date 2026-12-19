@@ -11,7 +11,7 @@ mod prune;
 #[path = "lane_model/publish/mod.rs"]
 mod publish;
 
-use stateright::{Checker, Model as _};
+use stateright::{Checker, Expectation, Model as _};
 
 use self::progress::ProgressModel;
 use self::prune::{PruneModel, Scenario as PruneScenario, Weakening as PruneWeakening};
@@ -21,18 +21,80 @@ const SCENARIOS: [Scenario; 3] = [Scenario::Create, Scenario::Update, Scenario::
 /// Kills and power cuts per run. Two cover a cut during the recovery of an earlier cut.
 const FAULTS: u8 = 2;
 
+/// Kills, power cuts, two taken names, a plant, a save to the change and a write, in every order.
+const FULL: PublishModel = PublishModel {
+    scenario: Scenario::Update,
+    weakening: Weakening::None,
+    faults: FAULTS,
+    takes: 2,
+    plants: 1,
+    replaces: 0,
+    moves: 1,
+    writes: 1,
+};
+
 fn publish(scenario: Scenario, weakening: Weakening) -> impl Checker<PublishModel> {
-    PublishModel { scenario, weakening, faults: FAULTS, takes: 2, plants: 1, moves: 1 }
-        .checker()
-        .threads(2)
-        .spawn_bfs()
-        .join()
+    check(PublishModel { scenario, weakening, ..FULL })
+}
+
+fn check(model: PublishModel) -> impl Checker<PublishModel> {
+    model.checker().threads(2).spawn_bfs().join()
+}
+
+/// Every safety property of `model` holds, and the checker reached each of `examples`.
+fn holds(model: PublishModel, examples: &[&str]) {
+    let checker = check(model);
+    for property in model.properties() {
+        match property.expectation {
+            Expectation::Always => checker.assert_no_discovery(property.name),
+            Expectation::Sometimes => assert!(
+                !examples.contains(&property.name) || checker.discovery(property.name).is_some(),
+                "{:?} not reached in {model:?}",
+                property.name
+            ),
+            Expectation::Eventually => unreachable!("the publish model states no liveness property"),
+        }
+    }
 }
 
 #[test]
 fn the_publish_protocol_holds_through_kills_power_cuts_and_foreign_entries() {
     for scenario in SCENARIOS {
-        publish(scenario, Weakening::None).assert_properties();
+        let model = PublishModel { scenario, weakening: Weakening::None, ..FULL };
+        holds(model, &["recovers from a fault", "obstructed by a taken name"]);
+    }
+}
+
+/// Bounds the full model cannot afford, each in a model of its own with the outside world cut to what reaches it.
+#[test]
+fn the_publish_protocol_holds_at_the_bounds_of_each_case() {
+    let quiet = PublishModel {
+        scenario: Scenario::Update,
+        weakening: Weakening::None,
+        faults: 0,
+        takes: 0,
+        plants: 0,
+        replaces: 0,
+        moves: 0,
+        writes: 0,
+    };
+    let cases = [
+        (PublishModel { moves: 3, faults: 1, ..quiet }, "three rebuilds"),
+        (PublishModel { plants: 3, ..quiet }, "three collisions"),
+        (PublishModel { scenario: Scenario::Create, plants: 3, ..quiet }, "three collisions"),
+        (PublishModel { writes: 2, moves: 1, faults: 1, ..quiet }, "a write in both windows"),
+        (PublishModel { replaces: 1, writes: 1, faults: 1, ..quiet }, "a build replaced before the act"),
+    ];
+    // One act of the outside world, which a person can clear; three plants, cleared too, are the collisions above.
+    let cleared = SCENARIOS.into_iter().flat_map(|scenario| {
+        let one = PublishModel { scenario, faults: FAULTS, moves: 1, writes: 1, ..quiet };
+        [
+            (PublishModel { takes: 1, ..one }, "obstructed by the outside world"),
+            (PublishModel { plants: 1, ..one }, "recovers from a fault"),
+        ]
+    });
+    for (model, example) in cases.into_iter().chain(cleared) {
+        holds(model, &[example]);
     }
 }
 

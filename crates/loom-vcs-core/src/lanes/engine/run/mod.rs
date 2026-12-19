@@ -31,6 +31,7 @@ pub enum Step {
     WindowCapture,
     SwapBack,
     RetireNext,
+    DropNext,
     RenameBack,
 }
 
@@ -105,6 +106,7 @@ impl<'a> Run<'a> {
             Step::SwapBack => self.back(Step::SwapBack)?,
             Step::RenameBack => self.back(Step::RenameBack)?,
             Step::RetireNext => self.retire_next()?,
+            Step::DropNext => self.drop_next()?,
         };
         match next {
             Some(at) => {
@@ -215,6 +217,7 @@ impl<'a> Run<'a> {
                 self.finish_with = Some(obstruction);
                 Some(Step::RetireNext)
             }
+            Recovery::DropNext => Some(Step::DropNext),
             Recovery::SwapBackThenRetireNext(_) => Some(Step::SwapBack),
             Recovery::RenameForeignBack => Some(Step::RenameBack),
             Recovery::Refuse(obstruction) => self.stop(obstruction),

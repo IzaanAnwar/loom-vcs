@@ -96,14 +96,19 @@ impl Store {
         self.backend.observe_name(&lane.place, lane.live.as_ref()).unwrap()
     }
 
-    /// Every slot in the copy's area holds a retired generation, and each retired generation is in its slot: nothing
-    /// leaked, and a prune will find each one.
+    /// Every slot in the copy's area holds a retired generation or an entry recorded as another process's, and each
+    /// retired generation is in its slot: nothing leaked, and a prune will find each one.
     pub fn assert_no_leak(&mut self, copy: CopyId) {
         let place = self.lane(copy).place;
         let retired = self.retired(copy);
+        let lanes = self.history.head().unwrap().lanes;
         for item in self.backend.area(&place).unwrap() {
             if let AreaEntry::Slot { generation, .. } = item.entry {
-                assert!(retired.iter().any(|r| r.slot == generation), "slot {generation} is named by no lane");
+                let foreign = lanes.is_foreign(self.history.nodes(), copy, &item.binding).unwrap();
+                assert!(
+                    foreign || retired.iter().any(|r| r.slot == generation),
+                    "slot {generation} is named by no lane"
+                );
             }
         }
         for r in &retired {

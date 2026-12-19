@@ -250,8 +250,8 @@ impl State {
 
     /// What a reader of the copy's name sees at `path`.
     pub fn read_at_name(&self, trees: &dyn Trees, place: &Binding, path: &str) -> Result<Option<FileBytes>> {
-        match self.at_name(place)? {
-            Some(at) => self.read(trees, &at, path),
+        match self.area_of(place)?.name {
+            Some(entry) => self.read(trees, &entry.binding(), path),
             None => Ok(None),
         }
     }

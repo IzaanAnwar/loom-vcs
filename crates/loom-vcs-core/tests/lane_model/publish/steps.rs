@@ -54,6 +54,7 @@ pub fn run(w: &mut World, weak: Weakening) {
             Some(Step::Recover)
         }
         Step::RetireNext => retire_next(w, &p),
+        Step::DropNext => drop_next(w, &p),
         Step::RenameBack => rename_back(w),
     };
     match next {
@@ -62,15 +63,12 @@ pub fn run(w: &mut World, weak: Weakening) {
     }
 }
 
-/// The operation is over: the next queued one may start, unless the lane is obstructed.
+/// The operation is over: the next queued one may start. An obstructed one stays queued, for a fresh run once a person
+/// clears what obstructs it.
 fn done(w: &mut World) {
     w.process = None;
-    if w.lane.obstruction.is_none() {
-        if !w.queue.is_empty() {
-            w.queue.remove(0);
-        }
-    } else {
-        w.queue.clear();
+    if w.lane.obstruction.is_none() && !w.queue.is_empty() {
+        w.queue.remove(0);
     }
 }
 
@@ -150,6 +148,7 @@ fn observe(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
             process.finish_with = Some(o);
             Step::RetireNext
         }
+        Recovery::DropNext => Step::DropNext,
         Recovery::SwapBackThenRetireNext(_) => Step::SwapBack,
         Recovery::RenameForeignBack => Step::RenameBack,
         Recovery::Refuse(o) => {
@@ -340,6 +339,24 @@ fn retire_next(w: &mut World, p: &Process) -> Option<Step> {
     }
     w.lane.obstruction = p.finish_with;
     None
+}
+
+/// The build left loom's area before the act: the publish is dropped, and the operation runs from the start.
+fn drop_next(w: &mut World, p: &Process) -> Option<Step> {
+    w.lane.pending = None;
+    let process = w.process.as_mut().expect("running");
+    process.kind = kind_of(p.op);
+    process.building = 0;
+    process.build_attempts = 0;
+    Some(Step::Cleanup)
+}
+
+pub fn kind_of(op: Op) -> PendingKind {
+    match op {
+        Op::Create => PendingKind::Create,
+        Op::Update => PendingKind::Update,
+        Op::Archive => PendingKind::Archive,
+    }
 }
 
 fn rename_back(w: &mut World) -> Option<Step> {

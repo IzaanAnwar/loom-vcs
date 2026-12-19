@@ -193,3 +193,62 @@ fn an_archive_after_an_update_moves_the_copy_into_a_fresh_slot() {
     assert!(archived.slot > live.id, "a fresh slot: {}", archived.slot);
     store.assert_no_leak(copy);
 }
+
+/// Kills an update or a create just before its act, then replaces the build in its slot with an entry of another
+/// process's. The next run finds the build in neither place: it drops the publish and builds again in a fresh slot.
+#[test]
+fn a_build_replaced_in_its_slot_before_the_act_is_dropped_and_built_again() {
+    for op in [Op::Update, Op::Create] {
+        let mut store = Store::with(&[("a.txt", "1")]);
+        let change = store.change.clone();
+        let copy = match op {
+            Op::Create => store.lanes().reserve("main", &change).unwrap(),
+            _ => store.create("main"),
+        };
+        store.move_change(&[("a.txt", "2")]);
+        let place = store.lane(copy).place;
+        {
+            let mut lanes = store.lanes();
+            let mut killed = lanes.start(copy, op).unwrap();
+            run_to(&mut killed, Step::Act);
+        }
+        let slot = store.lane(copy).pending.expect("killed before the act").slot;
+        store.outside.replace_slot(&place, slot, &[("theirs.txt", b"theirs")]).unwrap();
+
+        let report = store.lanes().start(copy, op).unwrap().finish().unwrap();
+        assert_eq!(report.obstruction, None, "{op:?}: {report:?}");
+        assert!(report.published, "{op:?}: {report:?}");
+        assert_eq!(store.read(copy, "a.txt").as_deref(), Some("2"), "{op:?}");
+        let [theirs] = &report.found[..] else { panic!("{op:?}: the entry in the slot is reported: {report:?}") };
+        assert_eq!(theirs.at, AreaEntry::Slot { generation: slot, logged: Logged::OtherIdentity });
+        assert_eq!(store.read_generation(&theirs.binding, "theirs.txt").as_deref(), Some("theirs"), "kept");
+        assert_ne!(store.lane(copy).live.unwrap().id, slot, "built in a fresh slot");
+        store.assert_no_leak(copy);
+    }
+}
+
+/// The gap between loom's last check of the slot and its exchange: an entry put in the build's slot there is carried
+/// to the name. Loom cannot tell that from a name taken after the exchange, so it reports the entry at the name and
+/// moves nothing more; the build stays the live generation, wherever the other process put it.
+#[test]
+fn a_build_replaced_between_its_check_and_the_exchange_is_reported_at_the_name() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let place = store.lane(copy).place;
+    store.move_change(&[("a.txt", "2")]);
+    // Numbers are given in order, so the build takes the one after the live generation's.
+    let slot = GenId(store.lane(copy).live.unwrap().id.0 + 1);
+
+    let outside = store.outside.clone();
+    let mut lanes = store.lanes();
+    let mut run = lanes.start(copy, Op::Update).unwrap();
+    run_to(&mut run, Step::Act);
+    outside.replace_slot(&place, slot, &[("theirs.txt", b"theirs")]).unwrap();
+    let report = run.finish().unwrap();
+
+    assert_eq!(report.obstruction, Some(Obstruction::ForeignAtName), "{report:?}");
+    assert_eq!(store.at_name(copy), Found::Foreign);
+    let lane = store.lane(copy);
+    assert_eq!((lane.pending, lane.live.map(|live| live.id)), (None, Some(slot)));
+    assert_eq!(store.read(copy, "theirs.txt").as_deref(), Some("theirs"), "nothing removed");
+}

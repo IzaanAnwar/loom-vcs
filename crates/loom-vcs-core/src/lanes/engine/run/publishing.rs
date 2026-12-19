@@ -1,7 +1,7 @@
 //! The publish steps: carry the copy's edits, build the next generation, record the publish, act, and record what the
 //! observation after the act decided.
 
-use super::{Run, Step};
+use super::{Run, Step, kind_of};
 use crate::lanes::backend::Capture;
 use crate::lanes::decide::Obstruction;
 use crate::lanes::decide::prune::State as PruneState;
@@ -189,6 +189,19 @@ impl Run<'_> {
         })?;
         self.report.obstruction = self.finish_with.take();
         Ok(self.done())
+    }
+
+    /// The build left loom's area before the act, so nothing was published and no record names it: if it comes back,
+    /// the sweep finds it in the build log and records it as abandoned. The operation then runs from the start.
+    pub(super) fn drop_next(&mut self) -> Result<Option<Step>> {
+        self.save_lane(|c, mut lane| {
+            lane.pending = None;
+            c.put(&lane)
+        })?;
+        self.recovering = false;
+        self.kind = kind_of(self.op);
+        self.building = None;
+        Ok(Some(Step::Cleanup))
     }
 }
 

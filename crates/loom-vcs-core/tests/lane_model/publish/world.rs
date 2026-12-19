@@ -12,8 +12,6 @@ use crate::ns::{Entry, Names, Num, Place};
 pub const TORN: u8 = 255;
 /// A tracked file where the change and a capture both moved it: the store keeps both sides.
 pub const CONFLICT: u8 = 100;
-/// What the foreign writer writes.
-pub const WRITTEN: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LaneState {
@@ -91,6 +89,7 @@ pub enum Step {
     WindowCapture,
     SwapBack,
     RetireNext,
+    DropNext,
     RenameBack,
 }
 
@@ -120,18 +119,33 @@ pub struct World {
     pub faults_left: u8,
     pub takes_left: u8,
     pub plants_left: u8,
+    /// Builds the outside world may still replace in their slot.
+    pub replaces_left: u8,
     /// Saves another copy of the change may still make.
     pub moves_left: u8,
+    /// What the outside world made so far: each foreign entry, place it moves to, write and save gets a value of its
+    /// own, so no two of them can be mistaken for each other.
+    pub made: u8,
+    /// The publish windows a write landed in: the first update's, and the chained one's.
+    pub window_writes: [bool; 2],
     /// The change's tree at the point the last operation committed to: where it recorded a publish, or found nothing
     /// to publish. A copy moves only when asked, so a settled lane may be behind by moves made after that point.
     pub asked: Option<u8>,
     pub chained: bool,
     pub foreign_home: BTreeMap<Num, Place>,
+    /// Foreign entries put in a build's slot in place of the build.
+    pub replaced: BTreeSet<Num>,
     pub foreign_removed: bool,
     pub took_name: bool,
 }
 
 impl World {
+    /// A value of its own for the next thing the outside world makes.
+    pub fn make(&mut self) -> u8 {
+        self.made += 1;
+        self.made
+    }
+
     /// The generations the lane names at each slot: each retired generation at its slot, and a pending publish's
     /// generations at the slot it builds in or archives into.
     pub fn named_at_slots(&self, with_pending_build: bool) -> BTreeMap<Num, Vec<Num>> {
@@ -156,14 +170,23 @@ impl World {
         lane.live.iter().chain(pending).map(|(g, _)| *g).chain(lane.retired.keys().copied()).collect()
     }
 
-    /// Every foreign entry is where its owner put it, except one an exchange swapped off the name into a slot after
-    /// another owner took the name since: loom never moves anything over that entry, so the first stays kept in the
-    /// slot, for the sweep to report.
+    /// Every foreign entry is where its owner put it, except the two the gap between a check and an exchange leaves:
+    /// - one an exchange swapped off the name into a slot after another owner took the name since: loom never moves
+    ///   anything over that entry, so the first stays kept in the slot, for the sweep to report;
+    /// - one put in a build's slot in place of the build after loom checked the slot, which the update's exchange
+    ///   carries to the name. Loom cannot tell it from a name taken after the exchange, and moving that one would undo
+    ///   what a person did at their copy's name, so it stays at the name and is reported.
     pub fn foreign_at_home(&self) -> bool {
         self.foreign_home.iter().all(|(n, home)| {
             let at_home = self.names.at(*home) == Some(Entry::Foreign(*n));
             let name_retaken = *home == Place::Name && matches!(self.names.at(Place::Name), Some(Entry::Foreign(_)));
-            at_home || (name_retaken && matches!(self.names.place_of(Entry::Foreign(*n)), Some(Place::Slot(_))))
+            let swapped_off = name_retaken && matches!(self.names.place_of(Entry::Foreign(*n)), Some(Place::Slot(_)));
+            at_home || swapped_off || self.replaced_at_name(*n)
         })
+    }
+
+    /// Whether a foreign entry put in place of a build was carried to the name by the update's exchange.
+    pub fn replaced_at_name(&self, n: Num) -> bool {
+        self.replaced.contains(&n) && self.names.at(Place::Name) == Some(Entry::Foreign(n))
     }
 }
