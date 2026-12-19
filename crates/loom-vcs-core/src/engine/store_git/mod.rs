@@ -343,15 +343,21 @@ impl GitStore {
         if base.version != base_version {
             return Ok(None);
         }
-        self.durability.place_written()?;
+        // A records-only write that wrote no object, such as a lane's state moving on, has nothing of git's or jj's
+        // to make durable.
+        if op.is_some() || !self.durability.nothing_written() {
+            self.durability.place_written()?;
+        }
         let mut head = StoreHead { version: base.version + 1, op: op.unwrap_or(&base.op).clone(), ..base };
         if let Some((nodes, root)) = records {
             head.written_since_sweep += nodes.place(root)?;
             head.records = root;
         }
-        let jj = self.root.join(REPO_DIR);
-        for dir in JJ_WRITES {
-            durable::sync_dir(&jj.join(dir))?;
+        if op.is_some() {
+            let jj = self.root.join(REPO_DIR);
+            for dir in JJ_WRITES {
+                durable::sync_dir(&jj.join(dir))?;
+            }
         }
         head.install(&self.root)?;
         Ok(Some(head))

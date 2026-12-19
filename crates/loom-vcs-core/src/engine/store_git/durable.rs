@@ -223,13 +223,17 @@ impl Durability {
 
     /// Puts everything written so far into the store, for something outside it that is about to name it.
     pub(crate) fn settle(&self) -> Result<()> {
-        let one = lock(&self.flushing);
-        let written = lock(&self.written);
-        if written.objects.is_empty() && written.refs.is_empty() {
+        if self.nothing_written() {
             return Ok(());
         }
-        drop((one, written));
         self.flush()
+    }
+
+    /// Whether no object or ref was written since the last placement.
+    pub(crate) fn nothing_written(&self) -> bool {
+        let _one = lock(&self.flushing);
+        let written = lock(&self.written);
+        written.objects.is_empty() && written.refs.is_empty()
     }
 
     fn place_all(&self, written: &Written) -> Result<()> {

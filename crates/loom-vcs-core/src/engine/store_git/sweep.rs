@@ -12,6 +12,7 @@
 //! (`sweep.lock`, taken without waiting); a hook never runs one, since its reply must not wait on it.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use super::GitStore;
 use super::head::StoreHead;
@@ -35,6 +36,8 @@ pub struct SweepReport {
     /// Nodes on disk when it ended.
     pub left: u64,
     pub steps: u64,
+    /// The longest any step held the store lock: what a writer waited at most.
+    pub longest_hold: Duration,
 }
 
 impl GitStore {
@@ -67,12 +70,14 @@ impl GitStore {
         let mut report = SweepReport { ran: true, ..SweepReport::default() };
         for step in unmarked.chunks(STEP) {
             let _held = lock()?;
+            let held_since = Instant::now();
             mark(&nodes, &self.head()?, &mut marked)?;
             for id in step.iter().filter(|id| !marked.contains(id)) {
                 nodes.remove(id)?;
                 report.removed += 1;
             }
             report.steps += 1;
+            report.longest_hold = report.longest_hold.max(held_since.elapsed());
             kill_point("sweep.step");
         }
         let held = lock()?;
