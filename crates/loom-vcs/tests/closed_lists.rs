@@ -8,8 +8,9 @@ use loom_vcs_core::records::BranchState;
 use loom_vcs_core::rule::{Rule, WarningKind};
 use serde_json::Value;
 
+/// A checked-in file as text, without the carriage returns a Windows checkout adds to each line.
 fn read(path: &str) -> String {
-    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).expect(path)
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).expect(path).replace('\r', "")
 }
 
 fn schema_enum(pointer: &str) -> Vec<String> {
