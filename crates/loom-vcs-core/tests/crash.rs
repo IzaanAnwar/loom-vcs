@@ -1,6 +1,6 @@
 //! Crash safety: a real child process is killed at each kill point while it saves, updates, rebases, imports or folds,
-//! then the store is reopened. Nothing that was saved or typed is lost, the operation log stays readable, divergent
-//! operation heads left by the crash are merged on the next load, and the store passes a full consistency check.
+//! then the store is reopened. Nothing that was saved or typed is lost, the operation log stays readable, the head
+//! names one operation and records whose every node reads, and the store passes a full consistency check.
 //!
 //! Each kill point also runs as a power cut: after the kill, every write the store's own flush journal does not show
 //! as durable is undone, in each of the ways a file system may leave it (`common::power`).
@@ -15,8 +15,9 @@ use std::process::Command;
 use common::other::Other;
 use common::power::{UNFLUSHED, Unflushed, power_cut, tree_under};
 use common::{Env, file, prov};
-use loom_vcs_core::engine::{BackendKind, ChangeInfo, FsckDepth, Repo, Rev};
+use loom_vcs_core::engine::{BackendKind, ChangeInfo, FsckDepth, JjHistory, Repo, Rev};
 use loom_vcs_core::fault::KILLED_AT;
+use loom_vcs_core::lanes::history::{Edit, History as _, Published};
 use loom_vcs_fixtures::write;
 
 /// Kill points on the snapshot path, in the order a snapshot passes them.
@@ -54,6 +55,10 @@ const TRANSACTION_POINTS: &[&str] = &[
 ];
 
 const FOLD_POINTS: &[&str] = &["fold.objects.after", "fold.chain.after", "fold.done"];
+
+/// Kill points of a records-only write, in the order it passes them.
+const RECORDS_POINTS: &[&str] =
+    &["nodes.ordered", "nodes.renamed", "head.rename.before", "head.renamed", "head.barrier.before"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cut {
@@ -295,6 +300,78 @@ fn fold_crash(point: &str, cut: Cut) {
     for id in &written {
         store.show(&Rev::Commit(id)).unwrap();
     }
+}
+
+/// The store's version, and the number the records hand out next.
+fn records_state(store: Repo) -> (u64, u64) {
+    let history = JjHistory::new(store);
+    let head = history.head().unwrap();
+    let version = u64::from_be_bytes(head.op.as_bytes()[..8].try_into().unwrap());
+    let mut lanes = head.lanes;
+    (version, lanes.allocate())
+}
+
+/// Records-only writes in this process, each handing out one more number.
+fn write_records(store: Repo, writes: u32) {
+    let mut history = JjHistory::new(store);
+    for _ in 0..writes {
+        loop {
+            let head = history.head().unwrap();
+            let mut lanes = head.lanes;
+            lanes.allocate();
+            let edit = Edit { lanes, carries: vec![], backups: vec![] };
+            if let Published::Done(_) = history.publish(&head, edit).unwrap() {
+                break;
+            }
+        }
+    }
+}
+
+/// A records-only write cut at `point`: the head is the one before or the one after, every node it names reads, and
+/// the same write done again, which finds the nodes the cut one left under their names, lands.
+fn records_crash(point: &str, cut: Cut) {
+    let env = Env::new(BackendKind::Git);
+    write_records(env.reopen(), 2);
+    let before = records_state(env.reopen());
+    let wc = env.wc_path("w");
+
+    crash_child(BackendKind::Git, env.store.root(), &wc, point, cut, &["records", "1"]);
+
+    let what = format!("{point} {cut:?}");
+    let after = records_state(env.reopen());
+    assert!(after == before || after == (before.0 + 1, before.1 + 1), "{what}: {before:?} then {after:?}");
+    assert_consistent(&env.reopen(), &what);
+    write_records(env.reopen(), 1);
+    assert_eq!(records_state(env.reopen()), (after.0 + 1, after.1 + 1), "{what}: the write again");
+    assert_consistent(&env.reopen(), &what);
+}
+
+/// A sweep cut between its steps: every node the head names reads, and the next sweep finishes the work.
+fn sweep_crash(cut: Cut) {
+    let env = Env::new(BackendKind::Git);
+    write_records(env.reopen(), 600);
+    let before = records_state(env.reopen());
+    let wc = env.wc_path("w");
+
+    crash_child(BackendKind::Git, env.store.root(), &wc, "sweep.step", cut, &["sweep"]);
+
+    let what = format!("sweep.step {cut:?}");
+    assert_eq!(records_state(env.reopen()), before, "{what}: a sweep moves no head");
+    assert_consistent(&env.reopen(), &what);
+    assert!(env.reopen().sweep().unwrap().ran, "{what}");
+    write_records(env.reopen(), 1);
+    assert_consistent(&env.reopen(), &what);
+}
+
+#[test]
+fn a_crash_at_any_point_of_a_records_write_leaves_one_head_whose_records_read() {
+    let points = RECORDS_POINTS.iter().flat_map(|point| CUTS.iter().map(move |cut| (*point, *cut)));
+    each(points, |(point, cut)| records_crash(point, *cut));
+}
+
+#[test]
+fn a_crash_between_sweep_steps_keeps_every_named_node() {
+    each(CUTS, |cut| sweep_crash(**cut));
 }
 
 store_test!(a_crash_at_any_point_of_a_snapshot_loses_nothing, |kind| {

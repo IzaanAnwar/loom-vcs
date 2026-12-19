@@ -43,13 +43,12 @@ impl JjTrees {
 
     /// The merged tree an id names.
     pub(crate) fn merged(&self, id: &TreeId) -> Result<MergedTree> {
-        match id.as_bytes() {
-            [CONFLICTED, conflict @ ..] => {
-                let terms = self.read_conflict_tree(&git_tree_id(conflict)?)?;
-                Ok(MergedTree::new(self.store.clone(), terms, ConflictLabels::unlabeled()))
-            }
-            resolved => Ok(MergedTree::resolved(self.store.clone(), git_tree_id(resolved)?)),
+        let git_tree = git_tree_of(id)?;
+        if id.as_bytes().first() == Some(&CONFLICTED) {
+            let terms = self.read_conflict_tree(&git_tree)?;
+            return Ok(MergedTree::new(self.store.clone(), terms, ConflictLabels::unlabeled()));
         }
+        Ok(MergedTree::resolved(self.store.clone(), git_tree))
     }
 
     /// The id of a merged tree, simplified first so that equal content has one id.
@@ -144,6 +143,14 @@ impl JjTrees {
                     .ok_or_else(|| Error::Refused(format!("{} pins no commit id", path.as_internal_file_string())))?,
             ),
         })
+    }
+}
+
+/// The git tree that keeps what `id` names reachable: the tree itself, or the conflict tree whose entries are its terms.
+pub(crate) fn git_tree_of(id: &TreeId) -> Result<jj_lib::backend::TreeId> {
+    match id.as_bytes() {
+        [CONFLICTED, conflict @ ..] => git_tree_id(conflict),
+        resolved => git_tree_id(resolved),
     }
 }
 

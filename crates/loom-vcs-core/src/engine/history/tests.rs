@@ -1,17 +1,24 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 
+use jj_lib::conflict_labels::ConflictLabels;
+use jj_lib::merge::Merge;
+use jj_lib::merged_tree::MergedTree;
+
 use super::*;
 use crate::engine::model::{Identity, StoreOptions};
-use crate::engine::store::BackendKind;
+use crate::engine::store::{BackendKind, FsckDepth};
+use crate::engine::store_git::anchor;
 use crate::engine::store_git::sweep::STEP;
 use crate::lanes::engine::Lanes;
-use crate::lanes::ids::CopyId;
-use crate::lanes::lane::{BackendKind as LaneBackend, Binding, Lane, LaneState};
+use crate::lanes::history::File;
+use crate::lanes::ids::{CopyId, GenId, TreeId};
+use crate::lanes::lane::{BackendKind as LaneBackend, Binding, Gen, Lane, LaneState};
 use crate::lanes::lane_store::LaneRoot;
 use crate::lanes::memory::MemoryBackend;
 use crate::lanes::name_key::NameKey;
 use crate::lanes::records;
+use crate::lanes::trie::NodeId;
 use crate::network::Network;
 
 fn opts() -> StoreOptions {
@@ -319,4 +326,107 @@ fn commands_on_copies_run_a_due_sweep_and_a_write_alone_never_does() {
         assert!(history.repo().git_store().head().unwrap().written_since_sweep < written, "the command swept");
         assert!(on_disk(&history) < before);
     }
+}
+
+/// Resolved trees and a three-sided conflict, each holding `f`, written through the history's trees.
+fn written_trees(history: &mut JjHistory) -> Vec<TreeId> {
+    let empty = history.trees.empty_tree().unwrap();
+    let mut with = |text: &str| history.trees.edit(&empty, &[("f".into(), Some(File::normal(text.as_bytes())))]);
+    let terms: Vec<TreeId> = ["side 0\n", "base\n", "side 1\n"].iter().map(|text| with(text).unwrap()).collect();
+    let git: Vec<_> = terms.iter().map(|term| git_tree_of(term).unwrap()).collect();
+    let store = history.repo().jj_store().clone();
+    let conflict = MergedTree::new(store, Merge::from_vec(git), ConflictLabels::unlabeled());
+    let conflict = history.trees.intern(&conflict).unwrap();
+    terms.into_iter().chain([conflict]).collect()
+}
+
+/// Names `trees` as the live generations of as many copies.
+fn name_trees(history: &mut JjHistory, trees: &[TreeId]) {
+    save(history, |lanes, nodes| {
+        for (at, tree) in trees.iter().enumerate() {
+            let id = CopyId(at as u64 + 1);
+            let live = Gen { id: GenId(1), binding: lane(id, LaneState::Active).place, seen: tree.clone() };
+            lanes.put_lane(nodes, &Lane { live: Some(live), ..lane(id, LaneState::Active) }).unwrap();
+        }
+    });
+}
+
+fn collect_garbage(repo: &Repo) -> Result<()> {
+    crate::git_cmd::run(&repo.git_dir(), ["gc", "--prune=now", "--quiet"]).map(drop)
+}
+
+/// Git's garbage collection removes a tree no ref reaches. The anchor keeps every tree the records name, resolved or
+/// conflicted with its terms, for as long as it runs, then goes; a sweep meanwhile changes none of it.
+#[test]
+fn trees_the_records_name_outlive_git_gc_and_a_sweep_through_the_anchor() {
+    let (dir, mut history) = history();
+    let trees = written_trees(&mut history);
+    name_trees(&mut history, &trees);
+    churn(&mut history, 4);
+    history.repo().sweep().unwrap();
+    history.repo().anchored(|| collect_garbage(history.repo())).unwrap();
+    let fresh = JjHistory::new(Repo::open(&dir.path().join("store"), &opts()).unwrap());
+    for tree in &trees {
+        assert!(fresh.trees().file(tree, "f").unwrap().is_some(), "{tree:?} reads after gc");
+    }
+    let conflicted = fresh.trees().file(&trees[3], "f").unwrap().unwrap().bytes.into_vec();
+    assert!(String::from_utf8(conflicted).unwrap().contains("side 1"), "the conflict reads with its sides");
+    let refs = crate::git_cmd::run(&history.repo().git_dir(), ["for-each-ref", anchor::ANCHOR_REF]).unwrap();
+    assert!(refs.stdout.is_empty(), "the anchor goes once git is done");
+    assert!(fresh.repo().fsck(FsckDepth::Full).unwrap().problems.is_empty());
+
+    name_trees(&mut history, &[]);
+    save(&mut history, |lanes, nodes| {
+        for at in 1..=4 {
+            lanes.put_lane(nodes, &lane(CopyId(at), LaneState::Active)).unwrap();
+        }
+    });
+    history.repo().anchored(|| collect_garbage(history.repo())).unwrap();
+    assert!(history.trees().file(&trees[0], "f").is_err(), "a tree nothing names is collected");
+}
+
+/// A full check reads every record node and every tree the records name: a node missing or altered, or a named tree
+/// git no longer has, is a problem; a sample reads only the head and its top node.
+#[test]
+fn a_full_check_finds_a_missing_or_altered_node_and_a_named_tree_that_does_not_read() {
+    let check = |history: &JjHistory, depth| history.repo().fsck(depth).unwrap().problems;
+    let (_dir, mut history) = history();
+    let trees = written_trees(&mut history);
+    name_trees(&mut history, &trees);
+    assert_eq!(check(&history, FsckDepth::Full), Vec::<String>::new());
+
+    let nodes = history.repo().root().join("records/nodes");
+    let head = history.repo().git_store().head().unwrap();
+    let mut named = HashSet::new();
+    records::walk(history.nodes(), head.records, &mut named, &|_| false, &mut |_| Ok(())).unwrap();
+    let inner = named.iter().find(|id| Some(**id) != head.records).unwrap();
+    let path = |id: &NodeId| {
+        let hex = crate::lanes::ids::hex(&id.0);
+        nodes.join(&hex[..2]).join(&hex[2..])
+    };
+    let bytes = std::fs::read(path(inner)).unwrap();
+    std::fs::write(path(inner), b"altered").unwrap();
+    assert!(check(&history, FsckDepth::Full).iter().any(|p| p.contains("records do not read")), "altered");
+    assert_eq!(check(&history, FsckDepth::Sample), Vec::<String>::new(), "a sample reads only the top node");
+    std::fs::remove_file(path(inner)).unwrap();
+    assert!(check(&history, FsckDepth::Full).iter().any(|p| p.contains("records do not read")), "missing");
+    std::fs::write(path(inner), bytes).unwrap();
+    std::fs::remove_file(path(&head.records.unwrap())).unwrap();
+    assert!(check(&history, FsckDepth::Sample).iter().any(|p| p.contains("top node")), "a missing top node");
+
+    let (_dir, mut history) = self::history();
+    let missing = TreeId::new(&[7; 20]).unwrap();
+    name_trees(&mut history, &[missing]);
+    let problems = check(&history, FsckDepth::Full);
+    assert!(problems.iter().any(|p| p.contains("tree the records name does not read")), "{problems:?}");
+
+    let (_dir, mut history) = self::history();
+    let trees = written_trees(&mut history);
+    name_trees(&mut history, &trees[..1]);
+    let git_dir = history.repo().git_dir();
+    let listed = crate::git_cmd::run(&git_dir, ["ls-tree", &git_tree_of(&trees[0]).unwrap().hex()]).unwrap().stdout;
+    let blob = String::from_utf8(listed).unwrap().split_whitespace().nth(2).unwrap().to_string();
+    std::fs::remove_file(git_dir.join("objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+    let problems = check(&history, FsckDepth::Full);
+    assert!(problems.iter().any(|p| p.contains("does not read whole")), "a file inside it is gone: {problems:?}");
 }

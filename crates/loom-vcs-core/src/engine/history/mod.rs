@@ -3,6 +3,8 @@
 mod markers;
 mod trees;
 
+pub(crate) use self::trees::git_tree_of;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 

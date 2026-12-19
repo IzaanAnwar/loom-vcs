@@ -1,6 +1,7 @@
-//! The store's consistency check: every operation and view loads, every commit a view names is readable, every such
-//! commit is reachable from a git ref (so git's garbage collection could never remove it), git's own connectivity
-//! holds, and the provenance log parses.
+//! The store's consistency check: the head reads, every operation and view loads, every commit a view names is
+//! readable, every such commit is reachable from a git ref (so git's garbage collection could never remove it), git's
+//! own connectivity holds, every record node is whole, every tree the records name reads, and the provenance log
+//! parses.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -9,12 +10,15 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_heads_store::OpHeadsStore as _;
 use jj_lib::op_store::{OperationId, RefTarget, View};
 
+use super::nodes::DiskNodes;
 use super::provenance;
-use super::{GitStore, import_check};
+use super::{GitStore, REPO_DIR, import_check};
 use crate::engine::model::block_on;
 use crate::engine::store::{FsckDepth, FsckReport};
 use crate::error::{EngineContext as _, Result};
 use crate::git_cmd;
+use crate::lanes::records;
+use crate::lanes::trie::{NodeStore as _, Root};
 
 /// Operations read by a sample check, newest first from each head.
 const SAMPLE_OPERATIONS: usize = 100;
@@ -42,6 +46,10 @@ fn commits_of(view: &View, out: &mut BTreeSet<CommitId>) {
 
 pub(crate) fn fsck(store: &GitStore, depth: FsckDepth) -> Result<FsckReport> {
     let mut report = FsckReport::default();
+    match store.head() {
+        Ok(head) => check_records(store, head.records, depth, &mut report),
+        Err(e) => report.problems.push(format!("the head does not read: {e}")),
+    }
     let op_store = &store.stores.op_store;
     let heads = block_on(store.stores.op_heads.get_op_heads()).ctx("reading operation heads")?;
     if heads.is_empty() {
@@ -122,10 +130,45 @@ pub(crate) fn fsck(store: &GitStore, depth: FsckDepth) -> Result<FsckReport> {
             }
         }
     }
+    if depth != FsckDepth::Sample {
+        let ops = store.root.join(REPO_DIR).join("op_store/operations");
+        let named: HashSet<String> = seen.iter().map(|id| id.hex()).collect();
+        for entry in std::fs::read_dir(&ops).map_err(crate::Error::io(ops.display()))?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !named.contains(&name) && !name.starts_with('.') {
+                report.unnamed_operations.push(name);
+            }
+        }
+        report.unnamed_operations.sort();
+    }
     if depth == FsckDepth::Reindex {
         store.stores.index.reinit().ctx("clearing the commit index")?;
     }
     Ok(report)
+}
+
+/// The records at `root`: a sample reads their top node; a full check reads every node and every tree they name.
+fn check_records(store: &GitStore, root: Root, depth: FsckDepth, report: &mut FsckReport) {
+    let nodes = DiskNodes::new(&store.root);
+    let Some(top) = root else { return };
+    if depth == FsckDepth::Sample {
+        if let Err(e) = nodes.get(&top) {
+            report.problems.push(format!("the records' top node does not read: {e}"));
+        }
+        return;
+    }
+    if let Err(e) = records::walk(&nodes, root, &mut HashSet::new(), &|_| false, &mut |_| Ok(())) {
+        report.problems.push(format!("the records do not read: {e}"));
+        return;
+    }
+    let trees = match store.named_trees() {
+        Ok(trees) => trees,
+        Err(e) => return report.problems.push(format!("the trees the records name cannot be listed: {e}")),
+    };
+    let asked: String = trees.iter().map(|tree| format!("{}\n", tree.hex())).collect();
+    if let Err(e) = git_cmd::run_with_input(&store.git_dir, ["rev-list", "--objects", "--stdin"], asked.as_bytes()) {
+        report.problems.push(format!("a tree the records name does not read whole: {e}"));
+    }
 }
 
 /// The commits that `commits` reach and no git ref does. A ref that leads nowhere protects nothing, and git would list

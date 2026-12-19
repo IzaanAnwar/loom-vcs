@@ -18,6 +18,7 @@
 //! once there are more than a bound (`keep`), so fetch stays fast. Nothing is ever pruned: the engine cannot
 //! garbage-collect, and repacking keeps unreachable objects.
 
+pub(crate) mod anchor;
 pub(crate) mod backend;
 pub(crate) mod durable;
 mod fsck;

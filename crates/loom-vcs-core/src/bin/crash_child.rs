@@ -18,6 +18,7 @@
 //!   write <parent> <f> <text> write a file on a commit, as a change of its own
 //!   rebase <change> <commit>  rebase a change (and its descendants) onto a commit
 //!   records <n>               publish n records-only writes, each handing out one more number
+//!   sweep                     sweep the records' nodes
 
 use std::path::Path;
 
@@ -76,6 +77,7 @@ fn main() {
         ("add", [parent]) => store.add_working_copy(wc, wc_path, Some(&Rev::Commit(parent)), &prov).map(|_| ()),
         ("edit", [commit]) => store.edit_working_copy(wc, wc_path, &Rev::Commit(commit), &prov).map(|_| ()),
         ("fold", []) => store.fold_keep_refs().map(|_| ()),
+        ("sweep", []) => store.sweep().map(|_| ()),
         ("maintain", []) => store.maintain().map(|_| ()),
         ("bundle-import", [file]) => store.bundle_import(Path::new(file), &prov).map(|_| ()),
         ("fetch", [remote, url]) => store.fetch(remote, url, &prov).map(|_| ()),

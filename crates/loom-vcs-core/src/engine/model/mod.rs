@@ -374,6 +374,12 @@ impl Repo {
         self.loader.store()
     }
 
+    /// Runs `collect`, git's garbage collection over `git_dir`, with every tree the records name kept reachable. For
+    /// `gc`, which holds the store alone (`open_alone`).
+    pub fn anchored<T>(&self, collect: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.store.anchored(&self.lock_store()?, collect)
+    }
+
     /// Removes the record nodes no head names any more, unless another sweep is running. For maintenance and for the
     /// commands a person or an agent runs, never for a hook.
     pub fn sweep(&self) -> Result<SweepReport> {
@@ -1253,7 +1259,7 @@ mod tests {
 
     /// An operation becomes current only through `HEAD`: jj's own publish is refused.
     #[test]
-    fn a_stray_publish_of_an_operation_fails_and_publishes_nothing() {
+    fn a_stray_publish_of_an_operation_fails_publishes_nothing_and_a_full_check_lists_it() {
         let (_dir, store) = store();
         let head = store.store.head().unwrap();
         let repo = store.head().unwrap();
@@ -1263,9 +1269,13 @@ mod tests {
         let builder = tx.repo_mut().new_commit(vec![repo.store().root_commit_id().clone()], tree).detach();
         block_on(write_unique(tx.repo_mut(), builder)).unwrap();
         let operation = block_on(tx.write("stray")).unwrap();
+        let stray = operation.operation().id().hex();
         assert!(block_on(operation.publish()).is_err());
         assert_eq!(store.store.head().unwrap(), head);
         assert_eq!(store.op_heads().unwrap(), vec![head.op.hex()]);
+        let full = store.fsck(FsckDepth::Full).unwrap();
+        assert_eq!((full.unnamed_operations, full.problems), (vec![stray], vec![]));
+        assert!(store.fsck(FsckDepth::Sample).unwrap().unnamed_operations.is_empty(), "a sample lists none");
     }
 
     #[test]

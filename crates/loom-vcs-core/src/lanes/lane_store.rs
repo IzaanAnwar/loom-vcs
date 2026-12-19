@@ -6,7 +6,9 @@
 //! that lane's path.
 
 use super::codec::{self, Reader, Writer};
-use super::ids::{CopyId, GenId};
+use std::collections::BTreeSet;
+
+use super::ids::{CopyId, GenId, TreeId};
 use super::lane::{Binding, Lane, LaneState, Retired};
 use super::name_key::NameKey;
 use super::trie::{self, NodeId, NodeStore, Root};
@@ -185,6 +187,24 @@ impl LaneRoot {
     }
 
     /// Every trie the lanes keep, with whether each value of it is the root of a trie of its own.
+    /// Every tree the lanes name: each generation's, live, being published or retired, and each retired generation's
+    /// last capture. What git's garbage collection must keep, and what a full check reads.
+    pub fn trees(&self, nodes: &dyn NodeStore) -> Result<BTreeSet<TreeId>> {
+        let mut trees = BTreeSet::new();
+        for (_, value) in trie::entries(nodes, self.lanes)? {
+            let lane = codec::decode_lane(&value)?;
+            let pending = lane.pending.iter().flat_map(|pending| pending.next.iter().chain(&pending.prior));
+            trees.extend(lane.live.iter().chain(pending).map(|generation| generation.seen.clone()));
+        }
+        for (_, inner) in trie::entries(nodes, self.retired)? {
+            for (_, value) in trie::entries(nodes, Some(node_id_of(&inner)?))? {
+                let retired = codec::decode_retired(&value)?;
+                trees.extend([retired.generation.seen, retired.last_capture]);
+            }
+        }
+        Ok(trees)
+    }
+
     pub fn tries(&self) -> [(Root, Nesting); 6] {
         [
             (self.lanes, Nesting::Flat),
