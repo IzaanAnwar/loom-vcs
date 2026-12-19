@@ -1,8 +1,9 @@
 //! Every lane, retired generation and foreign entry of a store, as one value an operation can name.
 //!
-//! Lanes, name keys, retired generations and foreign entries are separate tries. Retired generations and foreign
-//! entries are kept per copy, in a trie of their own under the copy's key, so listing one copy's retired generations
-//! reads only that copy's trie, and a save of one lane rewrites only that lane's path.
+//! Lanes, name keys, archived names, retired generations, the slots they are in, and foreign entries are separate
+//! tries. Retired generations, slots and foreign entries are kept per copy, and archived copies per name, each in a
+//! trie of their own under the outer key, so listing one copy's retired generations reads only that copy's trie, and a save of one lane rewrites only
+//! that lane's path.
 
 use super::codec::{self, Reader, Writer};
 use super::ids::{CopyId, GenId};
@@ -16,14 +17,18 @@ use crate::{Error, Result};
 pub struct LaneRoot {
     lanes: Root,
     names: Root,
+    /// Every copy archived under a name key, so a name a person still uses after its copy closed finds that copy.
+    archived: Root,
     retired: Root,
+    /// Each retired generation's slot, to the generation: what a slot holds is one lookup, and two never share one.
+    slots: Root,
     foreign: Root,
     next_number: u64,
 }
 
 impl Default for LaneRoot {
     fn default() -> Self {
-        Self { lanes: None, names: None, retired: None, foreign: None, next_number: 1 }
+        Self { lanes: None, names: None, archived: None, retired: None, slots: None, foreign: None, next_number: 1 }
     }
 }
 
@@ -54,6 +59,7 @@ impl LaneRoot {
             if holder == Some(lane.id) {
                 self.names = trie::remove(nodes, self.names, key)?;
             }
+            self.archived = set_nested(nodes, self.archived, key, &lane.id.0.to_be_bytes(), Some(&[]))?;
         } else {
             match holder {
                 Some(other) if other != lane.id => {
@@ -74,9 +80,15 @@ impl LaneRoot {
         found.map(|b| Ok(CopyId(u64_of(&b, "a name key's copy")?))).transpose()
     }
 
+    /// The archived copies that had a name key, oldest first.
+    pub fn archived_named(&self, nodes: &dyn NodeStore, key: &NameKey) -> Result<Vec<CopyId>> {
+        let all = nested(nodes, self.archived, key.as_str().as_bytes())?;
+        all.iter().map(|(id, _)| Ok(CopyId(u64_of(id, "an archived copy's id")?))).collect()
+    }
+
     /// The copy's retired generations, oldest first.
     pub fn retired(&self, nodes: &dyn NodeStore, copy: CopyId) -> Result<Vec<Retired>> {
-        let mut all = self.nested(nodes, self.retired, copy)?;
+        let mut all = nested(nodes, self.retired, &copy.0.to_be_bytes())?;
         all.sort_by(|a, b| a.0.cmp(&b.0));
         all.into_iter().map(|(_, v)| codec::decode_retired(&v)).collect()
     }
@@ -93,34 +105,80 @@ impl LaneRoot {
         found.map(|value| codec::decode_retired(&value)).transpose()
     }
 
+    /// The retired generation of the copy whose slot is `slot`: one lookup, whatever the copy's count.
+    pub fn retired_in_slot(&self, nodes: &dyn NodeStore, copy: CopyId, slot: GenId) -> Result<Option<Retired>> {
+        let Some(inner) = trie::get(nodes, self.slots, &copy.0.to_be_bytes())? else { return Ok(None) };
+        let Some(generation) = trie::get(nodes, Some(node_id_of(&inner)?), &slot.0.to_be_bytes())? else {
+            return Ok(None);
+        };
+        self.retired_generation(nodes, copy, GenId(u64_of(&generation, "a slot's generation")?))
+    }
+
+    /// Stores a retired generation and its slot together. A slot another retired generation is in is refused: two
+    /// generations never share one path.
     pub fn put_retired(&mut self, nodes: &mut dyn NodeStore, copy: CopyId, retired: &Retired) -> Result<()> {
+        let generation = retired.generation.id;
+        if let Some(other) = self.retired_in_slot(nodes, copy, retired.slot)?
+            && other.generation.id != generation
+        {
+            return Err(Error::Refused(format!(
+                "slot {} of copy {copy} holds retired generation {}; generation {generation} cannot retire there",
+                retired.slot, other.generation.id
+            )));
+        }
+        let (copy_key, key) = (copy.0.to_be_bytes(), generation.0.to_be_bytes());
+        if let Some(before) = self.retired_generation(nodes, copy, generation)?
+            && before.slot != retired.slot
+        {
+            self.slots = set_nested(nodes, self.slots, &copy_key, &before.slot.0.to_be_bytes(), None)?;
+        }
         let value = codec::encode_retired(retired)?;
-        self.retired = set_nested(nodes, self.retired, copy, &retired.generation.id.0.to_be_bytes(), Some(&value))?;
+        self.retired = set_nested(nodes, self.retired, &copy_key, &key, Some(&value))?;
+        self.slots = set_nested(nodes, self.slots, &copy_key, &retired.slot.0.to_be_bytes(), Some(&key))?;
         Ok(())
     }
 
+    /// Removes a retired generation and its slot together.
     pub fn remove_retired(&mut self, nodes: &mut dyn NodeStore, copy: CopyId, generation: GenId) -> Result<()> {
-        self.retired = set_nested(nodes, self.retired, copy, &generation.0.to_be_bytes(), None)?;
+        let Some(retired) = self.retired_generation(nodes, copy, generation)? else { return Ok(()) };
+        let copy_key = copy.0.to_be_bytes();
+        self.retired = set_nested(nodes, self.retired, &copy_key, &generation.0.to_be_bytes(), None)?;
+        self.slots = set_nested(nodes, self.slots, &copy_key, &retired.slot.0.to_be_bytes(), None)?;
         Ok(())
     }
 
     /// Entries found in the copy's area that loom did not make, in the order they were found.
     pub fn foreign(&self, nodes: &dyn NodeStore, copy: CopyId) -> Result<Vec<Binding>> {
-        let mut all = self.nested(nodes, self.foreign, copy)?;
-        all.sort_by(|a, b| a.0.cmp(&b.0));
-        all.into_iter().map(|(_, v)| codec::decode_binding(&v)).collect()
+        let all = nested(nodes, self.foreign, &copy.0.to_be_bytes())?;
+        let mut found = all
+            .into_iter()
+            .map(|(binding, order)| Ok((u64_of(&order, "a foreign entry's order")?, codec::decode_binding(&binding)?)))
+            .collect::<Result<Vec<_>>>()?;
+        found.sort_by_key(|(order, _)| *order);
+        Ok(found.into_iter().map(|(_, binding)| binding).collect())
     }
 
-    pub fn add_foreign(&mut self, nodes: &mut dyn NodeStore, copy: CopyId, entry: &Binding) -> Result<()> {
-        let key = self.allocate().to_be_bytes();
-        self.foreign = set_nested(nodes, self.foreign, copy, &key, Some(&codec::encode_binding(entry)?))?;
-        Ok(())
+    /// Whether the entry is recorded as the copy's foreign entry: one lookup, however many are recorded.
+    pub fn is_foreign(&self, nodes: &dyn NodeStore, copy: CopyId, entry: &Binding) -> Result<bool> {
+        let Some(inner) = trie::get(nodes, self.foreign, &copy.0.to_be_bytes())? else { return Ok(false) };
+        Ok(trie::get(nodes, Some(node_id_of(&inner)?), &codec::encode_binding(entry)?)?.is_some())
+    }
+
+    /// Records a foreign entry of the copy. Returns false, recording nothing, when it is recorded already.
+    pub fn add_foreign(&mut self, nodes: &mut dyn NodeStore, copy: CopyId, entry: &Binding) -> Result<bool> {
+        if self.is_foreign(nodes, copy, entry)? {
+            return Ok(false);
+        }
+        let order = self.allocate().to_be_bytes();
+        let key = codec::encode_binding(entry)?;
+        self.foreign = set_nested(nodes, self.foreign, &copy.0.to_be_bytes(), &key, Some(&order))?;
+        Ok(true)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut w = Writer::default();
         w.u8(codec::LANE_FORMAT);
-        for root in [self.lanes, self.names, self.retired, self.foreign] {
+        for root in [self.lanes, self.names, self.archived, self.retired, self.slots, self.foreign] {
             put_root(&mut w, root);
         }
         w.u64(self.next_number);
@@ -132,31 +190,30 @@ impl LaneRoot {
         if r.u8()? != codec::LANE_FORMAT {
             return Err(Error::Refused("the lane root is in another lane format; it is left unchanged".into()));
         }
-        let (lanes, names, retired, foreign) =
-            (get_root(&mut r)?, get_root(&mut r)?, get_root(&mut r)?, get_root(&mut r)?);
+        let (lanes, names, archived) = (get_root(&mut r)?, get_root(&mut r)?, get_root(&mut r)?);
+        let (retired, slots, foreign) = (get_root(&mut r)?, get_root(&mut r)?, get_root(&mut r)?);
         let next_number = r.u64()?;
         r.end()?;
-        Ok(Self { lanes, names, retired, foreign, next_number })
-    }
-
-    fn nested(&self, nodes: &dyn NodeStore, top: Root, copy: CopyId) -> Result<Vec<trie::Entry>> {
-        match trie::get(nodes, top, &copy.0.to_be_bytes())? {
-            None => Ok(vec![]),
-            Some(inner) => trie::entries(nodes, Some(node_id_of(&inner)?)),
-        }
+        Ok(Self { lanes, names, archived, retired, slots, foreign, next_number })
     }
 }
 
-fn set_nested(nodes: &mut dyn NodeStore, top: Root, copy: CopyId, key: &[u8], value: Option<&[u8]>) -> Result<Root> {
-    let copy_key = copy.0.to_be_bytes();
-    let inner = trie::get(nodes, top, &copy_key)?.map(|b| node_id_of(&b)).transpose()?;
+fn nested(nodes: &dyn NodeStore, top: Root, outer: &[u8]) -> Result<Vec<trie::Entry>> {
+    match trie::get(nodes, top, outer)? {
+        None => Ok(vec![]),
+        Some(inner) => trie::entries(nodes, Some(node_id_of(&inner)?)),
+    }
+}
+
+fn set_nested(nodes: &mut dyn NodeStore, top: Root, outer: &[u8], key: &[u8], value: Option<&[u8]>) -> Result<Root> {
+    let inner = trie::get(nodes, top, outer)?.map(|b| node_id_of(&b)).transpose()?;
     let inner = match value {
         Some(value) => Some(trie::insert(nodes, inner, key, value)?),
         None => trie::remove(nodes, inner, key)?,
     };
     match inner {
-        Some(inner) => Ok(Some(trie::insert(nodes, top, &copy_key, &inner.0)?)),
-        None => trie::remove(nodes, top, &copy_key),
+        Some(inner) => Ok(Some(trie::insert(nodes, top, outer, &inner.0)?)),
+        None => trie::remove(nodes, top, outer),
     }
 }
 

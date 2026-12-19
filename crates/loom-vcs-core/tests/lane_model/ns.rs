@@ -20,7 +20,6 @@ pub enum Place {
     /// The copy's name.
     Name,
     Slot(Num),
-    Reclaim(Num),
     /// Wherever a foreign process moved something to, one place per move.
     Away(Num),
 }
@@ -28,7 +27,6 @@ pub enum Place {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Op {
     Make(Place, Entry),
-    Remove(Place),
     Rename { from: Place, to: Place },
     Exchange(Place, Place),
 }
@@ -63,10 +61,6 @@ impl Names {
     /// Makes an entry; fails if the place is taken.
     pub fn make(&mut self, place: Place, entry: Entry) -> bool {
         self.push(Op::Make(place, entry), |n| !n.contains_key(&place))
-    }
-
-    pub fn remove(&mut self, place: Place) -> bool {
-        self.push(Op::Remove(place), |n| n.contains_key(&place))
     }
 
     /// A rename that never replaces: it fails if the source is missing or the destination is taken.
@@ -109,9 +103,6 @@ fn apply(names: &mut BTreeMap<Place, Entry>, op: Op) {
     match op {
         Op::Make(place, entry) => {
             names.insert(place, entry);
-        }
-        Op::Remove(place) => {
-            names.remove(&place);
         }
         Op::Rename { from, to } => {
             let entry = names.remove(&from).expect("checked when pushed");

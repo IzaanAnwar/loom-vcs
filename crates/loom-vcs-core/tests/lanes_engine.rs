@@ -1,5 +1,5 @@
 //! The lane engine over the memory backend and history: what a person and a writer in the copy see through create,
-//! update and archive, interrupted runs, foreign entries, reclaim, and a store at scale.
+//! update and archive, interrupted runs, foreign entries, prunes, and a store at scale.
 
 #[path = "lanes_engine/captures.rs"]
 mod captures;
@@ -7,8 +7,8 @@ mod captures;
 mod contention;
 #[path = "lanes_engine/fixture.rs"]
 mod fixture;
-#[path = "lanes_engine/reclaim.rs"]
-mod reclaim;
+#[path = "lanes_engine/prune.rs"]
+mod prune;
 #[path = "lanes_engine/recovery.rs"]
 mod recovery;
 #[path = "lanes_engine/scale.rs"]
@@ -16,11 +16,11 @@ mod scale;
 
 use loom_vcs_core::Error;
 use loom_vcs_core::lanes::decide::Obstruction;
-use loom_vcs_core::lanes::engine::{Op, Step};
+use loom_vcs_core::lanes::engine::{Behind, Chain, Op, Step, Why};
 use loom_vcs_core::lanes::history::{ChangeTree, History};
 use loom_vcs_core::lanes::lane::LaneState;
 
-use self::fixture::{Store, run_to};
+use self::fixture::{Store, run_to, text};
 
 #[test]
 fn a_new_copy_shows_its_change_and_an_update_publishes_where_the_change_moved() {
@@ -87,10 +87,87 @@ fn a_write_through_the_old_generation_during_the_publish_is_carried_and_publishe
     outside.write(&old, "late.txt", Some(b"written while the copy moved")).unwrap();
     let report = run.finish().unwrap();
 
-    assert!(report.chained, "{report:?}");
+    assert_eq!((report.chain, report.behind.clone()), (Chain::Published, Some(Behind::Current)), "{report:?}");
     assert_eq!(store.change_file("late.txt").as_deref(), Some("written while the copy moved"));
     assert_eq!(store.read(copy, "late.txt").as_deref(), Some("written while the copy moved"));
     assert_eq!(store.read(copy, "a.txt").as_deref(), Some("2"));
+}
+
+/// Late writes land again during the update that publishes the first ones: one chain per operation, so the second
+/// batch is in the change and the report says the copy is behind it.
+#[test]
+fn late_writes_during_the_chained_update_are_carried_and_reported_as_behind() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let first = store.lane(copy).live.unwrap().binding;
+    store.move_change(&[("a.txt", "2")]);
+
+    let outside = store.outside.clone();
+    let mut lanes = store.lanes();
+    let mut run = lanes.start(copy, Op::Update).unwrap();
+    run_to(&mut run, Step::WindowCapture);
+    outside.write(&first, "late.txt", Some(b"one")).unwrap();
+    run.step().unwrap();
+    run_to(&mut run, Step::WindowCapture);
+    outside.write(&first, "later.txt", Some(b"two")).unwrap();
+    let report = run.finish().unwrap();
+
+    assert_eq!(report.chain, Chain::LimitReached, "{report:?}");
+    assert!(matches!(report.behind, Some(Behind::Behind { .. })), "{report:?}");
+    assert_eq!(store.change_file("later.txt").as_deref(), Some("two"), "carried into the change");
+    assert_eq!(store.read(copy, "later.txt"), None, "not published yet");
+    assert_eq!(store.lanes().update(copy).unwrap().behind, Some(Behind::Current));
+    assert_eq!(store.read(copy, "later.txt").as_deref(), Some("two"));
+}
+
+/// The update that would publish late writes stops: the report says so, and the writes are in the change.
+#[test]
+fn a_chained_update_that_stops_is_reported() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let place = store.lane(copy).place;
+    let first = store.lane(copy).live.unwrap().binding;
+    store.move_change(&[("a.txt", "2")]);
+
+    let outside = store.outside.clone();
+    let mut lanes = store.lanes();
+    let mut run = lanes.start(copy, Op::Update).unwrap();
+    run_to(&mut run, Step::WindowCapture);
+    outside.write(&first, "late.txt", Some(b"late")).unwrap();
+    run.step().unwrap();
+    outside.take_name(&place, &[("theirs.txt", b"theirs")]).unwrap();
+    let report = run.finish().unwrap();
+
+    assert_eq!(report.chain, Chain::Stopped(Obstruction::ForeignAtName), "{report:?}");
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
+}
+
+/// A stopped copy says where it stands: an update helps when the change moved, and none helps when it is gone.
+#[test]
+fn a_stopped_copy_reports_how_far_behind_its_change_it_is() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let place = store.lane(copy).place;
+    store.outside.take_name(&place, &[("theirs.txt", b"theirs")]).unwrap();
+    store.move_change(&[("a.txt", "2")]);
+    let report = store.lanes().update(copy).unwrap();
+    assert_eq!(report.obstruction, Some(Obstruction::ForeignAtName));
+    assert!(matches!(report.behind, Some(Behind::Behind { .. })), "{report:?}");
+
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let change = store.change.clone();
+    store.history.set_change(&change, ChangeTree::Gone);
+    store.write(copy, "mine.txt", "edit");
+    let report = store.lanes().update(copy).unwrap();
+    assert_eq!((report.obstruction, report.behind.clone()), (Some(Obstruction::ChangeGone), Some(Behind::ChangeGone)));
+    let [backup] = &report.backups[..] else { panic!("the copy's edit is backed up: {report:?}") };
+    assert_eq!(backup.why, Why::ChangeGone);
+    assert_eq!(
+        store.history.trees().file(&backup.tree, "mine.txt").unwrap().map(|f| text(f.bytes)).as_deref(),
+        Some("edit")
+    );
+    assert_eq!(store.lanes().archive(copy).unwrap().behind, None, "an archived copy stands nowhere");
 }
 
 #[test]

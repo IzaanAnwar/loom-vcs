@@ -20,6 +20,7 @@ pub fn as_lane(model: &world::Lane) -> Lane {
         live: model.live.map(as_gen),
         pending: model.pending.as_ref().map(|p| lane::Pending {
             kind: p.kind,
+            slot: GenId(p.slot.into()),
             next: p.next.map(as_gen),
             prior: p.prior.map(as_gen),
         }),

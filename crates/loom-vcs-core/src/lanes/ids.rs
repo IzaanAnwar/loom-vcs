@@ -30,7 +30,7 @@ counted_id!(
 );
 counted_id!(
     /// A generation: a whole tree of a copy, built privately and never changed by loom once published. The same
-    /// number names its build directory, its slot and its place while it is reclaimed.
+    /// number names its build directory and its slot.
     GenId
 );
 
@@ -82,10 +82,6 @@ content_id!(
     /// An operation in the history's log.
     OpId
 );
-
-/// One boot of the machine. A process cannot outlive the boot it started in, which is what the boot proof rests on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BootId(pub [u8; 16]);
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()

@@ -7,7 +7,8 @@ mod bytes;
 
 pub(crate) use self::bytes::{Reader, Writer};
 
-use super::ids::{BootId, ChangeId, CopyId, GenId, TreeId};
+use super::decide::prune::State as PruneState;
+use super::ids::{ChangeId, CopyId, GenId, TreeId};
 use super::lane::{BackendKind, Binding, Gen, Lane, LaneState, Pending, PendingKind, Retired};
 use super::name_key::NameKey;
 use crate::{Error, Result};
@@ -24,7 +25,7 @@ pub fn encode_lane(lane: &Lane) -> Result<Vec<u8>> {
     match &lane.pending {
         None => w.u8(0),
         Some(p) => {
-            w.u8(1).u8(pending_code(p.kind));
+            w.u8(1).u8(pending_code(p.kind)).u64(p.slot.0);
             put_optional_gen(&mut w, p.next.as_ref());
             put_optional_gen(&mut w, p.prior.as_ref());
             &mut w
@@ -48,7 +49,8 @@ pub fn decode_lane(bytes: &[u8]) -> Result<Lane> {
         1 => {
             let kind_code = r.u8()?;
             let kind = pending_kind(&r, kind_code)?;
-            Some(Pending { kind, next: get_optional_gen(&mut r)?, prior: get_optional_gen(&mut r)? })
+            let slot = GenId(r.u64()?);
+            Some(Pending { kind, slot, next: get_optional_gen(&mut r)?, prior: get_optional_gen(&mut r)? })
         }
         n => return Err(r.corrupt(&format!("pending marker {n}"))),
     };
@@ -60,7 +62,15 @@ pub fn encode_retired(retired: &Retired) -> Result<Vec<u8>> {
     let mut w = header();
     put_gen(&mut w, &retired.generation);
     w.u64(retired.slot.0);
-    w.bytes(retired.change.as_bytes()).fixed(&retired.boot.0).u8(u8::from(retired.unlinking));
+    match &retired.change {
+        None => w.u8(0),
+        Some(change) => w.u8(1).bytes(change.as_bytes()),
+    };
+    w.u8(match retired.prune {
+        PruneState::Retired => 0,
+        PruneState::Removing => 1,
+        PruneState::RootRemoving => 2,
+    });
     w.bytes(retired.last_capture.as_bytes());
     w.finish()
 }
@@ -69,16 +79,20 @@ pub fn decode_retired(bytes: &[u8]) -> Result<Retired> {
     let mut r = open(bytes, "a retired generation")?;
     let generation = get_gen(&mut r)?;
     let slot = GenId(r.u64()?);
-    let change = ChangeId::new(r.bytes()?)?;
-    let boot = BootId(r.fixed()?);
-    let unlinking = match r.u8()? {
-        0 => false,
-        1 => true,
-        n => return Err(r.corrupt(&format!("unlinking flag {n}"))),
+    let change = match r.u8()? {
+        0 => None,
+        1 => Some(ChangeId::new(r.bytes()?)?),
+        n => return Err(r.corrupt(&format!("change marker {n}"))),
+    };
+    let prune = match r.u8()? {
+        0 => PruneState::Retired,
+        1 => PruneState::Removing,
+        2 => PruneState::RootRemoving,
+        n => return Err(r.corrupt(&format!("prune state {n}"))),
     };
     let last_capture = TreeId::new(r.bytes()?)?;
     r.end()?;
-    Ok(Retired { generation, slot, change, boot, unlinking, last_capture })
+    Ok(Retired { generation, slot, change, prune, last_capture })
 }
 
 pub fn encode_binding(binding: &Binding) -> Result<Vec<u8>> {

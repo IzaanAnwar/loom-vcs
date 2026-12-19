@@ -1,15 +1,14 @@
 //! The memory backend's state, and what the outside world can do to it (see `Outside`): write into a generation through its name or
-//! through a held directory, take a copy's name, plant an entry in loom's area, hold a generation, and reboot.
+//! through a held directory, take a copy's name, plant an entry in loom's area, move a generation away, and hold one.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use super::trees::tree_of;
 use crate::lanes::backend::{Epoch, HeldBy, Holder};
-use crate::lanes::decide::area::AreaEntry;
 use crate::lanes::history::{FileBytes, Trees};
-use crate::lanes::ids::{BootId, GenId, TreeId};
+use crate::lanes::ids::{GenId, TreeId};
 use crate::lanes::lane::{BackendKind, Binding};
 use crate::{Error, Result};
 
@@ -38,29 +37,99 @@ impl Entry {
 #[derive(Default)]
 pub(super) struct Area {
     pub name: Option<Entry>,
-    pub slots: BTreeMap<GenId, Entry>,
-    pub reclaim: BTreeMap<GenId, Entry>,
+    pub slots: Paths<GenId>,
+    /// The prune area, by the fresh name each move takes.
+    pub prune: Paths<u64>,
     /// The build log: each build's number and the identity it was made with.
     pub log: BTreeMap<GenId, u64>,
+    /// The build log by identity.
+    pub built: BTreeMap<u64, GenId>,
     /// What a sweep judged at each path, by identity.
     pub settled: BTreeMap<AreaPath, u64>,
 }
 
-/// A path in a copy's area.
+/// Entries by path, with the paths whose entry was made, replaced or removed and not judged since: what a sweep reads,
+/// so it costs what changed, as a directory backend's events make it.
+pub(super) struct Paths<K> {
+    entries: BTreeMap<K, Entry>,
+    changed: BTreeSet<K>,
+}
+
+impl<K> Default for Paths<K> {
+    fn default() -> Self {
+        Self { entries: BTreeMap::new(), changed: BTreeSet::new() }
+    }
+}
+
+impl<K: Ord + Copy> Paths<K> {
+    pub fn get(&self, key: &K) -> Option<&Entry> {
+        self.entries.get(key)
+    }
+
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub fn insert(&mut self, key: K, entry: Entry) -> Option<Entry> {
+        self.changed.insert(key);
+        self.entries.insert(key, entry)
+    }
+
+    pub fn insert_if_vacant(&mut self, key: K, entry: Entry) {
+        if !self.contains_key(&key) {
+            self.insert(key, entry);
+        }
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<Entry> {
+        let removed = self.entries.remove(key);
+        if removed.is_some() {
+            self.changed.insert(*key);
+        }
+        removed
+    }
+
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut Entry> {
+        if self.contains_key(key) {
+            self.changed.insert(*key);
+        }
+        self.entries.get_mut(key)
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&Entry) -> bool) {
+        let gone: Vec<K> = self.entries.iter().filter(|(_, entry)| !keep(entry)).map(|(key, _)| *key).collect();
+        for key in gone {
+            self.remove(&key);
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &Entry)> {
+        self.entries.iter()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.values()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn changed(&self) -> Vec<K> {
+        self.changed.iter().copied().collect()
+    }
+
+    /// A sweep judged the path as it is now.
+    pub fn judged(&mut self, key: &K) {
+        self.changed.remove(key);
+    }
+}
+
+/// A path in a copy's area: a slot, or a name in the prune area.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum AreaPath {
     Slot(GenId),
-    Reclaim(GenId),
-}
-
-impl AreaPath {
-    pub(super) fn of(entry: AreaEntry) -> Option<Self> {
-        match entry {
-            AreaEntry::Slot { generation, .. } => Some(AreaPath::Slot(generation)),
-            AreaEntry::Reclaim(generation) => Some(AreaPath::Reclaim(generation)),
-            AreaEntry::Own | AreaEntry::Unknown => None,
-        }
-    }
+    Prune(u64),
 }
 
 /// A generation, or an entry loom did not make: a base tree that is never enumerated, and what was written over it.
@@ -68,55 +137,145 @@ pub(super) struct Generation {
     pub base: TreeId,
     /// Paths written (`Some`) or deleted (`None`) since the generation was built.
     pub files: BTreeMap<String, Option<FileBytes>>,
+    /// Each written path's stamp: a count no other write ever had, so it is the file's identity and ctime at once.
+    pub stamps: BTreeMap<String, u64>,
+    /// Paths no read can open.
+    pub unreadable: BTreeSet<String>,
+    /// Whether a prune removed the files of the base. Their bytes are in the store, so a capture saved them.
+    pub base_removed: bool,
     pub holders: Vec<Holder>,
-    /// The number loom built it under; `None` for an entry another process made.
-    pub id: Option<GenId>,
     /// Counts writes; `captured` is the count a saved capture held.
     pub epoch: Epoch,
     pub captured: Epoch,
-    /// While a reclaim excludes writers: whether one wrote anyway, which breaks the exclusion as a write breaks a
-    /// lease.
-    pub excluded: Option<bool>,
 }
 
-/// A backend step another process acts during, in tests that put a write between two of reclaim's steps.
+impl Generation {
+    pub(super) fn new(base: TreeId, files: BTreeMap<String, Option<FileBytes>>) -> Self {
+        Self {
+            base,
+            files,
+            stamps: BTreeMap::new(),
+            unreadable: BTreeSet::new(),
+            base_removed: false,
+            holders: vec![],
+            epoch: Epoch(0),
+            captured: Epoch(0),
+        }
+    }
+
+    /// Whether a prune left nothing in it.
+    pub(super) fn is_empty(&self) -> bool {
+        self.base_removed && self.files.values().all(Option::is_none)
+    }
+}
+
+/// A backend step another process acts during, in tests that put an act between two of loom's steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum During {
-    Prove,
-    Unlink,
+    /// A build's number is allocated, and its slot not yet checked.
+    Allocate,
+    /// A build is in its slot, and not yet returned.
+    Occupy,
+    /// A capture is saved, and not yet acknowledged to the backend.
+    Captured,
+    Locate,
+    Move,
+    /// An entry that is not the generation was moved out of the slot, and is not yet moved back.
+    MoveBack,
+    Fence,
+    Read,
+    Walk,
+    RemoveRoot,
 }
 
-/// A write another process makes during a backend step.
+/// What another process does during a backend step.
+#[derive(Clone, Debug)]
+pub enum Act {
+    Write {
+        generation: Binding,
+        path: String,
+        bytes: Option<FileBytes>,
+    },
+    ReplaceSlot {
+        place: Binding,
+        generation: GenId,
+        files: Vec<(String, FileBytes)>,
+    },
+    MoveAway {
+        place: Binding,
+        generation: Binding,
+    },
+    PlantPrune {
+        place: Binding,
+        files: Vec<(String, FileBytes)>,
+    },
+    /// Makes an entry in the slot of the build being made, during `Allocate`.
+    PlantBuilding {
+        place: Binding,
+        files: Vec<(String, FileBytes)>,
+    },
+    /// Moves the build just made out of its slot and makes an entry there, during `Occupy`.
+    ReplaceBuilding {
+        place: Binding,
+        files: Vec<(String, FileBytes)>,
+    },
+    TakeName {
+        place: Binding,
+        files: Vec<(String, FileBytes)>,
+    },
+    /// Loom's process stops here: the call fails, and the run ends with it.
+    Stop,
+}
+
 pub(super) struct Scheduled {
     pub during: During,
-    pub generation: Binding,
-    pub path: String,
-    pub bytes: Option<FileBytes>,
+    /// Occurrences of the step to let pass first.
+    pub skip: u32,
+    pub act: Act,
+}
+
+/// What a copy's area holds, as a process that lists it sees it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AreaView {
+    pub name: Option<Binding>,
+    pub slots: BTreeMap<GenId, Binding>,
+    /// Each build loom made, by number, wherever it is now.
+    pub built: BTreeMap<GenId, Binding>,
 }
 
 /// Generations in memory, and every copy's area.
 pub(super) struct State {
-    pub(super) boot: BootId,
     pub(super) areas: BTreeMap<u64, Area>,
     pub(super) generations: BTreeMap<u64, Generation>,
     pub(super) next_identity: u64,
     pub(super) ignored: Vec<String>,
     pub(super) caches: Vec<String>,
     pub(super) locked: Rc<RefCell<BTreeSet<u64>>>,
+    pub(super) prune_locked: Rc<RefCell<BTreeSet<u64>>>,
+    /// Counts writes, for stamps.
+    pub(super) writes: u64,
     pub(super) scheduled: Vec<Scheduled>,
+    /// Generations written since their last saved capture, by identity, in every area.
+    pub(super) dirty: BTreeSet<u64>,
+    /// Entries and generations the backend looked at to list an area, what changed in it, or what was written: the
+    /// work a sweep costs, counted.
+    pub(super) visits: Cell<u64>,
 }
 
 impl State {
-    pub fn new(boot: BootId) -> Self {
+    pub fn new() -> Self {
         Self {
-            boot,
             areas: BTreeMap::new(),
             generations: BTreeMap::new(),
             next_identity: 1,
             ignored: vec![],
             caches: vec![],
             locked: Rc::default(),
+            prune_locked: Rc::default(),
+            writes: 0,
             scheduled: vec![],
+            dirty: BTreeSet::new(),
+            visits: Cell::new(0),
         }
     }
 
@@ -125,7 +284,7 @@ impl State {
         self.ignored.push(prefix.into());
     }
 
-    /// Paths under `prefix` are a declared cache: ignored, and freed from retired generations at once.
+    /// Paths under `prefix` are a declared cache: ignored, and listed but never read by a prune.
     pub fn cache(&mut self, prefix: &str) {
         self.caches.push(prefix.into());
     }
@@ -140,8 +299,8 @@ impl State {
 
     /// What a reader of the copy's name sees at `path`.
     pub fn read_at_name(&self, trees: &dyn Trees, place: &Binding, path: &str) -> Result<Option<FileBytes>> {
-        match self.at_name(place)? {
-            Some(at) => self.read(trees, &at, path),
+        match self.area_of(place)?.name {
+            Some(entry) => self.read(trees, &entry.binding(), path),
             None => Ok(None),
         }
     }
@@ -151,7 +310,8 @@ impl State {
         let generation = self.generation(generation)?;
         match generation.files.get(path) {
             Some(written) => Ok(written.clone()),
-            None => trees.file(&generation.base, path),
+            None if generation.base_removed => Ok(None),
+            None => Ok(trees.file(&generation.base, path)?.map(|file| file.bytes)),
         }
     }
 
@@ -163,29 +323,86 @@ impl State {
 
     /// A writer writing into a generation it holds, wherever that generation now is.
     pub fn write(&mut self, generation: &Binding, path: &str, bytes: Option<&[u8]>) -> Result<()> {
+        self.writes += 1;
+        let stamp = self.writes;
+        self.dirty.insert(number_of(generation)?);
         let generation = self.generation_mut(generation)?;
         generation.files.insert(path.into(), bytes.map(Into::into));
+        generation.stamps.insert(path.into(), stamp);
         generation.epoch.0 += 1;
-        if let Some(broken) = &mut generation.excluded {
-            *broken = true;
-        }
         Ok(())
     }
 
     /// A writer that writes into `generation` when loom next runs the step `during`.
     pub fn write_during(&mut self, during: During, generation: &Binding, path: &str, bytes: Option<&[u8]>) {
         let (generation, path, bytes) = (generation.clone(), path.into(), bytes.map(Into::into));
-        self.scheduled.push(Scheduled { during, generation, path, bytes });
+        self.during(during, 0, Act::Write { generation, path, bytes });
     }
 
-    /// Makes the writes scheduled for the step `during`.
+    /// Another process does `act` when loom runs the step `during`, after letting `skip` runs of it pass.
+    pub fn during(&mut self, during: During, skip: u32, act: Act) {
+        self.scheduled.push(Scheduled { during, skip, act });
+    }
+
+    /// Does what was scheduled for the step `during`.
     pub(super) fn run_scheduled(&mut self, during: During) -> Result<()> {
-        let (now, later) = std::mem::take(&mut self.scheduled).into_iter().partition(|s| s.during == during);
-        self.scheduled = later;
-        for write in now {
-            self.write(&write.generation, &write.path, write.bytes.as_deref())?;
+        self.run_scheduled_on(during, None)
+    }
+
+    /// Does what was scheduled for the step `during`, which acts on the build `building`, if any.
+    pub(super) fn run_scheduled_on(&mut self, during: During, building: Option<GenId>) -> Result<()> {
+        let mut now = vec![];
+        for mut scheduled in std::mem::take(&mut self.scheduled) {
+            if scheduled.during == during && scheduled.skip == 0 {
+                now.push(scheduled.act);
+                continue;
+            }
+            if scheduled.during == during {
+                scheduled.skip -= 1;
+            }
+            self.scheduled.push(scheduled);
+        }
+        let building = || building.ok_or_else(|| Error::Refused("no build is being made".into()));
+        for act in now {
+            match act {
+                Act::PlantBuilding { place, files } => {
+                    let identity = self.foreign_entry_owned(files);
+                    self.area_of_mut(&place)?.slots.insert_if_vacant(building()?, Entry::Foreign(identity));
+                }
+                Act::ReplaceBuilding { place, files } => {
+                    let identity = self.foreign_entry_owned(files);
+                    self.area_of_mut(&place)?.slots.insert(building()?, Entry::Foreign(identity));
+                }
+                Act::Stop => return Err(Error::Unavailable("the process stopped".into())),
+                Act::TakeName { place, files } => {
+                    let identity = self.foreign_entry_owned(files);
+                    self.area_of_mut(&place)?.name = Some(Entry::Foreign(identity));
+                }
+                Act::Write { generation, path, bytes } => self.write(&generation, &path, bytes.as_deref())?,
+                Act::ReplaceSlot { place, generation, files: f } => {
+                    let identity = self.foreign_entry_owned(f);
+                    self.area_of_mut(&place)?.slots.insert(generation, Entry::Foreign(identity));
+                }
+                Act::MoveAway { place, generation } => _ = self.move_away(&place, &generation)?,
+                Act::PlantPrune { place, files: f } => {
+                    let identity = self.foreign_entry_owned(f);
+                    let name = self.new_identity();
+                    self.area_of_mut(&place)?.prune.insert(name, Entry::Foreign(identity));
+                }
+            }
         }
         Ok(())
+    }
+
+    /// What a copy's area holds now.
+    pub fn area_view(&self, place: &Binding) -> Result<AreaView> {
+        // A copy's area is made when it is first locked; until then it holds nothing.
+        let Some(area) = self.areas.get(&number_of(place)?) else { return Ok(AreaView::default()) };
+        Ok(AreaView {
+            name: area.name.map(Entry::binding),
+            slots: area.slots.iter().map(|(generation, entry)| (*generation, entry.binding())).collect(),
+            built: area.log.iter().map(|(generation, identity)| (*generation, binding(*identity))).collect(),
+        })
     }
 
     /// Another process moves the copy away and puts its own entry, holding `files`, at the name.
@@ -196,17 +413,36 @@ impl State {
     }
 
     /// Another process makes an entry holding `files` at a slot path, such as one it held before the slot was
-    /// reclaimed. Nothing happens if the path is taken.
+    /// pruned. Nothing happens if the path is taken.
     pub fn plant_slot(&mut self, place: &Binding, generation: GenId, files: &[(&str, &[u8])]) -> Result<()> {
         let identity = self.foreign_entry(files);
-        self.area_of_mut(place)?.slots.entry(generation).or_insert(Entry::Foreign(identity));
+        self.area_of_mut(place)?.slots.insert_if_vacant(generation, Entry::Foreign(identity));
         Ok(())
     }
 
-    /// Another process makes an entry holding `files` at a generation's reclaim path. Nothing happens if it is taken.
-    pub fn plant_reclaim(&mut self, place: &Binding, generation: GenId, files: &[(&str, &[u8])]) -> Result<()> {
+    /// Another process makes an entry holding `files` at the top of the copy's prune area.
+    pub fn plant_prune(&mut self, place: &Binding, files: &[(&str, &[u8])]) -> Result<()> {
         let identity = self.foreign_entry(files);
-        self.area_of_mut(place)?.reclaim.entry(generation).or_insert(Entry::Foreign(identity));
+        let name = self.new_identity();
+        self.area_of_mut(place)?.prune.insert(name, Entry::Foreign(identity));
+        Ok(())
+    }
+
+    /// Another process moves a generation out of the copy's area, from its slot or the prune area, to a place of its
+    /// own. Returns whether it found it.
+    pub fn move_away(&mut self, place: &Binding, generation: &Binding) -> Result<bool> {
+        let identity = number_of(generation)?;
+        let area = self.area_of_mut(place)?;
+        let at = |entry: &Entry| *entry == Entry::Generation(identity);
+        let before = area.slots.len() + area.prune.len();
+        area.slots.retain(|entry| !at(entry));
+        area.prune.retain(|entry| !at(entry));
+        Ok(area.slots.len() + area.prune.len() < before)
+    }
+
+    /// No read of `path` in `generation` can open it from now on.
+    pub fn make_unreadable(&mut self, generation: &Binding, path: &str) -> Result<()> {
+        self.generation_mut(generation)?.unreadable.insert(path.into());
         Ok(())
     }
 
@@ -218,20 +454,15 @@ impl State {
     }
 
     fn foreign_entry(&mut self, files: &[(&str, &[u8])]) -> u64 {
+        self.foreign_entry_owned(
+            files.iter().map(|(path, bytes)| (path.to_string(), FileBytes::from(*bytes))).collect(),
+        )
+    }
+
+    fn foreign_entry_owned(&mut self, files: Vec<(String, FileBytes)>) -> u64 {
         let identity = self.new_identity();
-        let files = files.iter().map(|(path, bytes)| (path.to_string(), Some(FileBytes::from(*bytes)))).collect();
-        self.generations.insert(
-            identity,
-            Generation {
-                base: tree_of(None),
-                files,
-                holders: vec![],
-                id: None,
-                epoch: Epoch(0),
-                captured: Epoch(0),
-                excluded: None,
-            },
-        );
+        let files = files.into_iter().map(|(path, bytes)| (path, Some(bytes))).collect();
+        self.generations.insert(identity, Generation::new(tree_of(None), files));
         identity
     }
 
@@ -244,14 +475,6 @@ impl State {
     pub fn release(&mut self, generation: &Binding) -> Result<()> {
         self.generation_mut(generation)?.holders.clear();
         Ok(())
-    }
-
-    /// A reboot: every process ends, so only mounts still hold generations.
-    pub fn reboot(&mut self, boot: BootId) {
-        self.boot = boot;
-        for generation in self.generations.values_mut() {
-            generation.holders.retain(|h| h.how == HeldBy::Mount);
-        }
     }
 
     pub(super) fn new_identity(&mut self) -> u64 {

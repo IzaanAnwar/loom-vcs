@@ -54,6 +54,7 @@ pub fn run(w: &mut World, weak: Weakening) {
             Some(Step::Recover)
         }
         Step::RetireNext => retire_next(w, &p),
+        Step::DropNext => drop_next(w, &p),
         Step::RenameBack => rename_back(w),
     };
     match next {
@@ -62,15 +63,12 @@ pub fn run(w: &mut World, weak: Weakening) {
     }
 }
 
-/// The operation is over: the next queued one may start, unless the lane is obstructed.
+/// The operation is over: the next queued one may start. An obstructed one stays queued, for a fresh run once a person
+/// clears what obstructs it.
 fn done(w: &mut World) {
     w.process = None;
-    if w.lane.obstruction.is_none() {
-        if !w.queue.is_empty() {
-            w.queue.remove(0);
-        }
-    } else {
-        w.queue.clear();
+    if w.lane.obstruction.is_none() && !w.queue.is_empty() {
+        w.queue.remove(0);
     }
 }
 
@@ -90,18 +88,37 @@ fn cleanup(w: &mut World, weak: Weakening) -> Option<Step> {
             Some(_) => Naming::NamedOther,
         };
         match area::disposition(AreaEntry::Slot { generation: GenId(n.into()), logged }, naming) {
-            Disposition::RemoveBuild => {
+            Disposition::Abandoned => {
+                // Recorded as loom's own, a foreign entry would be freed by the next prune.
                 w.foreign_removed |= matches!(entry, Entry::Foreign(_));
-                w.bytes_lost |= w.content.get(&n).is_some_and(|c| c.written);
-                w.names.remove(place);
+                // A build a power cut could still undo is made durable before a record names it.
+                if weak != Weakening::NoAbandonFence {
+                    w.names.commit();
+                }
+                abandon(w, n);
             }
             Disposition::Foreign => {
                 w.lane.foreign_found.insert(place);
             }
             Disposition::Keep => {}
+            Disposition::Report => unreachable!("only prune-area entries are reported"),
         }
     }
-    Some(if w.lane.pending.is_some() { Step::Recover } else { Step::Ready })
+    let recovering = w.lane.pending.is_some();
+    w.process.as_mut().expect("running").recovering = recovering;
+    Some(if recovering { Step::Recover } else { Step::Ready })
+}
+
+/// A publish is over. After recovering an earlier run's publish, the operation itself runs, unless it is obstructed.
+fn finished(w: &mut World) -> Option<Step> {
+    let obstructed = w.lane.obstruction.is_some();
+    let process = w.process.as_mut().expect("running");
+    if !process.recovering || obstructed {
+        return None;
+    }
+    *process =
+        Process { kind: kind_of(process.op), building: 0, build_attempts: 0, recovering: false, ..process.clone() };
+    Some(Step::Cleanup)
 }
 
 fn found(entry: Option<Entry>, next: Option<Num>, prior: Option<Num>) -> Found {
@@ -124,10 +141,9 @@ fn observe(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
     flush_before_observing(w, weak);
     let pending = w.lane.pending.clone().expect("a pending publish");
     let (next, prior) = (pending.next.map(|(g, _)| g), pending.prior.map(|(g, _)| g));
-    let slotted = if pending.kind == PendingKind::Archive { prior } else { next }.expect("a slotted generation");
     let evidence = Evidence {
         at_name: found(w.names.at(Place::Name), next, prior),
-        in_slot: found(w.names.at(Place::Slot(slotted)), next, prior),
+        in_slot: found(w.names.at(Place::Slot(pending.slot)), next, prior),
     };
     let decision = match recovery::decide(pending.kind, evidence) {
         _ if p.at == Step::Check && weak == Weakening::NoIdentityCheck => Recovery::Finish(None),
@@ -135,7 +151,7 @@ fn observe(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
     };
     let process = w.process.as_mut().expect("running");
     process.kind = pending.kind;
-    process.building = next.unwrap_or(process.building);
+    process.building = pending.slot;
     Some(match decision {
         Recovery::Finish(obstruction) => {
             process.finish_with = obstruction;
@@ -146,6 +162,7 @@ fn observe(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
             process.finish_with = Some(o);
             Step::RetireNext
         }
+        Recovery::DropNext => Step::DropNext,
         Recovery::SwapBackThenRetireNext(_) => Step::SwapBack,
         Recovery::RenameForeignBack => Step::RenameBack,
         Recovery::Refuse(o) => {
@@ -187,8 +204,10 @@ fn save(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
         w.content.get_mut(&g).expect("read").written = false;
     }
     capture_retired(w);
-    let behind = w.lane.live.is_some_and(|(_, seen)| seen != w.lane.tree);
-    if p.op == Op::Update && !behind {
+    if p.kind == PendingKind::Archive {
+        w.process.as_mut().expect("running").building = w.next_number;
+        w.next_number += 1;
+    } else if w.lane.live.is_some_and(|(_, seen)| seen == w.lane.tree) {
         w.asked = Some(w.lane.tree);
         return None;
     }
@@ -239,7 +258,7 @@ fn write_pending(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
     let built = (p.building, w.content.get(&p.building).map_or(w.lane.tree, |c| c.value));
     let moved = p.kind != PendingKind::Archive && built.1 != w.lane.tree;
     if moved && weak != Weakening::NoTargetCheck {
-        w.names.remove(Place::Slot(p.building));
+        abandon(w, p.building);
         let process = w.process.as_mut().expect("running");
         process.rebuilds += 1;
         process.build_attempts = 0;
@@ -249,9 +268,9 @@ fn write_pending(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
         w.asked = Some(w.lane.tree);
     }
     w.lane.pending = Some(match p.kind {
-        PendingKind::Create => Pending { kind: p.kind, next: Some(built), prior: None },
-        PendingKind::Update => Pending { kind: p.kind, next: Some(built), prior: w.lane.live },
-        PendingKind::Archive => Pending { kind: p.kind, next: None, prior: w.lane.live },
+        PendingKind::Create => Pending { kind: p.kind, slot: p.building, next: Some(built), prior: None },
+        PendingKind::Update => Pending { kind: p.kind, slot: p.building, next: Some(built), prior: w.lane.live },
+        PendingKind::Archive => Pending { kind: p.kind, slot: p.building, next: None, prior: w.lane.live },
     });
     Some(after(Step::WritePending, p.kind, weak))
 }
@@ -260,10 +279,7 @@ fn act(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
     match p.kind {
         PendingKind::Create => w.names.rename(Place::Slot(p.building), Place::Name),
         PendingKind::Update => w.names.exchange(Place::Name, Place::Slot(p.building)),
-        PendingKind::Archive => {
-            let (g, _) = w.lane.pending.as_ref().and_then(|p| p.prior).or(w.lane.live).expect("archived");
-            w.names.rename(Place::Name, Place::Slot(g))
-        }
+        PendingKind::Archive => w.names.rename(Place::Name, Place::Slot(p.building)),
     };
     if weak == Weakening::PendingAfterAct && w.lane.pending.is_none() {
         return Some(Step::WritePending);
@@ -275,14 +291,13 @@ fn finish(w: &mut World, p: &Process) -> Option<Step> {
     let pending = w.lane.pending.take().expect("pending");
     w.lane.obstruction = p.finish_with;
     if let Some((g, seen)) = pending.prior {
-        let slot = if pending.kind == PendingKind::Archive { g } else { pending.next.expect("an update's next").0 };
-        w.lane.retired.insert(g, RetiredAt { seen, slot });
+        w.lane.retired.insert(g, RetiredAt { seen, slot: pending.slot, carry: true });
     }
     match pending.kind {
         PendingKind::Create => {
             w.lane.state = LaneState::Active;
             w.lane.live = pending.next;
-            None
+            finished(w)
         }
         PendingKind::Update => {
             w.lane.live = pending.next;
@@ -291,19 +306,22 @@ fn finish(w: &mut World, p: &Process) -> Option<Step> {
         PendingKind::Archive => {
             w.lane.state = LaneState::Archived;
             w.lane.live = None;
-            None
+            finished(w)
         }
     }
 }
 
 /// Captures the retired generations once more: writes that landed during the publish window go into the change, and
-/// one more update is chained, at most once.
+/// the operation publishes once more, at most once.
 fn window_capture(w: &mut World) -> Option<Step> {
-    if capture_retired(w) && !w.chained {
-        w.chained = true;
-        w.queue.insert(1, Op::Update);
+    let carried = capture_retired(w);
+    let process = w.process.as_mut().expect("running");
+    if !carried || process.chained || w.lane.obstruction.is_some() {
+        return finished(w);
     }
-    None
+    process.chained = true;
+    process.kind = PendingKind::Update;
+    Some(Step::Ready)
 }
 
 /// Carries what was written into each retired generation since its last capture. Returns whether any was.
@@ -312,6 +330,7 @@ fn capture_retired(w: &mut World) -> bool {
         .lane
         .retired
         .iter()
+        .filter(|(_, r)| r.carry)
         .filter_map(|(g, r)| w.content.get(g).filter(|c| c.value != r.seen).map(|c| (*g, *r, c.value)))
         .collect();
     for (g, retired, value) in &changed {
@@ -322,17 +341,41 @@ fn capture_retired(w: &mut World) -> bool {
     !changed.is_empty()
 }
 
+/// Records a build in its own slot that no lane names as abandoned: a prune saves it to a backup, then frees it.
+fn abandon(w: &mut World, n: Num) {
+    let seen = w.content.get(&n).map_or(0, |c| c.value);
+    w.lane.retired.insert(n, RetiredAt { seen, slot: n, carry: false });
+}
+
 fn retire_next(w: &mut World, p: &Process) -> Option<Step> {
     let pending = w.lane.pending.take().expect("pending");
     if let Some((g, seen)) = pending.next {
-        w.lane.retired.insert(g, RetiredAt { seen, slot: g });
+        w.lane.retired.insert(g, RetiredAt { seen, slot: pending.slot, carry: true });
     }
     w.lane.obstruction = p.finish_with;
-    None
+    finished(w)
+}
+
+/// The build left loom's area before the act: the publish is dropped, and the operation runs from the start.
+fn drop_next(w: &mut World, p: &Process) -> Option<Step> {
+    w.lane.pending = None;
+    let process = w.process.as_mut().expect("running");
+    process.kind = kind_of(p.op);
+    process.building = 0;
+    process.build_attempts = 0;
+    Some(Step::Cleanup)
+}
+
+pub fn kind_of(op: Op) -> PendingKind {
+    match op {
+        Op::Create => PendingKind::Create,
+        Op::Update => PendingKind::Update,
+        Op::Archive => PendingKind::Archive,
+    }
 }
 
 fn rename_back(w: &mut World) -> Option<Step> {
-    let prior = w.lane.pending.as_ref().and_then(|p| p.prior).map(|(g, _)| g).expect("archived");
-    w.names.rename(Place::Slot(prior), Place::Name);
+    let slot = w.lane.pending.as_ref().expect("an archive pending").slot;
+    w.names.rename(Place::Slot(slot), Place::Name);
     Some(Step::Recover)
 }

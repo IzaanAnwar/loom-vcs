@@ -25,6 +25,9 @@ pub enum Recovery {
     PublishAgain,
     /// `next` never became live and never will: retire it, and report why.
     RetireNext(Obstruction),
+    /// The act did not happen, and `next` is in neither place: another process moved it out of its slot. The publish
+    /// is dropped and the operation runs again; the sweep reports whatever is in the slot now.
+    DropNext,
     /// The act swapped `next` with something loom did not make: swap back, retire `next`, and report.
     SwapBackThenRetireNext(Obstruction),
     /// The archived copy is still at its name: rename it into its slot again.
@@ -45,6 +48,9 @@ pub fn decide(kind: PendingKind, found: Evidence) -> Recovery {
         (PendingKind::Create, Absent | Foreign, Absent) => Recovery::Refuse(Obstruction::RootMissing),
         // The rename left the slot empty, and another process put something there since.
         (PendingKind::Create, Next, Foreign) => Recovery::Finish(Some(Obstruction::ForeignInSlot)),
+        // Before the act something replaced the build in its slot. The same places after the act would need the name
+        // removed and the slot planted, two acts; a fresh build is right either way.
+        (PendingKind::Create, Absent, Foreign) => Recovery::DropNext,
 
         (PendingKind::Update, Next, Prior) => Recovery::Finish(None),
         (PendingKind::Update, Prior, Next) => Recovery::PublishAgain,
@@ -52,6 +58,7 @@ pub fn decide(kind: PendingKind, found: Evidence) -> Recovery {
         (PendingKind::Update, Foreign, Next) => Recovery::RetireNext(Obstruction::ForeignAtName),
         (PendingKind::Update, Absent, Next) => Recovery::RetireNext(Obstruction::RootMissing),
         (PendingKind::Update, Absent, Prior) => Recovery::Finish(Some(Obstruction::RootMissing)),
+        (PendingKind::Update, Prior, Absent | Foreign) => Recovery::DropNext,
         (PendingKind::Update, Foreign, Prior) => Recovery::Finish(Some(Obstruction::ForeignAtName)),
 
         (PendingKind::Archive, Absent, Prior) => Recovery::Finish(None),

@@ -1,23 +1,25 @@
 //! What lane code needs from a backend: building generations privately, the one atomic act that publishes them, seeing
-//! by identity what is where, capturing what writers changed, and reclaiming a retired generation once a proof shows
-//! no process can reach it (reclaim: planned, design under review).
+//! by identity what is where, capturing what writers changed, and pruning a retired generation when a person or an
+//! agent asks: saving what it holds, then removing only what was saved.
 //!
 //! The methods are the protocol's steps, so lane code can put a durable record between any two of them. A backend
 //! never decides: it reports evidence, and lane code decides with the functions in `decide`, the same ones the model
 //! checker runs.
 
+use std::collections::BTreeMap;
+
 use super::decide::Found;
 use super::decide::area::AreaEntry;
-use super::decide::proof;
-use super::decide::reclaim::Here;
+use super::decide::prune::{Captured, Left, Location};
 use super::decide::recovery::Evidence;
 use super::history::Trees;
-use super::ids::{BootId, CopyId, GenId, TreeId};
+use super::ids::{CopyId, GenId, TreeId};
 use super::lane::{Binding, Gen, Pending, Retired};
 use crate::Result;
 
+pub use super::decide::prune::Capture;
+
 pub trait CopyBackend {
-    fn boot(&self) -> Result<BootId>;
     /// The place for a new copy named `name`: where its name and private area will be. Nothing is made, so a save that
     /// runs again asks again.
     fn place_for(&mut self, copy: CopyId, name: &str) -> Result<Binding>;
@@ -37,13 +39,13 @@ pub trait CopyBackend {
         from: Option<&Gen>,
     ) -> Result<Option<Binding>>;
     /// The act of a durable pending publish: an exchange for an update, a rename that never replaces for a create, and
-    /// for an archive a rename of the name into the archived generation's slot. A failed act is not an error: the
+    /// for an archive a rename of the name into the pending record's fresh slot. A failed act is not an error: the
     /// observation that follows judges what happened.
     fn act(&mut self, place: &Binding, pending: &Pending) -> Result<()>;
     /// Exchanges the name and `next`'s slot again, after an exchange moved a foreign entry into the slot.
     fn swap_back(&mut self, place: &Binding, next: &Gen) -> Result<()>;
-    /// Renames what an archive moved into `archived`'s slot back to the name, never over anything.
-    fn rename_back(&mut self, place: &Binding, archived: &Gen) -> Result<()>;
+    /// Renames what an archive moved into `slot` back to the name, never over anything.
+    fn rename_back(&mut self, place: &Binding, slot: GenId) -> Result<()>;
 
     /// Flushes the copy's parent and area, then matches the name and the pending publish's slot by identity.
     fn observe(&mut self, place: &Binding, pending: &Pending) -> Result<Evidence>;
@@ -51,12 +53,9 @@ pub trait CopyBackend {
     fn observe_name(&mut self, place: &Binding, live: Option<&Gen>) -> Result<Found>;
 
     /// Reads a generation's tracked files, and its untracked files that are not ignored, into a tree: an ignore rule or
-    /// a declared cache never hides a tracked file. A file absent now but present in `since` is a deletion only where
-    /// `mode` says loom cannot have removed it; elsewhere it is kept as it was in `since`.
+    /// a declared cache never hides a tracked file. A file absent now but present in `since` is a deletion only while
+    /// `mode` says loom removed nothing; otherwise it is kept as it was in `since`.
     fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, mode: Capture) -> Result<TreeId>;
-    /// Reads a generation's untracked ignored files that are not declared caches into a tree of their own, so nothing
-    /// written into a generation is lost when it is unlinked. `None` when it has none.
-    fn archive_ignored(&mut self, trees: &mut dyn Trees, generation: &Gen) -> Result<Option<TreeId>>;
     /// The copy's generations written since their last recorded capture, each with its write epoch, read before any
     /// capture so a write during the reads leaves a later epoch. An operation captures only these retired generations.
     /// A backend that cannot tell lists every generation it holds. Directory generations map the epoch to file system
@@ -65,8 +64,6 @@ pub trait CopyBackend {
     /// Records that a saved capture holds the generation's writes up to `epoch`. Called only after the save, so a
     /// process that stops before it leaves the generation listed, and its next capture saves nothing twice.
     fn captured(&mut self, generation: &Gen, epoch: Epoch) -> Result<()>;
-    /// Removes a retired generation's declared caches, skipping any path `tracked` holds.
-    fn free_caches(&mut self, trees: &dyn Trees, generation: &Gen, tracked: &TreeId) -> Result<()>;
 
     /// Every entry of the copy's area, with what the build log says of each slot.
     fn area(&mut self, place: &Binding) -> Result<Vec<AreaItem>>;
@@ -76,38 +73,50 @@ pub trait CopyBackend {
     fn unsettled(&mut self, place: &Binding) -> Result<Vec<AreaItem>>;
     /// Records that a sweep judged `item` as it is now: it is listed again only once something replaces it.
     fn settle(&mut self, place: &Binding, item: &AreaItem) -> Result<()>;
-    /// The number loom built an area entry under, as the entry records it; `None` when it records none. Only a key to
-    /// look the entry up by: the identity check that follows decides what it is.
-    fn built_as(&self, entry: &Binding) -> Result<Option<GenId>>;
     /// Whether an area entry, as `area` listed it, is the generation `generation`, by identity.
     fn same_entry(&self, entry: &Binding, generation: &Binding) -> Result<bool>;
     /// Reads an entry loom did not make into a tree, so a backup keeps what it holds.
     fn capture_entry(&mut self, trees: &mut dyn Trees, entry: &Binding) -> Result<TreeId>;
-    /// Removes an unpublished build that `decide::area` allowed to be removed, only while its slot still holds `entry`
-    /// by identity: whatever replaced it after the listing is left in place.
-    fn remove_build(&mut self, place: &Binding, generation: GenId, entry: &Binding) -> Result<()>;
 
-    /// Where a retired generation is: in its slot, and in `reclaim/<generation>`, each by identity.
-    fn find_retired(&mut self, place: &Binding, retired: &Retired) -> Result<(Here, Here)>;
-    /// Renames it from its slot to `reclaim/<generation>`, never over anything, and flushes both, so the move is
-    /// durable before anything is recorded after it. A rename that found its source gone or its target taken is not
-    /// an error: lane code looks again with `find_retired`.
-    fn move_to_reclaim(&mut self, place: &Binding, retired: &Retired) -> Result<()>;
-    /// Renames it back to its slot, never over anything.
-    fn move_back_from_reclaim(&mut self, place: &Binding, retired: &Retired) -> Result<()>;
-    /// Processes seen holding the generation: a reason to keep it and a report, never a proof.
-    fn holders(&mut self, generation: &Gen) -> Result<Vec<Holder>>;
-    /// Starts excluding writers from the generation, before its final capture: on Linux a write lease on each file.
-    /// Any write from then on breaks the exclusion, and `prove` and `unlink` see that it broke.
-    fn exclude_writers(&mut self, generation: &Gen) -> Result<()>;
-    /// Lets writers in again, when the generation is kept.
-    fn admit_writers(&mut self, generation: &Gen) -> Result<()>;
-    /// The platform's evidence that no process can reach the generation, and none wrote to it since `exclude_writers`.
-    fn prove(&mut self, generation: &Gen, retired: &Retired) -> Result<proof::Evidence>;
-    /// Unlinks every file and directory of the generation at `reclaim/<generation>`, bottom up, only while that path
-    /// holds the generation by identity; anything else there is left. Flushes before returning, so a removal lane code
-    /// records afterwards is durable first.
-    fn unlink(&mut self, place: &Binding, generation: &Gen) -> Result<()>;
+    /// Held by one prune or close of the copy at a time, while lane operations take the copy lock as usual.
+    fn lock_prune(&mut self, place: &Binding) -> Result<Box<dyn CopyLock>>;
+    /// Processes seen holding the generation, and whether every process could be inspected: a reason to skip it,
+    /// never a proof that none holds it.
+    fn holders(&mut self, generation: &Gen) -> Result<Holders>;
+    /// Where a retired generation is, by identity: its slot, then each entry of the prune area. Also says where that
+    /// is, for the report.
+    fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<(Location, String)>;
+    /// Renames whatever is in the generation's slot into the prune area under a fresh name, never over anything,
+    /// checks by identity that it was the generation, and renames anything else back, never over anything.
+    fn move_to_prune(&mut self, place: &Binding, retired: &Retired) -> Result<Moved>;
+    /// Flushes the slots and the prune area, so a move is durable before anything is recorded after it.
+    fn fence(&mut self, place: &Binding) -> Result<()>;
+    /// Reads the generation through the descriptor that names it, wherever it is, in one walk: into a tree as
+    /// `capture` does, its ignored files that are not caches into a backup, and every identity the read covered into
+    /// the set. A file joins the set as saved only when this read put its bytes in the tree or the backup; a file
+    /// the read did not admit keeps in the tree what `since` holds; a file under a declared cache joins as listed,
+    /// never read.
+    fn capture_for_prune(
+        &mut self,
+        trees: &mut dyn Trees,
+        generation: &Gen,
+        since: &TreeId,
+        mode: Capture,
+    ) -> Result<PruneCapture>;
+    /// Removes, bottom up and never through a link or into another mount, only what the committed capture's set saved
+    /// and has not changed since, and of files only those whose bytes its tree or its backup holds at their path, or
+    /// that are under a declared cache. Returns what it left, with why.
+    fn remove_captured(
+        &mut self,
+        trees: &dyn Trees,
+        generation: &Gen,
+        committed: &PruneCapture,
+    ) -> Result<Vec<(String, Left)>>;
+    /// Removes the generation's root from the prune area, only while it is the generation and empty, then flushes the
+    /// prune area.
+    fn remove_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval>;
+    /// The generation's size, how it was measured, and how many of its files have other names.
+    fn size(&mut self, generation: &Gen) -> Result<Size>;
 }
 
 /// One entry of a copy's area, and the backend's binding for it.
@@ -119,6 +128,86 @@ pub struct AreaItem {
 
 /// The per-copy lock, released when dropped.
 pub trait CopyLock {}
+
+/// The processes seen holding a generation, and how complete the view was.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Holders {
+    pub seen: Vec<Holder>,
+    /// False when some process could not be inspected.
+    pub complete: bool,
+}
+
+/// What became of a move into the prune area.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Moved {
+    Moved,
+    /// Something else was in the slot. It was renamed back, or, when its slot was taken again, left in the prune
+    /// area at `at`, where every prune reports it.
+    Mismatch {
+        found: Binding,
+        at: Option<String>,
+    },
+    /// Nothing was in the slot.
+    Gone,
+    /// The volume has no rename that never replaces.
+    Unsupported,
+    /// The rename was refused, with the error it returned.
+    Denied {
+        errno: i32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootRemoval {
+    Removed,
+    /// Something was written into it since the walk.
+    NotEmpty,
+    /// It is not in the prune area: removed before, or moved.
+    Gone,
+}
+
+/// What one prune read saved, and what it covered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PruneCapture {
+    /// The tracked files, and the untracked ones not ignored, for the change.
+    pub tree: TreeId,
+    /// The ignored files that are not caches, for a backup. `None` when there are none.
+    pub ignored: Option<TreeId>,
+    pub set: CaptureSet,
+}
+
+/// What a prune's capture covered: each identity, saved or left, keyed by the backend's bytes for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureSet {
+    pub entries: BTreeMap<Box<[u8]>, Captured>,
+    /// What the capture left, by path, with why: never removed by this run.
+    pub left: Vec<(String, Left)>,
+}
+
+/// What a generation holds on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size {
+    pub bytes: Bytes,
+    /// Files with other names outside the generation: removing the generation frees none of their bytes.
+    pub shared_names: u64,
+}
+
+/// A size, and how it was measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bytes {
+    pub n: u64,
+    pub how: Measure,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Measure {
+    /// Blocks no clone shares.
+    PrivateSize,
+    /// Extents no other file maps.
+    Unshared,
+    /// Every allocated block, shared or not: an overstatement.
+    Allocated,
+}
 
 /// A process seen holding a generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,15 +228,3 @@ pub enum HeldBy {
 /// How far writes into a generation have gone: it only grows, and a write gives a later epoch than any read before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Epoch(pub u64);
-
-/// Which files absent from a generation a capture records as deletions: only those loom cannot have removed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Capture {
-    /// The live generation: loom removes nothing from it, so every absent file is a deletion.
-    Live,
-    /// A retired generation not marked `unlinking`: loom frees its declared caches, so an absent file under a cache is
-    /// not a deletion, and any other is.
-    Retired,
-    /// A generation marked `unlinking`, which may be partly unlinked: no absent file is a deletion.
-    Unlinking,
-}

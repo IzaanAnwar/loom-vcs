@@ -1,5 +1,6 @@
 use super::*;
-use crate::lanes::ids::{BootId, ChangeId, TreeId};
+use crate::lanes::decide::prune::State as PruneState;
+use crate::lanes::ids::{ChangeId, TreeId};
 use crate::lanes::lane::{BackendKind, Gen};
 use crate::lanes::trie::MemoryNodes;
 
@@ -24,9 +25,8 @@ fn retired(generation: u64) -> Retired {
     Retired {
         generation: Gen { id: GenId(generation), binding: binding(generation), seen: seen.clone() },
         slot: GenId(generation + 1),
-        change: ChangeId::new(&[1; 16]).unwrap(),
-        boot: BootId([3; 16]),
-        unlinking: false,
+        change: Some(ChangeId::new(&[1; 16]).unwrap()),
+        prune: PruneState::Retired,
         last_capture: seen,
     }
 }
@@ -60,6 +60,23 @@ fn archiving_frees_the_name_for_a_new_copy() {
     assert_eq!(root.copy_named(&nodes, &NameKey::of("a").unwrap()).unwrap(), Some(CopyId(2)));
 }
 
+/// A name freed by an archive keeps every copy archived under it, oldest first, whether or not a new copy took it;
+/// archiving a copy again adds nothing.
+#[test]
+fn an_archived_copy_is_found_by_its_name_after_the_name_is_reused() {
+    let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+    let key = NameKey::of("a").unwrap();
+    assert!(root.archived_named(&nodes, &key).unwrap().is_empty());
+    root.put_lane(&mut nodes, &lane(1, "a", LaneState::Active)).unwrap();
+    assert!(root.archived_named(&nodes, &key).unwrap().is_empty(), "a live copy is not archived");
+    root.put_lane(&mut nodes, &lane(1, "a", LaneState::Archived)).unwrap();
+    root.put_lane(&mut nodes, &lane(2, "A", LaneState::Active)).unwrap();
+    root.put_lane(&mut nodes, &lane(2, "A", LaneState::Archived)).unwrap();
+    root.put_lane(&mut nodes, &lane(1, "a", LaneState::Archived)).unwrap();
+    assert_eq!(root.archived_named(&nodes, &key).unwrap(), [CopyId(1), CopyId(2)]);
+    assert!(root.archived_named(&nodes, &NameKey::of("b").unwrap()).unwrap().is_empty());
+}
+
 #[test]
 fn a_copy_name_never_changes() {
     let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
@@ -84,6 +101,47 @@ fn retired_generations_are_kept_per_copy_oldest_first() {
     assert_eq!(ids(&nodes, &root, 2), [4]);
 }
 
+/// The slot index answers what a slot holds in one lookup, moves with each record, and refuses a second generation in
+/// a slot another already holds.
+#[test]
+fn each_slot_holds_at_most_one_retired_generation() {
+    let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+    let first = retired(1);
+    root.put_retired(&mut nodes, CopyId(1), &first).unwrap();
+    assert_eq!(root.retired_in_slot(&nodes, CopyId(1), first.slot).unwrap(), Some(first.clone()));
+    assert_eq!(root.retired_in_slot(&nodes, CopyId(2), first.slot).unwrap(), None);
+    root.put_retired(&mut nodes, CopyId(1), &first).unwrap();
+
+    let mut other = retired(7);
+    other.slot = first.slot;
+    let err = root.put_retired(&mut nodes, CopyId(1), &other).unwrap_err();
+    assert!(err.to_string().contains("holds retired generation 1"), "{err}");
+    root.put_retired(&mut nodes, CopyId(2), &other).unwrap();
+
+    root.remove_retired(&mut nodes, CopyId(1), first.generation.id).unwrap();
+    assert_eq!(root.retired_in_slot(&nodes, CopyId(1), first.slot).unwrap(), None);
+    root.put_retired(&mut nodes, CopyId(1), &other).unwrap();
+    assert_eq!(root.retired_in_slot(&nodes, CopyId(1), first.slot).unwrap(), Some(other));
+}
+
+/// A record names its slot, and the index names the record back: a generation that changes slot leaves its old slot
+/// free, so whatever the index answers for a slot is the generation whose record is in it.
+#[test]
+fn a_generation_that_changes_slot_frees_the_old_one() {
+    let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+    let first = retired(1);
+    root.put_retired(&mut nodes, CopyId(1), &first).unwrap();
+    let moved = Retired { slot: GenId(first.slot.0 + 100), ..first.clone() };
+    root.put_retired(&mut nodes, CopyId(1), &moved).unwrap();
+    assert_eq!(root.retired_in_slot(&nodes, CopyId(1), first.slot).unwrap(), None);
+    assert_eq!(root.retired_in_slot(&nodes, CopyId(1), moved.slot).unwrap(), Some(moved));
+
+    let mut other = retired(7);
+    other.slot = first.slot;
+    root.put_retired(&mut nodes, CopyId(1), &other).unwrap();
+    assert_eq!(root.retired_in_slot(&nodes, CopyId(1), first.slot).unwrap(), Some(other));
+}
+
 #[test]
 fn removing_the_last_retired_generation_leaves_no_trace() {
     let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
@@ -94,12 +152,34 @@ fn removing_the_last_retired_generation_leaves_no_trace() {
 }
 
 #[test]
-fn foreign_entries_keep_the_order_they_were_found_in() {
+fn foreign_entries_keep_the_order_they_were_found_in_and_are_recorded_once() {
     let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
     for n in [30, 10, 20] {
         root.add_foreign(&mut nodes, CopyId(1), &binding(n)).unwrap();
     }
     assert_eq!(root.foreign(&nodes, CopyId(1)).unwrap(), [binding(30), binding(10), binding(20)]);
+    assert!(!root.add_foreign(&mut nodes, CopyId(1), &binding(10)).unwrap(), "recorded once");
+    assert_eq!(root.foreign(&nodes, CopyId(1)).unwrap(), [binding(30), binding(10), binding(20)]);
+    assert!(root.is_foreign(&nodes, CopyId(1), &binding(20)).unwrap());
+    assert!(!root.is_foreign(&nodes, CopyId(1), &binding(40)).unwrap());
+    assert!(!root.is_foreign(&nodes, CopyId(2), &binding(20)).unwrap());
+}
+
+/// A sweep asks whether each changed entry is recorded already: that costs the same for 1 recorded entry as for
+/// 1,000.
+#[test]
+fn a_foreign_lookup_costs_the_same_however_many_are_recorded() {
+    let reads = |recorded: u64| {
+        let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+        for n in 0..recorded {
+            root.add_foreign(&mut nodes, CopyId(1), &binding(n)).unwrap();
+        }
+        let before = nodes.reads();
+        assert!(root.is_foreign(&nodes, CopyId(1), &binding(0)).unwrap());
+        nodes.reads() - before
+    };
+    let (one, thousand) = (reads(1), reads(1_000));
+    assert!(thousand <= one + 4, "1 recorded: {one} node reads; 1,000 recorded: {thousand}");
 }
 
 #[test]
@@ -107,6 +187,7 @@ fn the_root_reads_back_as_written() {
     let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
     root.put_lane(&mut nodes, &lane(1, "a", LaneState::Active)).unwrap();
     root.put_retired(&mut nodes, CopyId(1), &retired(1)).unwrap();
+    root.put_lane(&mut nodes, &lane(2, "b", LaneState::Archived)).unwrap();
     root.allocate();
     assert_eq!(LaneRoot::decode(&root.encode().unwrap()).unwrap(), root);
 }

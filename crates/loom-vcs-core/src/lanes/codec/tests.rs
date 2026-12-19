@@ -24,9 +24,14 @@ fn lane(pending: Option<Pending>) -> Lane {
 fn every_lane_shape_reads_back_as_written() {
     let shapes = [
         None,
-        Some(Pending { kind: PendingKind::Create, next: Some(generation(2)), prior: None }),
-        Some(Pending { kind: PendingKind::Update, next: Some(generation(2)), prior: Some(generation(1)) }),
-        Some(Pending { kind: PendingKind::Archive, next: None, prior: Some(generation(1)) }),
+        Some(Pending { kind: PendingKind::Create, slot: GenId(2), next: Some(generation(2)), prior: None }),
+        Some(Pending {
+            kind: PendingKind::Update,
+            slot: GenId(2),
+            next: Some(generation(2)),
+            prior: Some(generation(1)),
+        }),
+        Some(Pending { kind: PendingKind::Archive, slot: GenId(3), next: None, prior: Some(generation(1)) }),
     ];
     for pending in shapes {
         let lane = lane(pending);
@@ -46,9 +51,8 @@ fn retired_and_foreign_records_read_back_as_written() {
     let retired = Retired {
         generation: generation(3),
         slot: GenId(4),
-        change: ChangeId::new(&[1; 16]).unwrap(),
-        boot: BootId([8; 16]),
-        unlinking: true,
+        change: Some(ChangeId::new(&[1; 16]).unwrap()),
+        prune: PruneState::RootRemoving,
         last_capture: TreeId::new(&[2; 20]).unwrap(),
     };
     assert_eq!(decode_retired(&encode_retired(&retired).unwrap()).unwrap(), retired);

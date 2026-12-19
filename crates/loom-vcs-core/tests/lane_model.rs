@@ -2,41 +2,125 @@
 //! kills, power cuts and the outside world. The full protocol must hold every property; each weakened protocol, with
 //! one guard removed, must break one, which shows the guard is needed.
 
+#[path = "lane_model/divergence.rs"]
+mod divergence;
+#[path = "lanes_engine/fixture.rs"]
+#[allow(dead_code)]
+mod fixture;
 #[path = "lane_model/ns.rs"]
 mod ns;
 #[path = "lane_model/progress.rs"]
 mod progress;
+#[path = "lane_model/prune/mod.rs"]
+mod prune;
 #[path = "lane_model/publish/mod.rs"]
 mod publish;
-#[path = "lane_model/reclaim/mod.rs"]
-mod reclaim;
 
-use stateright::{Checker, Model as _};
+use std::collections::BTreeSet;
+
+use loom_vcs_core::lanes::engine::{PruneStep, Step as EngineStep};
+use stateright::{Checker, Expectation, HasDiscoveries, Model as _, Path};
 
 use self::progress::ProgressModel;
-use self::publish::{PublishModel, Scenario, Weakening};
-use self::reclaim::{Holder, Platform, ReclaimModel, Weakening as ReclaimWeakening};
+use self::prune::{PruneModel, Scenario as PruneScenario, Weakening as PruneWeakening};
+use self::publish::{Action, PublishModel, Scenario, Weakening, World};
 
 const SCENARIOS: [Scenario; 3] = [Scenario::Create, Scenario::Update, Scenario::Archive];
 /// Kills and power cuts per run. Two cover a cut during the recovery of an earlier cut.
 const FAULTS: u8 = 2;
 
-fn publish(scenario: Scenario, weakening: Weakening) -> impl Checker<PublishModel> {
-    PublishModel { scenario, weakening, faults: FAULTS, takes: 2, plants: 1, moves: 1 }
-        .checker()
-        .threads(2)
-        .spawn_bfs()
-        .join()
+/// Kills, power cuts, two taken names, a plant, a save to the change and a write, in every order.
+const FULL: PublishModel = PublishModel {
+    scenario: Scenario::Update,
+    weakening: Weakening::None,
+    faults: FAULTS,
+    takes: 2,
+    plants: 1,
+    replaces: 0,
+    moves: 1,
+    writes: 1,
+    cuts: true,
+};
+
+fn check(model: PublishModel) -> impl Checker<PublishModel> {
+    measured(&format!("{model:?}"), || model.checker().threads(2).spawn_bfs().join())
 }
 
-fn reclaim(holder: Holder, platform: Platform, weakening: ReclaimWeakening) -> impl Checker<ReclaimModel> {
-    ReclaimModel { holder, platform, weakening, faults: FAULTS }.checker().threads(2).spawn_bfs().join()
+/// A path to `property`'s discovery in `model`: the search stops at the first, so a property a removed guard breaks
+/// early costs that much, not the whole state space.
+/// The path the checker finds first to `property`. One thread, so the path is the same on every run: a replay expects
+/// the engine to part from it at a named step.
+fn path_to(model: PublishModel, property: &'static str) -> Path<World, Action> {
+    let found = measured(&format!("{model:?} until {property:?}"), || {
+        let until = HasDiscoveries::AnyOf(BTreeSet::from([property]));
+        model.checker().finish_when(until).spawn_bfs().join()
+    });
+    found.discovery(property).unwrap_or_else(|| panic!("{property:?} not reached in {model:?}"))
+}
+
+/// Runs a checker and prints how many states it explored and how long that took, the measure its bounds are set by.
+fn measured<M: stateright::Model, C: Checker<M>>(name: &str, run: impl FnOnce() -> C) -> C {
+    let started = std::time::Instant::now();
+    let checker = run();
+    println!("{name}: {} states in {:.1?}", checker.unique_state_count(), started.elapsed());
+    checker
+}
+
+/// Every safety property of `model` holds, and the checker reached each of `examples`.
+fn holds(model: PublishModel, examples: &[&str]) {
+    let checker = check(model);
+    for property in model.properties() {
+        match property.expectation {
+            Expectation::Always => checker.assert_no_discovery(property.name),
+            Expectation::Sometimes => assert!(
+                !examples.contains(&property.name) || checker.discovery(property.name).is_some(),
+                "{:?} not reached in {model:?}",
+                property.name
+            ),
+            Expectation::Eventually => unreachable!("the publish model states no liveness property"),
+        }
+    }
 }
 
 #[test]
 fn the_publish_protocol_holds_through_kills_power_cuts_and_foreign_entries() {
     for scenario in SCENARIOS {
-        publish(scenario, Weakening::None).assert_properties();
+        let model = PublishModel { scenario, weakening: Weakening::None, ..FULL };
+        holds(model, &["recovers from a fault", "obstructed by a taken name"]);
+    }
+}
+
+/// Bounds the full model cannot afford, each in a model of its own with the outside world cut to what reaches it.
+#[test]
+fn the_publish_protocol_holds_at_the_bounds_of_each_case() {
+    let quiet = PublishModel {
+        scenario: Scenario::Update,
+        weakening: Weakening::None,
+        faults: 0,
+        takes: 0,
+        plants: 0,
+        replaces: 0,
+        moves: 0,
+        writes: 0,
+        cuts: true,
+    };
+    let cases = [
+        (PublishModel { moves: 3, faults: 1, ..quiet }, "three rebuilds"),
+        (PublishModel { plants: 3, ..quiet }, "three collisions"),
+        (PublishModel { scenario: Scenario::Create, plants: 3, ..quiet }, "three collisions"),
+        (PublishModel { writes: 2, moves: 1, faults: 1, ..quiet }, "a write in both windows"),
+        (PublishModel { replaces: 1, writes: 1, faults: 1, ..quiet }, "a build replaced before the act"),
+    ];
+    // One act of the outside world, which a person can clear; three plants, cleared too, are the collisions above.
+    let cleared = SCENARIOS.into_iter().flat_map(|scenario| {
+        let one = PublishModel { scenario, faults: FAULTS, moves: 1, writes: 1, ..quiet };
+        [
+            (PublishModel { takes: 1, ..one }, "obstructed by the outside world"),
+            (PublishModel { plants: 1, ..one }, "recovers from a fault"),
+        ]
+    });
+    for (model, example) in cases.into_iter().chain(cleared) {
+        holds(model, &[example]);
     }
 }
 
@@ -52,53 +136,66 @@ fn each_publish_guard_removed_gives_a_counterexample() {
         (Weakening::NoFlushBeforeObserve, Scenario::Archive, "settles"),
         (Weakening::NoIdentityCheck, Scenario::Update, "settles"),
         (Weakening::NoIdentityCheck, Scenario::Archive, "settles"),
-        (Weakening::NoNamedBuildRule, Scenario::Update, "settles"),
+        (Weakening::NoNamedBuildRule, Scenario::Update, "one role"),
         (Weakening::NoBuildLog, Scenario::Update, "foreign kept"),
+        (Weakening::NoAbandonFence, Scenario::Update, "retired in place"),
         (Weakening::NoTargetCheck, Scenario::Update, "settles"),
         (Weakening::NoTargetCheck, Scenario::Create, "settles"),
     ];
     for (weakening, scenario, property) in cases {
-        let checker = publish(scenario, weakening);
-        assert!(checker.discovery(property).is_some(), "{weakening:?} in {scenario:?} kept {property:?}");
+        path_to(PublishModel { scenario, weakening, ..FULL }, property);
     }
 }
 
-const HOLDERS: [Holder; 3] = [Holder::Descriptors, Holder::Unseen, Holder::Mount];
-const PLATFORMS: [Platform; 2] = [Platform::Boot, Platform::Lease];
-
-/// Processes end with their boot and write leases exclude writers, so a generation only processes held is reclaimed
-/// without losing a byte, on either proof. A mount made from the generation's old path survives reboots, so that
-/// generation is kept, whole, in its slot.
+/// The path to each example, from models whose faults are kills only, run again through the engine: the model and
+/// the engine agree on the lane record and the area after every step.
 #[test]
-fn a_retired_generation_is_reclaimed_without_losing_a_byte_and_kept_while_a_mount_exposes_it() {
-    for holder in HOLDERS {
-        for platform in PLATFORMS {
-            let checker = reclaim(holder, platform, ReclaimWeakening::None);
-            checker.assert_properties();
+fn the_engine_follows_the_model_on_each_example() {
+    let quiet = PublishModel { faults: 0, takes: 0, plants: 0, replaces: 0, moves: 0, writes: 0, cuts: false, ..FULL };
+    let cases = [
+        (PublishModel { faults: 1, takes: 1, writes: 1, moves: 1, ..quiet }, "recovers from a fault"),
+        (PublishModel { takes: 1, ..quiet }, "obstructed by a taken name"),
+        (PublishModel { moves: 3, ..quiet }, "three rebuilds"),
+        (PublishModel { plants: 3, ..quiet }, "three collisions"),
+        (PublishModel { scenario: Scenario::Create, plants: 3, ..quiet }, "three collisions"),
+        (PublishModel { writes: 2, moves: 1, ..quiet }, "a write in both windows"),
+        (PublishModel { replaces: 1, ..quiet }, "a build replaced before the act"),
+        (
+            PublishModel { scenario: Scenario::Archive, faults: 1, takes: 1, plants: 1, ..quiet },
+            "recovers from a fault",
+        ),
+        (PublishModel { scenario: Scenario::Create, faults: 1, plants: 1, ..quiet }, "recovers from a fault"),
+    ];
+    for (model, example) in cases {
+        let path = path_to(model, example).into_vec();
+        if let Err(divergence) = publish::replay(model.scenario, &path) {
+            panic!("{:?}, {example:?}: {divergence:?}\n{}", model.scenario, publish::describe(&path));
         }
     }
 }
 
+/// A counterexample from a model with one guard removed does not replay: the engine keeps the guard, so the two agree
+/// up to the step where the guard acts and part there, on what the guard protects.
 #[test]
-fn each_reclaim_guard_removed_gives_a_counterexample() {
-    use Platform::{Boot, Lease};
+fn the_engine_does_not_follow_a_counterexample_of_a_removed_guard() {
     let cases = [
-        (ReclaimWeakening::NoFinalCapture, Holder::Descriptors, Boot, "nothing lost"),
-        (ReclaimWeakening::NoUnlinkingMark, Holder::Descriptors, Boot, "no false deletion"),
-        (ReclaimWeakening::NoMountCheck, Holder::Mount, Boot, "nothing lost"),
-        (ReclaimWeakening::NoRenameFlush, Holder::Descriptors, Boot, "settles"),
-        (ReclaimWeakening::NoRemoveFence, Holder::Descriptors, Boot, "settles"),
-        (ReclaimWeakening::NoExclusion, Holder::Unseen, Lease, "nothing lost"),
-        (ReclaimWeakening::BootOfBuild, Holder::Unseen, Boot, "nothing lost"),
-        (ReclaimWeakening::NoIdentityCheck, Holder::Descriptors, Boot, "foreign kept"),
+        (Weakening::NoTargetCheck, Scenario::Update, "settles", EngineStep::WritePending, "step"),
+        (Weakening::NoIdentityCheck, Scenario::Update, "settles", EngineStep::Check, "step"),
+        (Weakening::PendingAfterAct, Scenario::Create, "settles", EngineStep::Build, "step"),
+        (Weakening::NoNamedBuildRule, Scenario::Update, "one role", EngineStep::Cleanup, "retired"),
+        (Weakening::NoBuildLog, Scenario::Update, "foreign kept", EngineStep::Cleanup, "retired"),
     ];
-    for (weakening, holder, platform, property) in cases {
-        let checker = reclaim(holder, platform, weakening);
-        assert!(
-            checker.discovery(property).is_some(),
-            "{weakening:?} with {holder:?} on {platform:?} kept {property:?}"
-        );
+    let mut parted_elsewhere = vec![];
+    for (weakening, scenario, property, step, field) in cases {
+        let model = PublishModel { scenario, weakening, cuts: false, ..FULL };
+        let path = path_to(model, property).into_vec();
+        let divergence = publish::replay(scenario, &path)
+            .expect_err(&format!("the engine followed {weakening:?} to break {property:?}"));
+        if (divergence.step, divergence.field) != (Some(step), field) {
+            parted_elsewhere.push(format!("{weakening:?}: {divergence:?}\n{}", publish::describe(&path)));
+        }
     }
+    assert!(parted_elsewhere.is_empty(), "{}", parted_elsewhere.join("\n\n"));
 }
 
 #[test]
@@ -106,4 +203,147 @@ fn the_publisher_lock_bounds_lost_compares() {
     ProgressModel { with_lock: true }.checker().spawn_bfs().join().assert_properties();
     let unlocked = ProgressModel { with_lock: false }.checker().spawn_bfs().join();
     assert!(unlocked.discovery("bounded retries").is_some());
+}
+
+const PRUNE_SCENARIOS: [PruneScenario; 4] =
+    [PruneScenario::Names, PruneScenario::Writes, PruneScenario::Cut, PruneScenario::Unreadable];
+
+fn prune(scenario: PruneScenario, weakening: PruneWeakening) -> impl Checker<PruneModel> {
+    let model = PruneModel { scenario, weakening, replay: false };
+    measured(&format!("{model:?}"), || model.checker().threads(2).spawn_bfs().join())
+}
+
+fn prune_until(scenario: PruneScenario, weakening: PruneWeakening, property: &'static str) -> impl Checker<PruneModel> {
+    let model = PruneModel { scenario, weakening, replay: false };
+    measured(&format!("{model:?} until {property:?}"), || {
+        let until = HasDiscoveries::AnyOf(BTreeSet::from([property]));
+        model.checker().finish_when(until).threads(2).spawn_bfs().join()
+    })
+}
+
+/// As `path_to`: one thread, so the path is the same on every run.
+fn prune_path_to(model: PruneModel, property: &'static str) -> Vec<(prune::State, Option<prune::Action>)> {
+    let found = measured(&format!("{model:?} until {property:?}"), || {
+        let until = HasDiscoveries::AnyOf(BTreeSet::from([property]));
+        model.checker().finish_when(until).spawn_bfs().join()
+    });
+    let path = found.discovery(property).unwrap_or_else(|| panic!("{property:?} not reached in {model:?}"));
+    path.into_vec()
+}
+
+#[test]
+fn a_prune_saves_before_it_removes_and_resumes_from_any_cut() {
+    for scenario in PRUNE_SCENARIOS {
+        prune(scenario, PruneWeakening::None).assert_properties();
+    }
+}
+
+#[test]
+fn each_prune_guard_removed_gives_a_counterexample() {
+    use PruneScenario::{Names, Writes};
+    let cases = [
+        (PruneWeakening::IdentityFromStat, Names, "nothing lost"),
+        (PruneWeakening::NoReadCheck, Writes, "nothing lost"),
+        (PruneWeakening::NoRacyRule, Writes, "nothing lost"),
+        (PruneWeakening::NoCtimeCheck, Writes, "nothing lost"),
+        (PruneWeakening::NoCaptureSet, Names, "nothing lost"),
+        (PruneWeakening::NoContainment, Names, "contained"),
+        (PruneWeakening::NoMoveCheck, Names, "foreign put back"),
+        (PruneWeakening::NoMoveBack, Names, "foreign put back"),
+        (PruneWeakening::NoHeldCheck, Writes, "nothing lost"),
+        (PruneWeakening::NoMoveFence, Names, "record outlives generation"),
+        (PruneWeakening::NoRootFence, Names, "record outlives generation"),
+        (PruneWeakening::WholeAfterRemovalBegan, Writes, "no false deletion"),
+        (PruneWeakening::LaneCaptureIgnoresState, Writes, "no false deletion"),
+        (PruneWeakening::NoLaneSaveCheck, Writes, "no false deletion"),
+        (PruneWeakening::NoCommitCheck, Writes, "no capture undone"),
+    ];
+    for (weakening, scenario, property) in cases {
+        let checker = prune_until(scenario, weakening, property);
+        assert!(checker.discovery(property).is_some(), "{weakening:?} in {scenario:?} kept {property:?}");
+    }
+}
+
+/// "stranded kept" can fail: a run that clears the prune area of entries no record names breaks it. This adds a
+/// behaviour rather than removing a guard. The guards that keep stranded entries (Locate finding a generation by
+/// identity, and RemoveRoot's fresh names and emptiness check) cannot be weakened into a counterexample in these
+/// scenarios; the engine test `something_else_a_stopped_run_moved_is_reported_by_the_next_run_and_never_touched` is
+/// their proof.
+#[test]
+fn stranded_kept_is_live() {
+    let checker = prune_until(PruneScenario::Names, PruneWeakening::ClearsPruneArea, "stranded kept");
+    assert!(checker.discovery("stranded kept").is_some(), "clearing the prune area kept every stranded entry");
+}
+
+/// The walk's check of what the commit saved is a guard of its own: under a backup that misses a carried file, that
+/// file is left as not saved and nothing is lost.
+#[test]
+fn a_file_a_backup_missed_is_left_and_nothing_is_lost() {
+    let checker = prune(PruneScenario::Writes, PruneWeakening::CarriedNotBackedUp);
+    assert!(checker.discovery("nothing lost").is_none(), "a file nothing saved holds was removed");
+    assert!(checker.discovery("not saved left").is_some(), "the walk never met a file the backup missed");
+}
+
+/// The path to each example the replay mode reaches, run again through the engine's stepped prune over the memory
+/// backend: the model and the engine agree on the record, the generation's place and files, and the change, wherever
+/// they meet. The other examples are out of the replay mode's reach: the memory backend has no swap at a path, mount
+/// or granule (the swaps in the gap, swapped before open, other mount, racy), no hook inside the walk's removal (a
+/// write in the gap), and kills only between steps, never between a mistaken move and the move back (stranded by a
+/// kill; the engine's own test stops it at that hook).
+#[test]
+fn the_engine_follows_the_prune_model_on_each_example() {
+    use PruneScenario::{Cut, Names, Unreadable, Writes};
+    let cases = [
+        (Names, "freed"),
+        (Names, "moved back"),
+        (Names, "stranded reported"),
+        (Names, "missing"),
+        (Names, "plant saved"),
+        (Names, "not empty left"),
+        (Names, "unknown identity left"),
+        (Writes, "unstable left"),
+        (Writes, "changed after capture left"),
+        (Writes, "lane capture during walk"),
+        (Writes, "captured meanwhile"),
+        (Writes, "ignored backed up"),
+        (Writes, "carried backed up"),
+        (Writes, "cache removed"),
+        (Writes, "held kept"),
+        (Cut, "resumed after removal began"),
+        (Unreadable, "unreadable left"),
+    ];
+    for (scenario, example) in cases {
+        let model = PruneModel { scenario, weakening: PruneWeakening::None, replay: true };
+        let path = prune_path_to(model, example);
+        if let Err(divergence) = prune::replay::replay(scenario, &path) {
+            panic!("{scenario:?}, {example:?}: {divergence:?}\n{}", prune::replay::describe(&path));
+        }
+    }
+}
+
+/// A counterexample of a removed guard, from the replay mode, does not replay: the engine keeps the guard, so the two
+/// agree up to the step where the guard acts and part there, on what the guard protects.
+#[test]
+fn the_engine_parts_from_a_prune_counterexample_where_the_guard_acts() {
+    use PruneScenario::{Names, Writes};
+    let cases = [
+        (PruneWeakening::NoCommitCheck, Writes, "no capture undone", PruneStep::Commit, "step"),
+        (PruneWeakening::NoReadCheck, Writes, "nothing lost", PruneStep::Commit, "backups"),
+        (PruneWeakening::NoCtimeCheck, Writes, "nothing lost", PruneStep::Remove, "step"),
+        (PruneWeakening::NoCaptureSet, Names, "nothing lost", PruneStep::Remove, "step"),
+        (PruneWeakening::NoMoveCheck, Names, "foreign put back", PruneStep::Move, "step"),
+        (PruneWeakening::NoMoveBack, Names, "foreign put back", PruneStep::Move, "foreign"),
+        (PruneWeakening::NoHeldCheck, Writes, "nothing lost", PruneStep::Commit, "backups"),
+        (PruneWeakening::LaneCaptureIgnoresState, Writes, "no false deletion", PruneStep::Remove, "change"),
+    ];
+    let mut parted_elsewhere = vec![];
+    for (weakening, scenario, property, step, field) in cases {
+        let path = prune_path_to(PruneModel { scenario, weakening, replay: true }, property);
+        let divergence = prune::replay::replay(scenario, &path)
+            .expect_err(&format!("the engine followed {weakening:?} to break {property:?}"));
+        if (divergence.step, divergence.field) != (Some(step), field) {
+            parted_elsewhere.push(format!("{weakening:?}: {divergence:?}\n{}", prune::replay::describe(&path)));
+        }
+    }
+    assert!(parted_elsewhere.is_empty(), "{}", parted_elsewhere.join("\n\n"));
 }

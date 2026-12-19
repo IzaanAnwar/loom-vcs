@@ -1,6 +1,5 @@
 //! Runs stopped between steps, and other processes acting between them.
 
-use loom_vcs_core::lanes::backend::CopyBackend;
 use loom_vcs_core::lanes::decide::area::{AreaEntry, Logged};
 use loom_vcs_core::lanes::decide::{Found, Obstruction};
 use loom_vcs_core::lanes::engine::{Op, Step};
@@ -140,49 +139,117 @@ fn entries_planted_in_the_area_are_kept_backed_up_and_never_reused_as_a_slot() {
     assert!(store.lane(copy).live.unwrap().id > GenId(4), "the build skipped every occupied slot");
 
     let report = store.lanes().update(copy).unwrap();
-    assert!(report.foreign.len() >= 3, "planted entries are reported: {report:?}");
+    assert!(report.found.len() >= 3, "planted entries are reported: {report:?}");
     let trees = store.history.trees();
-    let held = store.history.backups().iter().filter_map(|tree| trees.file(tree, "held.txt").unwrap().map(text));
-    assert_eq!(held.count(), report.foreign.len(), "each planted entry is backed up");
+    let held =
+        store.history.backups().iter().filter_map(|tree| trees.file(tree, "held.txt").unwrap().map(|f| text(f.bytes)));
+    assert_eq!(held.count(), report.found.len(), "each planted entry is backed up");
 }
 
+/// Another process takes the fresh slot an archive recorded, before the archive's rename: the copy stays at its
+/// name, and the entry is kept, backed up once and reported by every run until a person clears the slot.
 #[test]
 fn an_entry_planted_in_the_slot_an_archive_names_is_kept_backed_up_and_reported() {
     let mut store = Store::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let place = store.lane(copy).place;
-    let live = store.lane(copy).live.unwrap();
 
-    let outside = store.outside.clone();
-    let mut lanes = store.lanes();
-    let mut run = lanes.start(copy, Op::Archive).unwrap();
-    run_to(&mut run, Step::Act);
-    outside.plant_slot(&place, live.id, &[("held.txt", b"a process's file")]).unwrap();
-    let first = run.finish().unwrap();
+    run_to(&mut store.lanes().start(copy, Op::Archive).unwrap(), Step::Act);
+    let slot = store.lane(copy).pending.unwrap().slot;
+    store.outside.plant_slot(&place, slot, &[("held.txt", b"a process's file")]).unwrap();
+    let first = store.lanes().archive(copy).unwrap();
 
     let second = store.lanes().archive(copy).unwrap();
-    let reported = first.foreign.len() + second.foreign.len();
-    assert_eq!(reported, 1, "the planted entry is reported: {first:?} {second:?}");
+    for report in [&first, &second] {
+        assert_eq!(report.obstruction, Some(Obstruction::ForeignInSlot), "{report:?}");
+        assert_eq!(report.found.len(), 1, "reported by every run while the archive names its slot: {report:?}");
+    }
     let trees = store.history.trees();
     let held = store.history.backups().iter().filter(|t| trees.file(t, "held.txt").unwrap().is_some()).count();
     assert_eq!(held, 1, "and backed up once");
+    let backup = first.found[0].backup.as_ref().expect("the first sighting names its backup");
+    assert_eq!(trees.file(backup, "held.txt").unwrap().map(|f| text(f.bytes)).as_deref(), Some("a process's file"));
+    assert_eq!(second.found[0].backup, None, "a later sighting makes none");
+    assert_eq!(first.found[0].at, AreaEntry::Slot { generation: slot, logged: Logged::No });
     assert_eq!(store.read(copy, "a.txt").as_deref(), Some("1"), "the copy is still at its name");
 }
 
+/// An update leaves the replaced generation in the slot of the one now at the name, so an archive that moved the copy
+/// into its own generation's slot would meet it. Each archive takes a number never used before.
 #[test]
-fn a_build_replaced_after_the_area_was_listed_is_not_removed() {
+fn an_archive_after_an_update_moves_the_copy_into_a_fresh_slot() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    store.move_change(&[("a.txt", "2")]);
+    store.lanes().update(copy).unwrap();
+    let live = store.lane(copy).live.unwrap();
+    let replaced = store.retired(copy).remove(0);
+    assert_eq!(replaced.slot, live.id, "the replaced generation sits in the slot the live one was built in");
+
+    let report = store.lanes().archive(copy).unwrap();
+    assert_eq!(report.obstruction, None, "{report:?}");
+    assert_eq!(store.lane(copy).state, LaneState::Archived);
+    let retired = store.retired(copy);
+    let archived = retired.iter().find(|r| r.generation.id == live.id).expect("the archived generation retired");
+    assert!(archived.slot > live.id, "a fresh slot: {}", archived.slot);
+    store.assert_no_leak(copy);
+}
+
+/// Kills an update or a create just before its act, then replaces the build in its slot with an entry of another
+/// process's. The next run finds the build in neither place: it drops the publish and builds again in a fresh slot.
+#[test]
+fn a_build_replaced_in_its_slot_before_the_act_is_dropped_and_built_again() {
+    for op in [Op::Update, Op::Create] {
+        let mut store = Store::with(&[("a.txt", "1")]);
+        let change = store.change.clone();
+        let copy = match op {
+            Op::Create => store.lanes().reserve("main", &change).unwrap(),
+            _ => store.create("main"),
+        };
+        store.move_change(&[("a.txt", "2")]);
+        let place = store.lane(copy).place;
+        {
+            let mut lanes = store.lanes();
+            let mut killed = lanes.start(copy, op).unwrap();
+            run_to(&mut killed, Step::Act);
+        }
+        let slot = store.lane(copy).pending.expect("killed before the act").slot;
+        store.outside.replace_slot(&place, slot, &[("theirs.txt", b"theirs")]).unwrap();
+
+        let report = store.lanes().start(copy, op).unwrap().finish().unwrap();
+        assert_eq!(report.obstruction, None, "{op:?}: {report:?}");
+        assert!(report.published, "{op:?}: {report:?}");
+        assert_eq!(store.read(copy, "a.txt").as_deref(), Some("2"), "{op:?}");
+        let [theirs] = &report.found[..] else { panic!("{op:?}: the entry in the slot is reported: {report:?}") };
+        assert_eq!(theirs.at, AreaEntry::Slot { generation: slot, logged: Logged::OtherIdentity });
+        assert_eq!(store.read_generation(&theirs.binding, "theirs.txt").as_deref(), Some("theirs"), "kept");
+        assert_ne!(store.lane(copy).live.unwrap().id, slot, "built in a fresh slot");
+        store.assert_no_leak(copy);
+    }
+}
+
+/// The gap between loom's last check of the slot and its exchange: an entry put in the build's slot there is carried
+/// to the name. Loom cannot tell that from a name taken after the exchange, so it reports the entry at the name and
+/// moves nothing more; the build stays the live generation, wherever the other process put it.
+#[test]
+fn a_build_replaced_between_its_check_and_the_exchange_is_reported_at_the_name() {
     let mut store = Store::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let place = store.lane(copy).place;
     store.move_change(&[("a.txt", "2")]);
-    let mut lanes = store.lanes();
-    run_to(&mut lanes.start(copy, Op::Update).unwrap(), Step::WritePending);
-    let items = store.backend.area(&place).unwrap();
-    let build = items.iter().find(|i| matches!(i.entry, AreaEntry::Slot { logged: Logged::SameIdentity, .. })).unwrap();
-    let AreaEntry::Slot { generation, .. } = build.entry else { unreachable!() };
+    // Numbers are given in order, so the build takes the one after the live generation's.
+    let slot = GenId(store.lane(copy).live.unwrap().id.0 + 1);
 
-    store.outside.replace_slot(&place, generation, &[("theirs.txt", b"theirs")]).unwrap();
-    store.backend.remove_build(&place, generation, &build.binding).unwrap();
-    let after = store.backend.area(&place).unwrap();
-    assert!(after.iter().any(|i| matches!(i.entry, AreaEntry::Slot { generation: g, .. } if g == generation)));
+    let outside = store.outside.clone();
+    let mut lanes = store.lanes();
+    let mut run = lanes.start(copy, Op::Update).unwrap();
+    run_to(&mut run, Step::Act);
+    outside.replace_slot(&place, slot, &[("theirs.txt", b"theirs")]).unwrap();
+    let report = run.finish().unwrap();
+
+    assert_eq!(report.obstruction, Some(Obstruction::ForeignAtName), "{report:?}");
+    assert_eq!(store.at_name(copy), Found::Foreign);
+    let lane = store.lane(copy);
+    assert_eq!((lane.pending, lane.live.map(|live| live.id)), (None, Some(slot)));
+    assert_eq!(store.read(copy, "theirs.txt").as_deref(), Some("theirs"), "nothing removed");
 }

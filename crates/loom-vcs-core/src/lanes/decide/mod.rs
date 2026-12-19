@@ -5,9 +5,8 @@
 //! touches a disk.
 
 pub mod area;
-pub mod proof;
+pub mod prune;
 pub mod publish;
-pub mod reclaim;
 pub mod recovery;
 
 /// What was found at one place, matched by identity against the generations a pending publish names.

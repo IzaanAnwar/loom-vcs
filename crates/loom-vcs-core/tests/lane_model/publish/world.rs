@@ -12,8 +12,6 @@ use crate::ns::{Entry, Names, Num, Place};
 pub const TORN: u8 = 255;
 /// A tracked file where the change and a capture both moved it: the store keeps both sides.
 pub const CONFLICT: u8 = 100;
-/// What the foreign writer writes.
-pub const WRITTEN: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LaneState {
@@ -28,6 +26,8 @@ pub type Recorded = (Num, u8);
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Pending {
     pub kind: PendingKind,
+    /// The slot it names: the one `next` was built in, or the fresh one an archive moves the copy into.
+    pub slot: Num,
     pub next: Option<Recorded>,
     pub prior: Option<Recorded>,
 }
@@ -46,11 +46,13 @@ pub struct Lane {
     pub foreign_found: BTreeSet<Place>,
 }
 
-/// A retired generation: its tracked file as last read, and the slot it is in.
+/// A retired generation: its tracked file as last read, the slot it is in, and whether its writes are carried into the
+/// change; a build never published is only saved to a backup when pruned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RetiredAt {
     pub seen: u8,
     pub slot: Num,
+    pub carry: bool,
 }
 
 /// One generation's tracked file.
@@ -87,6 +89,7 @@ pub enum Step {
     WindowCapture,
     SwapBack,
     RetireNext,
+    DropNext,
     RenameBack,
 }
 
@@ -95,12 +98,17 @@ pub struct Process {
     pub op: Op,
     pub kind: PendingKind,
     pub at: Step,
+    /// The number being built, or the fresh slot an archive moves the copy into.
     pub building: Num,
     /// Slots tried for the generation being built.
     pub build_attempts: usize,
     /// Builds made again because the change moved before the publish was recorded.
     pub rebuilds: u32,
     pub finish_with: Option<Obstruction>,
+    /// A publish an earlier run left pending is being recovered; the operation itself runs after it.
+    pub recovering: bool,
+    /// The operation chained one more update, which it does at most once.
+    pub chained: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -115,20 +123,32 @@ pub struct World {
     pub faults_left: u8,
     pub takes_left: u8,
     pub plants_left: u8,
+    /// Builds the outside world may still replace in their slot.
+    pub replaces_left: u8,
     /// Saves another copy of the change may still make.
     pub moves_left: u8,
+    /// What the outside world made so far: each foreign entry, place it moves to, write and save gets a value of its
+    /// own, so no two of them can be mistaken for each other.
+    pub made: u8,
+    /// The publish windows a write landed in: the first update's, and the chained one's.
+    pub window_writes: [bool; 2],
     /// The change's tree at the point the last operation committed to: where it recorded a publish, or found nothing
     /// to publish. A copy moves only when asked, so a settled lane may be behind by moves made after that point.
     pub asked: Option<u8>,
-    /// Whether a generation holding bytes loom never captured was removed: the oracle's account.
-    pub bytes_lost: bool,
-    pub chained: bool,
     pub foreign_home: BTreeMap<Num, Place>,
+    /// Foreign entries put in a build's slot in place of the build.
+    pub replaced: BTreeSet<Num>,
     pub foreign_removed: bool,
     pub took_name: bool,
 }
 
 impl World {
+    /// A value of its own for the next thing the outside world makes.
+    pub fn make(&mut self) -> u8 {
+        self.made += 1;
+        self.made
+    }
+
     /// The generations the lane names at each slot: each retired generation at its slot, and a pending publish's
     /// generations at the slot it builds in or archives into.
     pub fn named_at_slots(&self, with_pending_build: bool) -> BTreeMap<Num, Vec<Num>> {
@@ -137,11 +157,7 @@ impl World {
             named.entry(r.slot).or_default().push(*g);
         }
         if let Some(p) = &self.lane.pending {
-            let slot = match p.kind {
-                PendingKind::Archive => p.prior.map(|(g, _)| g),
-                _ if with_pending_build => p.next.map(|(g, _)| g),
-                _ => None,
-            };
+            let slot = (p.kind == PendingKind::Archive || with_pending_build).then_some(p.slot);
             if let Some(slot) = slot {
                 let gens = p.next.iter().chain(&p.prior).map(|(g, _)| *g);
                 named.entry(slot).or_default().extend(gens);
@@ -157,14 +173,23 @@ impl World {
         lane.live.iter().chain(pending).map(|(g, _)| *g).chain(lane.retired.keys().copied()).collect()
     }
 
-    /// Every foreign entry is where its owner put it, except one an exchange swapped off the name into a slot after
-    /// another owner took the name since: loom never moves anything over that entry, so the first stays kept in the
-    /// slot, for the sweep to report.
+    /// Every foreign entry is where its owner put it, except the two the gap between a check and an exchange leaves:
+    /// - one an exchange swapped off the name into a slot after another owner took the name since: loom never moves
+    ///   anything over that entry, so the first stays kept in the slot, for the sweep to report;
+    /// - one put in a build's slot in place of the build after loom checked the slot, which the update's exchange
+    ///   carries to the name. Loom cannot tell it from a name taken after the exchange, and moving that one would undo
+    ///   what a person did at their copy's name, so it stays at the name and is reported.
     pub fn foreign_at_home(&self) -> bool {
         self.foreign_home.iter().all(|(n, home)| {
             let at_home = self.names.at(*home) == Some(Entry::Foreign(*n));
             let name_retaken = *home == Place::Name && matches!(self.names.at(Place::Name), Some(Entry::Foreign(_)));
-            at_home || (name_retaken && matches!(self.names.place_of(Entry::Foreign(*n)), Some(Place::Slot(_))))
+            let swapped_off = name_retaken && matches!(self.names.place_of(Entry::Foreign(*n)), Some(Place::Slot(_)));
+            at_home || swapped_off || self.replaced_at_name(*n)
         })
+    }
+
+    /// Whether a foreign entry put in place of a build was carried to the name by the update's exchange.
+    pub fn replaced_at_name(&self, n: Num) -> bool {
+        self.replaced.contains(&n) && self.names.at(Place::Name) == Some(Entry::Foreign(n))
     }
 }

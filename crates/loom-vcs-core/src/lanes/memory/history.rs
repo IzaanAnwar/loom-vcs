@@ -8,11 +8,11 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use super::changes;
-use super::trees::{Costs, MemoryTrees, blob, root_of};
-use crate::lanes::history::{Carry, ChangeTree, Edit, FileBytes, Head, History, Published, PublisherLock, Trees};
+use super::trees::{Costs, MemoryTrees, changes};
+use crate::lanes::history::{Carry, ChangeTree, Edit, File, Head, History, Published, PublisherLock, Trees};
 use crate::lanes::ids::{ChangeId, OpId, TreeId};
 use crate::lanes::lane_store::LaneRoot;
-use crate::lanes::trie::{self, NodeStore, Root};
+use crate::lanes::trie::{NodeStore, Root};
 use crate::{Error, Result};
 
 /// One operation. It is `Copy` because recording an operation must not copy anything that grows with the log.
@@ -141,7 +141,7 @@ impl History for MemoryHistory {
         self.backups.extend(edit.backups);
         let changes = self.apply(latest.changes, edit.carries)?;
         self.ops.push(Snapshot { lanes: edit.lanes, changes, backups: self.backups.len() });
-        self.head().map(Published::Done)
+        self.head().map(|head| Published::Done(Box::new(head)))
     }
 
     fn lock_publisher(&mut self) -> Result<Box<dyn PublisherLock>> {
@@ -181,25 +181,22 @@ impl Drop for MemoryPublisherLock {
 /// Applies `captured - base` onto `head`, path by path. Where both moved a path differently, both versions are kept in
 /// one file, so nothing is lost.
 fn merge(trees: &mut MemoryTrees, head: &TreeId, base: &TreeId, captured: &TreeId) -> Result<TreeId> {
-    let changes = trie::diff(trees, root_of(base)?, root_of(captured)?)?;
-    let file = |id: Option<Box<[u8]>>| id.map(|id| blob(trees, &id)).transpose();
-    let mut edits: Vec<(String, Option<FileBytes>)> = vec![];
-    for (path, before, after) in changes {
-        let path = String::from_utf8(path.into_vec()).map_err(|_| Error::Refused("a path is not UTF-8".into()))?;
-        let (before, after) = (file(before)?, file(after)?);
+    let mut edits: Vec<(String, Option<File>)> = vec![];
+    for (path, before, after) in changes(trees, base, captured)? {
         let ours = trees.file(head, &path)?;
         if ours == before {
             edits.push((path, after));
         } else if ours != after {
-            edits.push((path, Some(both(ours.as_deref(), after.as_deref()))));
+            edits.push((path, Some(both(ours.as_ref(), after.as_ref()))));
         }
     }
     trees.edit(head, &edits)
 }
 
-fn both(head: Option<&[u8]>, captured: Option<&[u8]>) -> FileBytes {
-    let side = |bytes: Option<&[u8]>| bytes.map_or_else(|| b"(deleted)\n".to_vec(), <[u8]>::to_vec);
-    [b"<<<<<<< change\n".to_vec(), side(head), b"=======\n".to_vec(), side(captured), b">>>>>>> copy\n".to_vec()]
-        .concat()
-        .into_boxed_slice()
+fn both(head: Option<&File>, captured: Option<&File>) -> File {
+    let side = |file: Option<&File>| file.map_or_else(|| b"(deleted)\n".to_vec(), |f| f.bytes.to_vec());
+    File::normal(
+        [b"<<<<<<< change\n".to_vec(), side(head), b"=======\n".to_vec(), side(captured), b">>>>>>> copy\n".to_vec()]
+            .concat(),
+    )
 }
