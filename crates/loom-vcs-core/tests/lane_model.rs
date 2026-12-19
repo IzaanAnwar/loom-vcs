@@ -2,6 +2,9 @@
 //! kills, power cuts and the outside world. The full protocol must hold every property; each weakened protocol, with
 //! one guard removed, must break one, which shows the guard is needed.
 
+#[path = "lanes_engine/fixture.rs"]
+#[allow(dead_code)]
+mod fixture;
 #[path = "lane_model/ns.rs"]
 mod ns;
 #[path = "lane_model/progress.rs"]
@@ -31,6 +34,7 @@ const FULL: PublishModel = PublishModel {
     replaces: 0,
     moves: 1,
     writes: 1,
+    cuts: true,
 };
 
 fn publish(scenario: Scenario, weakening: Weakening) -> impl Checker<PublishModel> {
@@ -77,6 +81,7 @@ fn the_publish_protocol_holds_at_the_bounds_of_each_case() {
         replaces: 0,
         moves: 0,
         writes: 0,
+        cuts: true,
     };
     let cases = [
         (PublishModel { moves: 3, faults: 1, ..quiet }, "three rebuilds"),
@@ -119,6 +124,50 @@ fn each_publish_guard_removed_gives_a_counterexample() {
     for (weakening, scenario, property) in cases {
         let checker = publish(scenario, weakening);
         assert!(checker.discovery(property).is_some(), "{weakening:?} in {scenario:?} kept {property:?}");
+    }
+}
+
+/// The path to each example, from models whose faults are kills only, run again through the engine: the model and
+/// the engine agree on the lane record and the area after every step.
+#[test]
+fn the_engine_follows_the_model_on_each_example() {
+    let quiet = PublishModel { faults: 0, takes: 0, plants: 0, replaces: 0, moves: 0, writes: 0, cuts: false, ..FULL };
+    let cases = [
+        (PublishModel { faults: 1, takes: 1, writes: 1, moves: 1, ..quiet }, "recovers from a fault"),
+        (PublishModel { takes: 1, ..quiet }, "obstructed by a taken name"),
+        (PublishModel { moves: 3, ..quiet }, "three rebuilds"),
+        (PublishModel { plants: 3, ..quiet }, "three collisions"),
+        (PublishModel { scenario: Scenario::Create, plants: 3, ..quiet }, "three collisions"),
+        (PublishModel { writes: 2, moves: 1, ..quiet }, "a write in both windows"),
+        (PublishModel { replaces: 1, ..quiet }, "a build replaced before the act"),
+        (
+            PublishModel { scenario: Scenario::Archive, faults: 1, takes: 1, plants: 1, ..quiet },
+            "recovers from a fault",
+        ),
+        (PublishModel { scenario: Scenario::Create, faults: 1, plants: 1, ..quiet }, "recovers from a fault"),
+    ];
+    for (model, example) in cases {
+        let path = check(model).discovery(example).unwrap_or_else(|| panic!("{example:?} not reached in {model:?}"));
+        publish::replay(model.scenario, path.into_vec());
+    }
+}
+
+/// A counterexample from a model with one guard removed does not replay: the engine keeps the guard, so the two part
+/// where the guard acts.
+#[test]
+fn the_engine_does_not_follow_a_counterexample_of_a_removed_guard() {
+    let cases = [
+        (Weakening::NoTargetCheck, Scenario::Update, "settles"),
+        (Weakening::NoIdentityCheck, Scenario::Update, "settles"),
+        (Weakening::PendingAfterAct, Scenario::Create, "settles"),
+        (Weakening::NoNamedBuildRule, Scenario::Update, "one role"),
+        (Weakening::NoBuildLog, Scenario::Update, "foreign kept"),
+    ];
+    for (weakening, scenario, property) in cases {
+        let model = PublishModel { scenario, weakening, cuts: false, ..FULL };
+        let path = check(model).discovery(property).unwrap_or_else(|| panic!("{weakening:?} kept {property:?}"));
+        let replayed = std::panic::catch_unwind(|| publish::replay(scenario, path.into_vec()));
+        assert!(replayed.is_err(), "the engine followed {weakening:?} to break {property:?}");
     }
 }
 

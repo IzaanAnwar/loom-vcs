@@ -20,6 +20,7 @@
 //!   written into a generation is captured or in a generation the lane names, where a later capture finds it (L1, I7).
 
 mod real_lane;
+mod replay;
 mod steps;
 mod world;
 
@@ -30,6 +31,7 @@ use loom_vcs_core::lanes::decide::publish::LOST_BEFORE_LOCK;
 use loom_vcs_core::lanes::lane::PendingKind;
 use stateright::{Model, Property};
 
+pub use self::replay::replay;
 pub use self::world::World;
 use self::world::{Content, Lane, LaneState, Op, Process, RetiredAt, Step, TORN};
 use crate::ns::{Entry, Names, Num, Place};
@@ -73,6 +75,8 @@ pub struct PublishModel {
     pub replaces: u8,
     pub moves: u8,
     pub writes: u8,
+    /// Whether a fault may be a power cut as well as a kill.
+    pub cuts: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -170,7 +174,9 @@ impl Model for PublishModel {
             if w.process.is_some() {
                 actions.push(Action::Kill);
             }
-            actions.extend((0..=w.names.uncommitted()).map(|kept| Action::PowerCut { kept }));
+            if self.cuts {
+                actions.extend((0..=w.names.uncommitted()).map(|kept| Action::PowerCut { kept }));
+            }
         }
         if w.writes_left > 0 {
             actions.extend(

@@ -25,7 +25,7 @@ pub use self::area::Found;
 pub use self::close::{CloseTarget, close, close_target};
 pub use self::costs::{Cost, costs};
 pub use self::prune::{ArchiveOutcome, Disposition, GenerationReport, Kept, PruneOptions, PruneReport, prune};
-pub use self::run::{Run, Step};
+pub use self::run::{Paused, Run, Step};
 
 /// What an operation on a copy did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -132,6 +132,11 @@ impl<'a> Lanes<'a> {
     /// An operation as single steps, for a caller that stops between them.
     pub fn start(&mut self, copy: CopyId, op: Op) -> Result<Run<'_>> {
         Run::start(self.history, self.backend, copy, op)
+    }
+
+    /// A paused run, from where it stopped. It must have been started on this store.
+    pub fn resume(&mut self, paused: Paused) -> Run<'_> {
+        Run::resume(self.history, self.backend, paused)
     }
 
     pub fn lane(&self, copy: CopyId) -> Result<Lane> {

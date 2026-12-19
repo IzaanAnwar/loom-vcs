@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::world::{Act, During, State};
+use super::world::{Act, AreaView, During, State};
 use crate::Result;
 use crate::lanes::backend::{
     AreaItem, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, HeldBy, Holders, Moved, RootRemoval, Size,
@@ -116,7 +116,17 @@ impl Outside {
 
     /// Another process does `act` when loom next runs the step `during`.
     pub fn during(&self, during: During, act: Act) {
-        self.state.borrow_mut().during(during, act);
+        self.state.borrow_mut().during(during, 0, act);
+    }
+
+    /// Another process does `act` when loom runs the step `during`, after letting `skip` runs of it pass.
+    pub fn during_later(&self, during: During, skip: u32, act: Act) {
+        self.state.borrow_mut().during(during, skip, act);
+    }
+
+    /// What a copy's area holds now.
+    pub fn area_view(&self, place: &Binding) -> Result<AreaView> {
+        self.state.borrow().area_view(place)
     }
 
     pub fn hold(&self, generation: &Binding, how: HeldBy) -> Result<()> {

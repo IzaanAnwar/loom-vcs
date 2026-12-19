@@ -40,6 +40,7 @@ impl CopyBackend for State {
         target: &TreeId,
         from: Option<&Gen>,
     ) -> Result<Option<Binding>> {
+        self.run_scheduled_on(During::Allocate, Some(generation))?;
         if self.area_of(place)?.slots.contains_key(&generation) {
             return Ok(None);
         }
@@ -53,6 +54,7 @@ impl CopyBackend for State {
         area.built.insert(identity, generation);
         area.slots.insert(generation, Entry::Generation(identity));
         self.generations.insert(identity, Generation::new(target.clone(), carried));
+        self.run_scheduled_on(During::Occupy, Some(generation))?;
         Ok(Some(binding(identity)))
     }
 

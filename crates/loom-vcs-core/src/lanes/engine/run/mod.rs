@@ -38,6 +38,12 @@ pub enum Step {
 pub struct Run<'a> {
     history: &'a mut dyn History,
     backend: &'a mut dyn CopyBackend,
+    state: Paused,
+}
+
+/// A run between two steps, holding the copy's lock but not the store, so a caller can act on the store and then resume
+/// it with `Lanes::resume`, as another process acts between two of loom's steps.
+pub struct Paused {
     copy: CopyId,
     op: Op,
     at: Step,
@@ -58,6 +64,12 @@ pub struct Run<'a> {
     _lock: Box<dyn CopyLock>,
 }
 
+impl Paused {
+    pub fn at(&self) -> Step {
+        self.at
+    }
+}
+
 impl<'a> Run<'a> {
     pub(super) fn start(
         history: &'a mut dyn History,
@@ -67,9 +79,7 @@ impl<'a> Run<'a> {
     ) -> Result<Self> {
         let place = lane_at(history, copy)?.place;
         let _lock = backend.lock_copy(&place)?;
-        Ok(Self {
-            history,
-            backend,
+        let state = Paused {
             copy,
             op,
             at: Step::Cleanup,
@@ -83,17 +93,27 @@ impl<'a> Run<'a> {
             rebuilds: 0,
             publisher: None,
             _lock,
-        })
+        };
+        Ok(Self { history, backend, state })
+    }
+
+    pub(super) fn resume(history: &'a mut dyn History, backend: &'a mut dyn CopyBackend, state: Paused) -> Self {
+        Self { history, backend, state }
+    }
+
+    /// Lets go of the store between two steps; the copy stays locked.
+    pub fn pause(self) -> Paused {
+        self.state
     }
 
     /// The step the next call to `step` runs.
     pub fn at(&self) -> Step {
-        self.at
+        self.state.at
     }
 
     /// Runs one step. Returns the report once the operation is over.
     pub fn step(&mut self) -> Result<Option<Report>> {
-        let next = match self.at {
+        let next = match self.state.at {
             Step::Cleanup => self.cleanup()?,
             Step::Recover | Step::Check => self.observe()?,
             Step::Ready => self.ready()?,
@@ -110,7 +130,7 @@ impl<'a> Run<'a> {
         };
         match next {
             Some(at) => {
-                self.at = at;
+                self.state.at = at;
                 Ok(None)
             }
             None => self.report().map(Some),
@@ -127,12 +147,12 @@ impl<'a> Run<'a> {
     }
 
     fn lane(&self) -> Result<Lane> {
-        lane_at(self.history, self.copy)
+        lane_at(self.history, self.state.copy)
     }
 
     /// The report, with where the copy stands at one final look at the head.
     fn report(&mut self) -> Result<Report> {
-        let mut report = std::mem::take(&mut self.report);
+        let mut report = std::mem::take(&mut self.state.report);
         if report.chain == Chain::Published
             && let Some(obstruction) = report.obstruction
         {
@@ -141,8 +161,8 @@ impl<'a> Run<'a> {
         let head = self.history.head()?;
         let lane = head
             .lanes
-            .lane(self.history.nodes(), self.copy)?
-            .ok_or_else(|| Error::NotFound(format!("copy {}", self.copy)))?;
+            .lane(self.history.nodes(), self.state.copy)?
+            .ok_or_else(|| Error::NotFound(format!("copy {}", self.state.copy)))?;
         report.behind = match (&lane.state, &lane.live) {
             (LaneState::Active, Some(live)) => Some(match self.history.change_tree(&head, &lane.change)? {
                 ChangeTree::One(tree) if tree == live.seen => Behind::Current,
@@ -157,7 +177,7 @@ impl<'a> Run<'a> {
 
     /// Saves an edit of this copy's lane, as one operation.
     fn save_lane<T>(&mut self, mut edit: impl FnMut(&mut Change, Lane) -> Result<T>) -> Result<T> {
-        let copy = self.copy;
+        let copy = self.state.copy;
         let (value, _) = transact::save(self.history, |c| {
             let lane = c.lane(copy)?;
             edit(c, lane)
@@ -166,28 +186,28 @@ impl<'a> Run<'a> {
     }
 
     fn stop(&mut self, obstruction: Obstruction) -> Option<Step> {
-        self.report.obstruction = Some(obstruction);
+        self.state.report.obstruction = Some(obstruction);
         None
     }
 
     /// The end of a publish. After a recovered one, the op itself starts over from the cleanup.
     fn done(&mut self) -> Option<Step> {
-        if !self.recovering || self.report.obstruction.is_some() {
+        if !self.state.recovering || self.state.report.obstruction.is_some() {
             return None;
         }
-        self.recovering = false;
-        self.kind = kind_of(self.op);
+        self.state.recovering = false;
+        self.state.kind = kind_of(self.state.op);
         Some(Step::Cleanup)
     }
 
     /// Sweeps the copy's area and reports what it found that loom did not make.
     fn sweep(&mut self) -> Result<()> {
-        for found in area::sweep(self.history, self.backend, self.copy)? {
+        for found in area::sweep(self.history, self.backend, self.state.copy)? {
             if let Some(tree) = &found.backup {
-                self.report.backups.push(Backup { tree: tree.clone(), why: Why::Foreign });
+                self.state.report.backups.push(Backup { tree: tree.clone(), why: Why::Foreign });
             }
-            if !self.report.found.iter().any(|f| f.binding == found.binding) {
-                self.report.found.push(found);
+            if !self.state.report.found.iter().any(|f| f.binding == found.binding) {
+                self.state.report.found.push(found);
             }
         }
         Ok(())
@@ -196,8 +216,8 @@ impl<'a> Run<'a> {
     /// Records loom's own unpublished builds as abandoned; keeps, captures and records anything loom did not make.
     fn cleanup(&mut self) -> Result<Option<Step>> {
         self.sweep()?;
-        self.recovering = self.lane()?.pending.is_some();
-        Ok(Some(if self.recovering { Step::Recover } else { Step::Ready }))
+        self.state.recovering = self.lane()?.pending.is_some();
+        Ok(Some(if self.state.recovering { Step::Recover } else { Step::Ready }))
     }
 
     /// Matches what is at the name and the pending publish's slot, and goes where the recovery table says.
@@ -205,16 +225,16 @@ impl<'a> Run<'a> {
         let lane = self.lane()?;
         let pending = lane.pending.ok_or_else(|| Error::Refused("no publish is pending".into()))?;
         let evidence = self.backend.observe(&lane.place, &pending)?;
-        self.kind = pending.kind;
-        self.building = pending.next.clone();
+        self.state.kind = pending.kind;
+        self.state.building = pending.next.clone();
         Ok(match recovery::decide(pending.kind, evidence) {
             Recovery::Finish(obstruction) => {
-                self.finish_with = obstruction;
+                self.state.finish_with = obstruction;
                 Some(Step::Finish)
             }
             Recovery::PublishAgain | Recovery::RenameAgain => Some(Step::Act),
             Recovery::RetireNext(obstruction) => {
-                self.finish_with = Some(obstruction);
+                self.state.finish_with = Some(obstruction);
                 Some(Step::RetireNext)
             }
             Recovery::DropNext => Some(Step::DropNext),
@@ -226,12 +246,12 @@ impl<'a> Run<'a> {
 
     fn ready(&mut self) -> Result<Option<Step>> {
         let lane = self.lane()?;
-        if self.op == Op::Create {
+        if self.state.op == Op::Create {
             return Ok(match lane.state {
                 LaneState::Reserved => {
                     match wanted_tree(self.history.change_tree(&self.history.head()?, &lane.change)?) {
                         Ok(tree) => {
-                            self.target = Some(tree);
+                            self.state.target = Some(tree);
                             Some(Step::Build)
                         }
                         Err(obstruction) => self.stop(obstruction),
@@ -241,7 +261,7 @@ impl<'a> Run<'a> {
                 LaneState::Archived => self.stop(Obstruction::NotActive),
             });
         }
-        if self.op == Op::Archive && lane.state == LaneState::Archived {
+        if self.state.op == Op::Archive && lane.state == LaneState::Archived {
             return Ok(None);
         }
         let at_name = self.backend.observe_name(&lane.place, lane.live.as_ref())?;

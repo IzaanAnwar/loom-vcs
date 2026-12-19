@@ -169,9 +169,13 @@ impl Generation {
     }
 }
 
-/// A backend step another process acts during, in tests that put a write between two of a prune's steps.
+/// A backend step another process acts during, in tests that put an act between two of loom's steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum During {
+    /// A build's number is allocated, and its slot not yet checked.
+    Allocate,
+    /// A build is in its slot, and not yet returned.
+    Occupy,
     Locate,
     Move,
     Fence,
@@ -183,15 +187,54 @@ pub enum During {
 /// What another process does during a backend step.
 #[derive(Clone, Debug)]
 pub enum Act {
-    Write { generation: Binding, path: String, bytes: Option<FileBytes> },
-    ReplaceSlot { place: Binding, generation: GenId, files: Vec<(String, FileBytes)> },
-    MoveAway { place: Binding, generation: Binding },
-    PlantPrune { place: Binding, files: Vec<(String, FileBytes)> },
+    Write {
+        generation: Binding,
+        path: String,
+        bytes: Option<FileBytes>,
+    },
+    ReplaceSlot {
+        place: Binding,
+        generation: GenId,
+        files: Vec<(String, FileBytes)>,
+    },
+    MoveAway {
+        place: Binding,
+        generation: Binding,
+    },
+    PlantPrune {
+        place: Binding,
+        files: Vec<(String, FileBytes)>,
+    },
+    /// Makes an entry in the slot of the build being made, during `Allocate`.
+    PlantBuilding {
+        place: Binding,
+        files: Vec<(String, FileBytes)>,
+    },
+    /// Moves the build just made out of its slot and makes an entry there, during `Occupy`.
+    ReplaceBuilding {
+        place: Binding,
+        files: Vec<(String, FileBytes)>,
+    },
+    TakeName {
+        place: Binding,
+        files: Vec<(String, FileBytes)>,
+    },
 }
 
 pub(super) struct Scheduled {
     pub during: During,
+    /// Occurrences of the step to let pass first.
+    pub skip: u32,
     pub act: Act,
+}
+
+/// What a copy's area holds, as a process that lists it sees it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AreaView {
+    pub name: Option<Binding>,
+    pub slots: BTreeMap<GenId, Binding>,
+    /// Each build loom made, by number, wherever it is now.
+    pub built: BTreeMap<GenId, Binding>,
 }
 
 /// Generations in memory, and every copy's area.
@@ -286,20 +329,47 @@ impl State {
     /// A writer that writes into `generation` when loom next runs the step `during`.
     pub fn write_during(&mut self, during: During, generation: &Binding, path: &str, bytes: Option<&[u8]>) {
         let (generation, path, bytes) = (generation.clone(), path.into(), bytes.map(Into::into));
-        self.during(during, Act::Write { generation, path, bytes });
+        self.during(during, 0, Act::Write { generation, path, bytes });
     }
 
-    /// Another process does `act` when loom next runs the step `during`.
-    pub fn during(&mut self, during: During, act: Act) {
-        self.scheduled.push(Scheduled { during, act });
+    /// Another process does `act` when loom runs the step `during`, after letting `skip` runs of it pass.
+    pub fn during(&mut self, during: During, skip: u32, act: Act) {
+        self.scheduled.push(Scheduled { during, skip, act });
     }
 
     /// Does what was scheduled for the step `during`.
     pub(super) fn run_scheduled(&mut self, during: During) -> Result<()> {
-        let (now, later) = std::mem::take(&mut self.scheduled).into_iter().partition(|s| s.during == during);
-        self.scheduled = later;
-        for scheduled in now {
-            match scheduled.act {
+        self.run_scheduled_on(during, None)
+    }
+
+    /// Does what was scheduled for the step `during`, which acts on the build `building`, if any.
+    pub(super) fn run_scheduled_on(&mut self, during: During, building: Option<GenId>) -> Result<()> {
+        let mut now = vec![];
+        for mut scheduled in std::mem::take(&mut self.scheduled) {
+            if scheduled.during == during && scheduled.skip == 0 {
+                now.push(scheduled.act);
+                continue;
+            }
+            if scheduled.during == during {
+                scheduled.skip -= 1;
+            }
+            self.scheduled.push(scheduled);
+        }
+        let building = || building.ok_or_else(|| Error::Refused("no build is being made".into()));
+        for act in now {
+            match act {
+                Act::PlantBuilding { place, files } => {
+                    let identity = self.foreign_entry_owned(files);
+                    self.area_of_mut(&place)?.slots.insert_if_vacant(building()?, Entry::Foreign(identity));
+                }
+                Act::ReplaceBuilding { place, files } => {
+                    let identity = self.foreign_entry_owned(files);
+                    self.area_of_mut(&place)?.slots.insert(building()?, Entry::Foreign(identity));
+                }
+                Act::TakeName { place, files } => {
+                    let identity = self.foreign_entry_owned(files);
+                    self.area_of_mut(&place)?.name = Some(Entry::Foreign(identity));
+                }
                 Act::Write { generation, path, bytes } => self.write(&generation, &path, bytes.as_deref())?,
                 Act::ReplaceSlot { place, generation, files: f } => {
                     let identity = self.foreign_entry_owned(f);
@@ -314,6 +384,17 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// What a copy's area holds now.
+    pub fn area_view(&self, place: &Binding) -> Result<AreaView> {
+        // A copy's area is made when it is first locked; until then it holds nothing.
+        let Some(area) = self.areas.get(&number_of(place)?) else { return Ok(AreaView::default()) };
+        Ok(AreaView {
+            name: area.name.map(Entry::binding),
+            slots: area.slots.iter().map(|(generation, entry)| (*generation, entry.binding())).collect(),
+            built: area.log.iter().map(|(generation, identity)| (*generation, binding(*identity))).collect(),
+        })
     }
 
     /// Another process moves the copy away and puts its own entry, holding `files`, at the name.

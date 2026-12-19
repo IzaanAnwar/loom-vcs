@@ -21,7 +21,7 @@ impl Run<'_> {
         let live = lane.live.clone().ok_or_else(|| Error::Refused("the copy has no live generation".into()))?;
         let written = self.backend.written(&lane.place)?;
         let captured = self.backend.capture(self.history.trees_mut(), &live, &live.seen, Capture::Whole)?;
-        let copy = self.copy;
+        let copy = self.state.copy;
         let (backups, _) = transact::save_following(self.history, Some(&lane.change), |c| {
             if c.keep(&live.seen, &captured)?.advances_base() && captured != live.seen {
                 let mut lane = c.lane(copy)?;
@@ -30,12 +30,12 @@ impl Run<'_> {
             }
             Ok(c.backups.clone())
         })?;
-        self.report.backups.extend(backups);
+        self.state.report.backups.extend(backups);
         let (_, backups) = retired::capture_written(self.history, self.backend, copy, &written)?;
-        self.report.backups.extend(backups);
-        if self.kind == PendingKind::Archive {
+        self.state.report.backups.extend(backups);
+        if self.state.kind == PendingKind::Archive {
             let (number, _) = transact::save(self.history, |c| Ok(c.lanes.allocate()))?;
-            self.archive_slot = Some(GenId(number));
+            self.state.archive_slot = Some(GenId(number));
             return Ok(Some(Step::WritePending));
         }
         let head = self.history.head()?;
@@ -46,7 +46,7 @@ impl Run<'_> {
         if target == captured {
             return Ok(None);
         }
-        self.target = Some(target);
+        self.state.target = Some(target);
         Ok(Some(Step::Build))
     }
 
@@ -55,13 +55,13 @@ impl Run<'_> {
     /// occupants.
     pub(super) fn build(&mut self) -> Result<Option<Step>> {
         let lane = self.lane()?;
-        let target = self.target.clone().ok_or_else(|| Error::Refused("nothing to build".into()))?;
+        let target = self.state.target.clone().ok_or_else(|| Error::Refused("nothing to build".into()))?;
         for _ in 0..BUILD_ATTEMPTS {
             let (number, _) = transact::save(self.history, |c| Ok(c.lanes.allocate()))?;
             let generation = GenId(number);
             let trees = self.history.trees_mut();
             if let Some(binding) = self.backend.build(trees, &lane.place, generation, &target, lane.live.as_ref())? {
-                self.building = Some(Gen { id: generation, binding, seen: target });
+                self.state.building = Some(Gen { id: generation, binding, seen: target });
                 return Ok(Some(Step::WritePending));
             }
         }
@@ -73,15 +73,15 @@ impl Run<'_> {
     /// written only while the change still resolves to the built tree; if another writer moved it, the build is
     /// removed and made again from the new tree.
     pub(super) fn write_pending(&mut self) -> Result<Option<Step>> {
-        let (kind, next) = (self.kind, self.building.clone());
-        let slot = match (&next, self.archive_slot) {
+        let (kind, next) = (self.state.kind, self.state.building.clone());
+        let slot = match (&next, self.state.archive_slot) {
             (Some(built), _) => built.id,
             (None, Some(slot)) => slot,
             (None, None) => return Err(Error::Refused("a publish names no slot".into())),
         };
-        let wanted = self.target.clone().map(ChangeTree::One);
+        let wanted = self.state.target.clone().map(ChangeTree::One);
         let lane = self.lane()?;
-        let copy = self.copy;
+        let copy = self.state.copy;
         let (written, _) = transact::save_following(self.history, Some(&lane.change), |c| {
             if kind != PendingKind::Archive && Some(c.followed()?) != wanted.as_ref() {
                 return Ok(false);
@@ -93,7 +93,7 @@ impl Run<'_> {
             Ok(true)
         })?;
         if written {
-            self.publisher = None;
+            self.state.publisher = None;
             return Ok(Some(Step::Act));
         }
         self.rebuild(&lane)
@@ -103,15 +103,15 @@ impl Run<'_> {
     /// change. After a few rebuilds the publisher lock is held until the record is written, so a busy change cannot
     /// starve the copy.
     fn rebuild(&mut self, lane: &Lane) -> Result<Option<Step>> {
-        if let Some(built) = self.building.take() {
+        if let Some(built) = self.state.building.take() {
             let copy = lane.id;
             transact::save(self.history, |c| c.lanes.put_retired(c.nodes, copy, &abandoned(&built)))?;
         }
-        self.rebuilds += 1;
-        if self.rebuilds >= LOST_BEFORE_LOCK && self.publisher.is_none() {
-            self.publisher = Some(self.history.lock_publisher()?);
+        self.state.rebuilds += 1;
+        if self.state.rebuilds >= LOST_BEFORE_LOCK && self.state.publisher.is_none() {
+            self.state.publisher = Some(self.history.lock_publisher()?);
         }
-        Ok(Some(if self.kind == PendingKind::Create { Step::Ready } else { Step::Save }))
+        Ok(Some(if self.state.kind == PendingKind::Create { Step::Ready } else { Step::Save }))
     }
 
     pub(super) fn act(&mut self) -> Result<Option<Step>> {
@@ -134,7 +134,7 @@ impl Run<'_> {
 
     /// Makes the observed publish the lane's state: the new generation is live and the one it replaced retires.
     pub(super) fn finish_publish(&mut self) -> Result<Option<Step>> {
-        let copy = self.copy;
+        let copy = self.state.copy;
         let kind = self.save_lane(|c, mut lane| {
             let pending = lane.pending.take().ok_or_else(|| Error::Refused("no publish is pending".into()))?;
             if let Some(prior) = &pending.prior {
@@ -153,8 +153,8 @@ impl Run<'_> {
             c.put(&lane)?;
             Ok(pending.kind)
         })?;
-        self.report.published |= kind != PendingKind::Archive;
-        self.report.obstruction = self.finish_with.take();
+        self.state.report.published |= kind != PendingKind::Archive;
+        self.state.report.obstruction = self.state.finish_with.take();
         Ok(if kind == PendingKind::Update { Some(Step::WindowCapture) } else { self.done() })
     }
 
@@ -163,23 +163,23 @@ impl Run<'_> {
     pub(super) fn window_capture(&mut self) -> Result<Option<Step>> {
         let place = self.lane()?.place;
         let written = self.backend.written(&place)?;
-        let (carried, backups) = retired::capture_written(self.history, self.backend, self.copy, &written)?;
-        self.report.backups.extend(backups);
-        if !carried || self.report.obstruction.is_some() {
+        let (carried, backups) = retired::capture_written(self.history, self.backend, self.state.copy, &written)?;
+        self.state.report.backups.extend(backups);
+        if !carried || self.state.report.obstruction.is_some() {
             return Ok(self.done());
         }
-        if self.report.chain == Chain::Published {
-            self.report.chain = Chain::LimitReached;
+        if self.state.report.chain == Chain::Published {
+            self.state.report.chain = Chain::LimitReached;
             return Ok(self.done());
         }
-        self.report.chain = Chain::Published;
-        self.kind = PendingKind::Update;
+        self.state.report.chain = Chain::Published;
+        self.state.kind = PendingKind::Update;
         Ok(Some(Step::Ready))
     }
 
     /// The publish did not happen: the built generation retires, and the lane keeps its live generation.
     pub(super) fn retire_next(&mut self) -> Result<Option<Step>> {
-        let copy = self.copy;
+        let copy = self.state.copy;
         self.save_lane(|c, mut lane| {
             let pending = lane.pending.take().ok_or_else(|| Error::Refused("no publish is pending".into()))?;
             if let Some(next) = &pending.next {
@@ -187,7 +187,7 @@ impl Run<'_> {
             }
             c.put(&lane)
         })?;
-        self.report.obstruction = self.finish_with.take();
+        self.state.report.obstruction = self.state.finish_with.take();
         Ok(self.done())
     }
 
@@ -198,9 +198,9 @@ impl Run<'_> {
             lane.pending = None;
             c.put(&lane)
         })?;
-        self.recovering = false;
-        self.kind = kind_of(self.op);
-        self.building = None;
+        self.state.recovering = false;
+        self.state.kind = kind_of(self.state.op);
+        self.state.building = None;
         Ok(Some(Step::Cleanup))
     }
 }
