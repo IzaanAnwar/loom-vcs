@@ -104,7 +104,21 @@ fn cleanup(w: &mut World, weak: Weakening) -> Option<Step> {
             Disposition::Report => unreachable!("only prune-area entries are reported"),
         }
     }
-    Some(if w.lane.pending.is_some() { Step::Recover } else { Step::Ready })
+    let recovering = w.lane.pending.is_some();
+    w.process.as_mut().expect("running").recovering = recovering;
+    Some(if recovering { Step::Recover } else { Step::Ready })
+}
+
+/// A publish is over. After recovering an earlier run's publish, the operation itself runs, unless it is obstructed.
+fn finished(w: &mut World) -> Option<Step> {
+    let obstructed = w.lane.obstruction.is_some();
+    let process = w.process.as_mut().expect("running");
+    if !process.recovering || obstructed {
+        return None;
+    }
+    *process =
+        Process { kind: kind_of(process.op), building: 0, build_attempts: 0, recovering: false, ..process.clone() };
+    Some(Step::Cleanup)
 }
 
 fn found(entry: Option<Entry>, next: Option<Num>, prior: Option<Num>) -> Found {
@@ -190,14 +204,12 @@ fn save(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
         w.content.get_mut(&g).expect("read").written = false;
     }
     capture_retired(w);
-    let behind = w.lane.live.is_some_and(|(_, seen)| seen != w.lane.tree);
-    if p.op == Op::Update && !behind {
-        w.asked = Some(w.lane.tree);
-        return None;
-    }
     if p.kind == PendingKind::Archive {
         w.process.as_mut().expect("running").building = w.next_number;
         w.next_number += 1;
+    } else if w.lane.live.is_some_and(|(_, seen)| seen == w.lane.tree) {
+        w.asked = Some(w.lane.tree);
+        return None;
     }
     Some(after(Step::Save, p.kind, weak))
 }
@@ -285,7 +297,7 @@ fn finish(w: &mut World, p: &Process) -> Option<Step> {
         PendingKind::Create => {
             w.lane.state = LaneState::Active;
             w.lane.live = pending.next;
-            None
+            finished(w)
         }
         PendingKind::Update => {
             w.lane.live = pending.next;
@@ -294,19 +306,22 @@ fn finish(w: &mut World, p: &Process) -> Option<Step> {
         PendingKind::Archive => {
             w.lane.state = LaneState::Archived;
             w.lane.live = None;
-            None
+            finished(w)
         }
     }
 }
 
 /// Captures the retired generations once more: writes that landed during the publish window go into the change, and
-/// one more update is chained, at most once.
+/// the operation publishes once more, at most once.
 fn window_capture(w: &mut World) -> Option<Step> {
-    if capture_retired(w) && !w.chained {
-        w.chained = true;
-        w.queue.insert(1, Op::Update);
+    let carried = capture_retired(w);
+    let process = w.process.as_mut().expect("running");
+    if !carried || process.chained || w.lane.obstruction.is_some() {
+        return finished(w);
     }
-    None
+    process.chained = true;
+    process.kind = PendingKind::Update;
+    Some(Step::Ready)
 }
 
 /// Carries what was written into each retired generation since its last capture. Returns whether any was.
@@ -338,7 +353,7 @@ fn retire_next(w: &mut World, p: &Process) -> Option<Step> {
         w.lane.retired.insert(g, RetiredAt { seen, slot: pending.slot, carry: true });
     }
     w.lane.obstruction = p.finish_with;
-    None
+    finished(w)
 }
 
 /// The build left loom's area before the act: the publish is dropped, and the operation runs from the start.

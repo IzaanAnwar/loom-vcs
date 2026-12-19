@@ -152,7 +152,6 @@ impl Model for PublishModel {
             made: MADE,
             window_writes: [false; 2],
             asked: None,
-            chained: false,
             foreign_home: BTreeMap::new(),
             replaced: Default::default(),
             foreign_removed: false,
@@ -342,8 +341,17 @@ fn plant(w: &mut World, n: Num) -> Num {
 fn start(w: &mut World) {
     let op = w.queue[0];
     let kind = steps::kind_of(op);
-    w.process =
-        Some(Process { op, kind, at: Step::Cleanup, building: 0, build_attempts: 0, rebuilds: 0, finish_with: None });
+    w.process = Some(Process {
+        op,
+        kind,
+        at: Step::Cleanup,
+        building: 0,
+        build_attempts: 0,
+        rebuilds: 0,
+        finish_with: None,
+        recovering: false,
+        chained: false,
+    });
 }
 
 fn power_cut(w: &mut World, kept: usize) {
@@ -365,7 +373,8 @@ fn write(w: &mut World, g: u8) {
     let in_window =
         |p: &Process| p.op == Op::Update && matches!(p.at, Step::Check | Step::Finish | Step::WindowCapture);
     if w.process.as_ref().is_some_and(in_window) {
-        w.window_writes[usize::from(w.chained)] = true;
+        let chained = w.process.as_ref().is_some_and(|p| p.chained);
+        w.window_writes[usize::from(chained)] = true;
     }
 }
 

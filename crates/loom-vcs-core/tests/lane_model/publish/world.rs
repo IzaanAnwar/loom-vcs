@@ -105,6 +105,10 @@ pub struct Process {
     /// Builds made again because the change moved before the publish was recorded.
     pub rebuilds: u32,
     pub finish_with: Option<Obstruction>,
+    /// A publish an earlier run left pending is being recovered; the operation itself runs after it.
+    pub recovering: bool,
+    /// The operation chained one more update, which it does at most once.
+    pub chained: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -131,7 +135,6 @@ pub struct World {
     /// The change's tree at the point the last operation committed to: where it recorded a publish, or found nothing
     /// to publish. A copy moves only when asked, so a settled lane may be behind by moves made after that point.
     pub asked: Option<u8>,
-    pub chained: bool,
     pub foreign_home: BTreeMap<Num, Place>,
     /// Foreign entries put in a build's slot in place of the build.
     pub replaced: BTreeSet<Num>,
