@@ -2,6 +2,9 @@
 //!
 //! Each platform offers a different proof. A proof only ever frees: when the evidence is incomplete the answer is
 //! `Unknown`, and the generation is kept. Seeing a holder (the veto) is a reason to keep and never a proof.
+//!
+//! Status: planned, design under review. Freeing retired generations, and the proofs it rests on, may be replaced by
+//! freeing only when the copy's owner asks. Nothing on disk runs this yet: only the in-memory reference backend does.
 
 use crate::lanes::ids::BootId;
 

@@ -1,4 +1,4 @@
-//! `loom-vcs`: the standalone command line and the local daemon that owns each store.
+//! `loom-vcs`: the standalone command line. It has no commands yet.
 
 fn main() {
     eprintln!("loom-vcs: no commands yet");

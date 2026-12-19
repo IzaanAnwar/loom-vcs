@@ -25,6 +25,10 @@ commands. The library can:
 - **Survive crashes.** A process may be killed, or the power cut, at any moment. What was saved stays saved.
 - **Work with git.** It imports history from a git clone without writing to it, fetches from git remotes that need no
   login, and pushes to bare repositories on the same disk.
+- **Model working copies as lanes of generations** (`lanes`). An update builds the next generation privately and
+  publishes it with one atomic exchange, so files never change under a process that is writing them. Creating,
+  updating, archiving and recovering after a crash run over an in-memory reference backend and are checked by a model
+  checker. There is no backend for real directories yet.
 
 A push adds to a branch. It may also replace commits that loom-vcs itself wrote and put there, but if someone else
 pushed to the branch in between, that is refused. What it replaces is kept in the store. It never pushes to `main` or
@@ -39,6 +43,9 @@ another protected branch, and never deletes a branch.
 - Opening and updating pull requests.
 - A `git` command for tools that only know git.
 - Sharing a store between your own machines, other than by bundle files.
+- Lanes over real directories, on disk.
+- Freeing retired generations. The code that frees them after a proof runs only over the in-memory backend. It is
+  planned, and its design is under review.
 
 loom-vcs is built on [jj-lib](https://github.com/jj-vcs/jj) (Apache-2.0).
 
@@ -46,7 +53,7 @@ loom-vcs is built on [jj-lib](https://github.com/jj-vcs/jj) (Apache-2.0).
 
 | Crate | What it is |
 |---|---|
-| `crates/loom-vcs-core` | The library: store, changes, operation log, working copies, git import, fetch and push |
+| `crates/loom-vcs-core` | The library: store, changes, operation log, working copies, lanes (in memory), git import, fetch and push |
 | `crates/loom-vcs` | The `loom-vcs` program: a placeholder |
 | `crates/loom-vcs-shim` | The `git` command for tools that only know git: a placeholder |
 | `crates/loom-vcs-fixtures` | Test fixtures: scratch git repos and local bare remotes |

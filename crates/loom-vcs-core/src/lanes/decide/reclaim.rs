@@ -3,6 +3,9 @@
 //! A reclaim renames the generation into `reclaim/<generation>`, vetoes it if any process is seen holding it, takes the final
 //! capture, checks a proof, durably marks the retired entry `unlinking`, unlinks, and removes the entry. A cut can stop
 //! it anywhere; the next attempt starts from the row for what it finds.
+//!
+//! Status: planned, design under review. Freeing retired generations, and the proofs it rests on, may be replaced by
+//! freeing only when the copy's owner asks. Nothing on disk runs this yet: only the in-memory reference backend does.
 
 /// What is at one of the two places a retired generation can be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
