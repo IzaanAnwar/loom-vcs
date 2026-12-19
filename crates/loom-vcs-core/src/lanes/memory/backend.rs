@@ -7,7 +7,8 @@ use std::rc::Rc;
 
 use super::world::{Area, AreaPath, During, Entry, Generation, State, binding, number_of};
 use crate::lanes::backend::{
-    AreaItem, Bytes, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, Holders, Measure, Moved, RootRemoval, Size,
+    AreaItem, Bytes, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, Holders, Measure, Moved, PruneCapture,
+    RootRemoval, Size,
 };
 use crate::lanes::decide::Found;
 use crate::lanes::decide::area::{AreaEntry, Logged};
@@ -131,14 +132,11 @@ impl CopyBackend for State {
     }
 
     fn archive_ignored(&mut self, trees: &mut dyn Trees, generation: &Gen) -> Result<Option<TreeId>> {
-        let read = self.generation(&generation.binding)?;
-        let mut edits: Vec<(String, Option<File>)> = vec![];
-        for (path, bytes) in &read.files {
-            let kept_aside = self.is_ignored(path) && !self.is_cache(path);
-            if kept_aside && bytes.is_some() && trees.file(&read.base, path)?.is_none() {
-                edits.push((path.clone(), as_written(trees, &read.base, path, bytes)?));
-            }
-        }
+        let edits: Vec<(String, Option<File>)> = self
+            .kept_aside(trees, &generation.binding)?
+            .into_iter()
+            .map(|(path, _, file)| (path, Some(file)))
+            .collect();
         if edits.is_empty() {
             return Ok(None);
         }
@@ -263,28 +261,32 @@ impl CopyBackend for State {
         self.run_scheduled(During::Fence)
     }
 
-    /// Reads the generation as `capture` does, and lists each written file by its stamp. A write during the read
-    /// leaves that file out of what is removed.
+    /// Reads the generation as `capture` does, its ignored files that are not caches into a backup, and lists each
+    /// written file by its stamp. The backup and the stamps are taken from one look, so an ignored file saved in the
+    /// set is one the backup holds. A write during the read leaves that file out of what is removed.
     fn capture_for_prune(
         &mut self,
         trees: &mut dyn Trees,
         generation: &Gen,
         since: &TreeId,
         mode: Capture,
-    ) -> Result<(TreeId, CaptureSet)> {
+    ) -> Result<PruneCapture> {
         let before = self.generation(&generation.binding)?.stamps.clone();
         let tree = self.read_into(trees, &generation.binding, since, mode)?;
+        let aside = self.kept_aside(trees, &generation.binding)?;
         self.run_scheduled(During::Read)?;
         let read = self.generation(&generation.binding)?;
         let mut set = CaptureSet::default();
         if !read.base_removed {
             set.entries.insert(BASE.into(), Captured::Saved { ctime: 0 });
         }
+        let mut backed_up = vec![];
         for (path, bytes) in &read.files {
             let Some(stamp) = read.stamps.get(path).copied() else { continue };
             if bytes.is_none() {
                 continue;
             }
+            let ignored = aside.iter().find(|(p, _, _)| p == path);
             let captured = if read.unreadable.contains(path) {
                 Captured::Left(Left::Unreadable)
             } else if before.get(path) != Some(&stamp) {
@@ -292,12 +294,23 @@ impl CopyBackend for State {
             } else {
                 Captured::Saved { ctime: i128::from(stamp) }
             };
-            if let Captured::Left(why) = captured {
-                set.left.push((path.clone(), why));
+            match captured {
+                Captured::Left(why) => set.left.push((path.clone(), why)),
+                Captured::Saved { .. } => {
+                    if let Some((path, _, file)) = ignored {
+                        backed_up.push((path.clone(), Some(file.clone())));
+                    }
+                }
             }
             set.entries.insert(file_key(path, stamp), captured);
         }
-        Ok((tree, set))
+        let ignored = if backed_up.is_empty() {
+            None
+        } else {
+            let empty = trees.empty_tree()?;
+            Some(trees.edit(&empty, &backed_up)?)
+        };
+        Ok(PruneCapture { tree, ignored, set })
     }
 
     fn remove_captured(&mut self, generation: &Gen, set: &CaptureSet) -> Result<Vec<(String, Left)>> {
@@ -402,6 +415,23 @@ impl State {
         }
         let from = if mode == Capture::AfterRemovalBegan { since } else { &read.base };
         trees.edit(from, &edits)
+    }
+
+    /// The generation's ignored files that are not caches and that its base does not track, each with its stamp and
+    /// its content as read now.
+    fn kept_aside(&self, trees: &dyn Trees, entry: &Binding) -> Result<Vec<(String, u64, File)>> {
+        let read = self.generation(entry)?;
+        let mut aside = vec![];
+        for (path, bytes) in &read.files {
+            if !self.is_ignored(path) || self.is_cache(path) || trees.file(&read.base, path)?.is_some() {
+                continue;
+            }
+            let (Some(file), Some(stamp)) = (as_written(trees, &read.base, path, bytes)?, read.stamps.get(path)) else {
+                continue;
+            };
+            aside.push((path.clone(), *stamp, file));
+        }
+        Ok(aside)
     }
 
     /// Where an area entry is: its slot, or its name in the prune area, found by identity.

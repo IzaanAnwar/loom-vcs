@@ -94,15 +94,17 @@ pub trait CopyBackend {
     fn move_to_prune(&mut self, place: &Binding, retired: &Retired) -> Result<Moved>;
     /// Flushes the slots and the prune area, so a move is durable before anything is recorded after it.
     fn fence(&mut self, place: &Binding) -> Result<()>;
-    /// Reads the generation through the descriptor that names it, wherever it is, into a tree as `capture` does, and
-    /// lists every identity the read covered. Files under declared caches are listed, not read.
+    /// Reads the generation through the descriptor that names it, wherever it is, in one walk: into a tree as
+    /// `capture` does, its ignored files that are not caches into a backup, and every identity the read covered into
+    /// the set. A file joins the set as saved only when this read put its bytes in the tree or the backup; a file
+    /// under a declared cache joins as listed, never read.
     fn capture_for_prune(
         &mut self,
         trees: &mut dyn Trees,
         generation: &Gen,
         since: &TreeId,
         mode: Capture,
-    ) -> Result<(TreeId, CaptureSet)>;
+    ) -> Result<PruneCapture>;
     /// Removes, bottom up and never through a link or into another mount, only what `set` saved and has not changed
     /// since. Returns what it left, with why.
     fn remove_captured(&mut self, generation: &Gen, set: &CaptureSet) -> Result<Vec<(String, Left)>>;
@@ -158,6 +160,16 @@ pub enum RootRemoval {
     NotEmpty,
     /// It is not in the prune area: removed before, or moved.
     Gone,
+}
+
+/// What one prune read saved, and what it covered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PruneCapture {
+    /// The tracked files, and the untracked ones not ignored, for the change.
+    pub tree: TreeId,
+    /// The ignored files that are not caches, for a backup. `None` when there are none.
+    pub ignored: Option<TreeId>,
+    pub set: CaptureSet,
 }
 
 /// What a prune's capture covered: each identity, saved or left, keyed by the backend's bytes for it.

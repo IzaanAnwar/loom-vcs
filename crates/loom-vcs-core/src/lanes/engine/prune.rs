@@ -10,7 +10,7 @@ use super::area::{self, Found};
 use super::transact::{self, Saved};
 use super::{Backup, Why, lane_at};
 use crate::Result;
-use crate::lanes::backend::{CopyBackend, CopyLock, Holders, Moved, RootRemoval, Size};
+use crate::lanes::backend::{CopyBackend, CopyLock, Holders, Moved, PruneCapture, RootRemoval, Size};
 use crate::lanes::decide::prune::{self, Capture, Left, Next, State as PruneState};
 use crate::lanes::history::History;
 use crate::lanes::ids::{CopyId, GenId, TreeId};
@@ -189,12 +189,8 @@ impl Run<'_> {
         self.backend.fence(self.place)?;
         drop(lock);
         let generation = &retired.generation;
-        let (tree, set) =
+        let PruneCapture { tree, ignored, set } =
             self.backend.capture_for_prune(self.history.trees_mut(), generation, &retired.last_capture, mode)?;
-        let ignored = match mode {
-            Capture::Whole => self.backend.archive_ignored(self.history.trees_mut(), generation)?,
-            Capture::AfterRemovalBegan => None,
-        };
         let lock = self.backend.lock_copy(self.place)?;
         let Some(saved) = self.commit_capture(&retired, &tree, ignored, report)? else {
             return Ok(Disposition::Kept(Kept::ChangeDivergent));

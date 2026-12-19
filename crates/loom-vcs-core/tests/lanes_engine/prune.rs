@@ -244,6 +244,26 @@ fn ignored_files_are_backed_up_and_caches_are_not_read() {
     assert!(!in_backup("build/out.o"), "caches are rebuilt by their tools, not saved");
 }
 
+/// Once removal began, the next run still backs up an ignored file written since, before it removes it: a file joins
+/// what may be removed only when this run saved its bytes somewhere.
+#[test]
+fn an_ignored_file_written_after_removal_began_is_backed_up_before_it_is_removed() {
+    let (mut store, copy, old) = retired_one();
+    store.backend.ignore("notes/");
+    store.outside.make_unreadable(&old, "late.txt").unwrap();
+    assert!(matches!(one(&mut store, copy).disposition, Disposition::Partial { .. }));
+    store.outside.write(&old, "notes/secret.txt", Some(b"mine")).unwrap();
+
+    let report = one(&mut store, copy);
+    let trees = store.history.trees();
+    let backed_up = report
+        .backups
+        .iter()
+        .any(|b| b.why == Why::Ignored && trees.file(&b.tree, "notes/secret.txt").unwrap().is_some());
+    assert!(backed_up, "the ignored file is in a backup before it is removed: {report:?}");
+    assert_eq!(store.change_file("notes/secret.txt"), None, "ignored files never enter the change");
+}
+
 /// Lane operations take the copy lock as usual while a prune holds its own lock for its long reads and removals.
 #[test]
 fn a_lane_operation_runs_while_a_prune_holds_its_lock() {
