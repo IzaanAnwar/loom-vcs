@@ -12,6 +12,15 @@ use super::name_key::NameKey;
 use super::trie::{self, NodeId, NodeStore, Root};
 use crate::{Error, Result};
 
+/// What a trie's values are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nesting {
+    /// Records.
+    Flat,
+    /// Roots of inner tries, one per outer key, whose values are records.
+    Nested,
+}
+
 /// The roots of a store's lane tries, and the next unused number for a copy, a generation or a foreign entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LaneRoot {
@@ -173,6 +182,18 @@ impl LaneRoot {
         let key = codec::encode_binding(entry)?;
         self.foreign = set_nested(nodes, self.foreign, &copy.0.to_be_bytes(), &key, Some(&order))?;
         Ok(true)
+    }
+
+    /// Every trie the lanes keep, with whether each value of it is the root of a trie of its own.
+    pub fn tries(&self) -> [(Root, Nesting); 6] {
+        [
+            (self.lanes, Nesting::Flat),
+            (self.names, Nesting::Flat),
+            (self.archived, Nesting::Nested),
+            (self.retired, Nesting::Nested),
+            (self.slots, Nesting::Nested),
+            (self.foreign, Nesting::Nested),
+        ]
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {

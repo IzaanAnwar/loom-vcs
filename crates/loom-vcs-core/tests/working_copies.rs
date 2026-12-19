@@ -727,7 +727,7 @@ fn files_a_stopped_update_never_wrote_are_not_taken_for_its_own_when_its_stage_i
 
 /// Every point a save can die at between taking the files in and keeping what it saw of them.
 const AROUND_PUBLISHING: &[&str] =
-    &["wc.finish.before", "tx.publish.before", "op_heads.add.before", "op_heads.remove_old.after", "tx.publish.after"];
+    &["wc.finish.before", "tx.publish.before", "head.rename.before", "head.renamed", "tx.publish.after"];
 
 #[test]
 fn a_save_killed_around_publishing_counts_each_edit_once() {

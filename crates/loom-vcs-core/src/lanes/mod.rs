@@ -6,7 +6,8 @@
 //! bindings.
 //!
 //! - `lane`, `ids`, `name_key`: the lane format's types; `codec`: their bytes.
-//! - `trie`, `lane_store`: every lane of a store as one persistent value an operation names.
+//! - `trie`, `lane_store`: every lane of a store as one persistent value an operation names; `records`: that value
+//!   with the rest a store's head names besides its history.
 //! - `decide`: the protocol's decisions as pure functions, shared by the engine and the model checker.
 //! - `engine`: create, update, archive, recover and prune, as runs of the model's steps.
 //! - `history`, `backend`: what lane code needs from the operation log and from where generations live; `memory`:
@@ -24,4 +25,5 @@ pub mod lane;
 pub mod lane_store;
 pub mod memory;
 pub mod name_key;
+pub mod records;
 pub mod trie;

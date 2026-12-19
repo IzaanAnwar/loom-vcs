@@ -3,24 +3,27 @@
 //! ```text
 //! <store>/store.toml       store format, backend, object format
 //! <store>/bridge/          bare git repository: every commit, tree and blob; never colocated, never a work tree
-//! <store>/repo/            jj's stores: backend metadata (store/), operations, operation heads, index
+//! <store>/HEAD             the commit point: the current operation and records (`head`)
+//! <store>/repo/            jj's stores: backend metadata (store/), operations, index
 //! <store>/provenance.log   who wrote each commit (never stored in the commit itself)
 //! <store>/incoming/<n>/    what one open store wrote and has not published (`incoming`)
 //! <store>/torn/            torn tails, stale locks and unpublished writes set aside; never deleted
 //! <store>/wc/<wc>/         working-copy state
 //! ```
 //!
-//! Durability: every object, operation, view, metadata file and provenance record a transaction writes is in the store
-//! and flushed before its operation head exists (`durable`, `op_heads`). Keep refs are folded into an archive chain
+//! Durability: every object, operation, view, metadata file and provenance record a write makes is in the store and
+//! flushed before the `HEAD` that names it is renamed in (`durable`, `head`). Keep refs are folded into an archive chain
 //! once there are more than a bound (`keep`), so fetch stays fast. Nothing is ever pruned: the engine cannot
 //! garbage-collect, and repacking keeps unreachable objects.
 
 pub(crate) mod backend;
 pub(crate) mod durable;
 mod fsck;
+pub(crate) mod head;
 pub(crate) mod import_check;
 mod incoming;
 pub(crate) mod keep;
+pub(crate) mod nodes;
 pub(crate) mod object_copy;
 pub(crate) mod op_heads;
 mod op_store;
@@ -38,7 +41,7 @@ use jj_lib::git_backend::{GitBackend, GitBackendSettings};
 use jj_lib::index_store::IndexStore;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_heads_store::OpHeadsStore;
-use jj_lib::op_store::{OpStore, RootOperationData};
+use jj_lib::op_store::{OpStore, OperationId, RootOperationData};
 use jj_lib::settings::UserSettings;
 use jj_lib::signing::Signer;
 use jj_lib::simple_op_store::SimpleOpStore;
@@ -49,15 +52,18 @@ use jj_lib::workspace_store::WorkspaceStore;
 
 use self::backend::VcsGitBackend;
 use self::durable::Durability;
+use self::head::StoreHead;
 use self::incoming::Incoming;
 pub use self::keep::{FoldReport, KeepPolicy};
-use self::op_heads::{Flush, VcsOpHeadsStore};
+use self::nodes::DiskNodes;
+use self::op_heads::VcsOpHeadsStore;
 use self::op_store::VcsOpStore;
 use self::provenance::ProvenanceLog;
 use super::store::{FsckDepth, FsckReport, Shared};
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
 use crate::git_cmd;
+use crate::lanes::trie::Root;
 
 /// Directory of jj's stores inside a store.
 pub(crate) const REPO_DIR: &str = "repo";
@@ -65,8 +71,11 @@ pub(crate) const REPO_DIR: &str = "repo";
 pub(crate) const BRIDGE_DIR: &str = "bridge";
 pub(crate) const TORN_DIR: &str = "torn";
 const LAYOUT_FILE: &str = "store.toml";
-/// The store format this build reads and writes.
-pub(crate) const FORMAT: u32 = 2;
+/// Where jj names what an operation writes, under `repo/`: each file is flushed by jj before it is named.
+const JJ_WRITES: [&str; 6] =
+    ["op_store/operations", "op_store/views", "store/extra", "store/extra/heads", "index/op_links", "index/segments"];
+/// The store format this build reads and writes: 3 has one commit point, `HEAD`, where 2 had jj's operation heads.
+pub(crate) const FORMAT: u32 = 3;
 /// Locks older than this were left by a process that died; live git commands hold ref locks for milliseconds.
 const STALE_LOCK_SECS: u64 = 600;
 
@@ -121,8 +130,9 @@ pub(crate) fn init_jj_stores(root: &Path, settings: &UserSettings, backend: Back
         backend,
         workspace_store: &|_, path| Ok(Box::new(SimpleWorkspaceStore::init(path)?)),
         op_store: &|_, path, root_data| Ok(Box::new(SimpleOpStore::init(path, root_data)?)),
-        op_heads_store: &|_, path, root_op| {
-            Ok(Box::new(VcsOpHeadsStore::init(path, root_op).map_err(|e| BackendInitError(e.into()))?))
+        op_heads_store: &|_, _, root_op| {
+            StoreHead::first(root_op.clone()).install(root).map_err(|e| BackendInitError(e.into()))?;
+            Ok(Box::new(VcsOpHeadsStore::new(root)))
         },
         index_store: &|_, path| Ok(Box::new(DefaultIndexStore::init(path).map_err(|e| BackendInitError(e.into()))?)),
         submodule_store: &|_, path| Ok(Box::new(DefaultSubmoduleStore::init(path))),
@@ -148,13 +158,12 @@ impl std::fmt::Debug for JjStores {
 }
 
 impl JjStores {
-    /// With `flush`, publishing flushes before it adds the new head.
-    pub(crate) fn load(root: &Path, root_commit_id: &CommitId, flush: Option<Arc<dyn Flush>>) -> Result<Self> {
+    pub(crate) fn load(root: &Path, root_commit_id: &CommitId) -> Result<Self> {
         let repo_dir = root.join(REPO_DIR);
         let root_data = RootOperationData { root_commit_id: root_commit_id.clone() };
         Ok(Self {
             op_store: Arc::new(VcsOpStore(SimpleOpStore::load(&repo_dir.join("op_store"), root_data))),
-            op_heads: Arc::new(VcsOpHeadsStore::load(&repo_dir.join("op_heads"), flush)),
+            op_heads: Arc::new(VcsOpHeadsStore::new(root)),
             index: Arc::new(DefaultIndexStore::load(&repo_dir.join("index"))),
             workspace: Arc::new(
                 SimpleWorkspaceStore::load(&repo_dir.join("workspace_store")).ctx("loading the workspace store")?,
@@ -264,7 +273,7 @@ impl GitStore {
         let provenance = Arc::new(ProvenanceLog::new(root));
         let git = git.ctx("loading the git backend")?;
         let backend = Arc::new(VcsGitBackend::new(git, durability.clone(), provenance.clone()));
-        let stores = JjStores::load(root, backend.root_commit_id(), Some(durability.clone()))?;
+        let stores = JjStores::load(root, backend.root_commit_id())?;
         Ok(Self {
             root: root.to_path_buf(),
             git_dir,
@@ -307,6 +316,38 @@ impl GitStore {
     /// Puts everything written so far into the store, for something outside it that is about to name it.
     pub(crate) fn settle(&self) -> Result<()> {
         self.durability.settle()
+    }
+
+    /// The current head.
+    pub(crate) fn head(&self) -> Result<StoreHead> {
+        StoreHead::read(&self.root)
+    }
+
+    /// The publisher's last step, under the store lock: when `HEAD` is still at `base_version`, makes everything the
+    /// write put down durable, then current the head naming `op` (a content write; a records-only write keeps the
+    /// operation) and, when given, the records at a new root. `None` when another write came first, naming nothing.
+    pub(crate) fn publish(
+        &self,
+        base_version: u64,
+        op: Option<&OperationId>,
+        records: Option<(&mut DiskNodes, Root)>,
+    ) -> Result<Option<StoreHead>> {
+        let base = self.head()?;
+        if base.version != base_version {
+            return Ok(None);
+        }
+        self.durability.place_written()?;
+        let mut head = StoreHead { version: base.version + 1, op: op.unwrap_or(&base.op).clone(), ..base };
+        if let Some((nodes, root)) = records {
+            head.written_since_sweep += nodes.place(root)?;
+            head.records = root;
+        }
+        let jj = self.root.join(REPO_DIR);
+        for dir in JJ_WRITES {
+            durable::sync_dir(&jj.join(dir))?;
+        }
+        head.install(&self.root)?;
+        Ok(Some(head))
     }
 
     /// Fails when anything the commits `tips` reach is missing, as far as no ref vouches for it: a ref is made only

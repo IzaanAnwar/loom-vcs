@@ -7,6 +7,8 @@
 //! Keys are placed by the nibbles of their BLAKE2b hash, so the trie stays balanced for any keys, sequential ones
 //! included. A subtree of at most `BUCKET` entries is always one leaf, so the shape is a function of the entries.
 
+use std::collections::HashSet;
+
 mod node;
 mod nodes;
 
@@ -144,6 +146,33 @@ pub fn len(store: &dyn NodeStore, root: Root) -> Result<u64> {
             Node::Branch { count, .. } => count,
         },
     })
+}
+
+/// Enters every node `root` reaches that is not in `seen` and that `stop` does not name, adding it to `seen` and
+/// passing it to `visit` with its entries when it is a leaf. A node not entered is not looked below: a caller whose
+/// `seen` or `stop` holds only whole subtrees visits exactly the nodes outside them.
+pub fn walk(
+    store: &dyn NodeStore,
+    root: Root,
+    seen: &mut HashSet<NodeId>,
+    stop: &dyn Fn(&NodeId) -> bool,
+    visit: &mut dyn FnMut(&NodeId, &[Entry]) -> Result<()>,
+) -> Result<()> {
+    let mut queue: Vec<NodeId> = root.into_iter().collect();
+    while let Some(id) = queue.pop() {
+        if seen.contains(&id) || stop(&id) {
+            continue;
+        }
+        seen.insert(id);
+        match load(store, &id)? {
+            Node::Leaf(entries) => visit(&id, &entries)?,
+            Node::Branch { children, .. } => {
+                visit(&id, &[])?;
+                queue.extend(children.into_iter().map(|(_, child)| child));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn insert_at(

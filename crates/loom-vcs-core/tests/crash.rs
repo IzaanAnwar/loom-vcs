@@ -24,14 +24,13 @@ const SNAPSHOT_POINTS: &[&str] = &[
     "wc.snapshot.after",
     "tx.write.before",
     "tx.publish.before",
-    "op_heads.flush.before",
     "flush.contents.after",
     "flush.moved",
     "flush.moved#2",
     "flush.objects.after",
-    "op_heads.add.before",
-    "op_heads.remove_old.before",
-    "op_heads.remove_old.after",
+    "head.rename.before",
+    "head.renamed",
+    "head.barrier.before",
     "tx.publish.after",
     "wc.finish.before",
 ];
@@ -44,14 +43,13 @@ const CHECKOUT_POINTS: &[&str] =
 const TRANSACTION_POINTS: &[&str] = &[
     "tx.write.before",
     "tx.publish.before",
-    "op_heads.flush.before",
     "flush.contents.after",
     "flush.moved",
     "flush.moved#2",
     "flush.objects.after",
-    "op_heads.add.before",
-    "op_heads.remove_old.before",
-    "op_heads.remove_old.after",
+    "head.rename.before",
+    "head.renamed",
+    "head.barrier.before",
     "tx.publish.after",
 ];
 
@@ -176,10 +174,9 @@ fn snapshot_crash(kind: BackendKind, point: &str, cut: Cut) {
     let what = format!("{point} {cut:?}");
     let store = env.reopen();
     let heads = store.op_heads().unwrap_or_else(|e| panic!("{what}: {e:?}"));
-    assert!(heads.len() <= 2, "{what}");
+    assert_eq!(heads.len(), 1, "{what}: the one HEAD names");
     store.oplog(1000).unwrap();
     store.snapshot("w", &wc, &prov("a")).unwrap();
-    assert_eq!(store.op_heads().unwrap().len(), 1, "{what}: heads merged");
     assert_eq!(file(&wc, "a.txt").unwrap(), "1\n", "{what}: file on disk");
     assert_eq!(store.read_file(&Rev::WorkingCopy("w"), "a.txt").unwrap().unwrap(), b"1\n", "{what}: saved");
     assert_eq!(store.snapshot("w", &wc, &prov("a")).unwrap().op_id, None, "{what}: settled");
@@ -548,7 +545,7 @@ fn a_change_whose_content_only_an_unfinished_import_brought_keeps_it_once_it_pub
 
 #[test]
 fn an_import_keeps_objects_a_killed_snapshot_had_already_written() {
-    each(cuts_at(&["op_heads.flush.before", "flush.moved"]), |(point, left)| {
+    each(cuts_at(&["tx.publish.before", "flush.moved"]), |(point, left)| {
         // The killed snapshot left the import's blob and tree as loose files whose names nobody flushed; the import
         // finds them in the store and does not copy them.
         let env = Env::new(BackendKind::Git);
@@ -586,7 +583,7 @@ fn a_bundle_import_keeps_commits_a_killed_writer_had_already_written() {
         env.store.add_working_copy("w", &wc, None, &prov("a")).unwrap();
         let before = tree_under(root);
         let journal = root.with_extension("flush-journal");
-        run_killed(BackendKind::Git, root, &wc, "op_heads.add.before", &["write-snapshot", "a.txt", "a\n"], &journal);
+        run_killed(BackendKind::Git, root, &wc, "head.rename.before", &["write-snapshot", "a.txt", "a\n"], &journal);
 
         let bridge = env.store.git_dir();
         let git = |args: &[&str]| {
@@ -678,7 +675,7 @@ fn a_fold_after_a_killed_writer_never_archives_objects_that_a_power_cut_loses() 
 
         // The writer dies with its commit's objects and keep ref written but never flushed; the fold that follows sees
         // them and archives them; then the power goes.
-        run_killed(BackendKind::Git, root, &wc, "op_heads.flush.before", &["write-snapshot", "b.txt", "2\n"], &journal);
+        run_killed(BackendKind::Git, root, &wc, "tx.publish.before", &["write-snapshot", "b.txt", "2\n"], &journal);
         run_killed(BackendKind::Git, root, &wc, "fold.done", &["fold"], &journal);
         power_cut(root, &before, &journal, left);
 
@@ -948,7 +945,7 @@ fn a_commit_an_earlier_import_brought_stays_reachable_when_its_branch_is_rewritt
 
 #[test]
 fn a_commit_no_operation_published_is_not_built_on() {
-    for point in ["tx.publish.before", "flush.objects.after", "op_heads.add.before"] {
+    for point in ["tx.publish.before", "flush.objects.after", "head.rename.before"] {
         let env = Env::new(BackendKind::Git);
         let root = env.store.root_commit_id();
         let wc = env.wc_path("w");
@@ -974,7 +971,7 @@ fn an_operation_that_was_never_published_is_neither_undone_nor_restored() {
     let before = operations();
     let wc = env.wc_path("w");
     let child: &[&str] = &["write", &root, "x.txt", "x\n"];
-    crash_child(BackendKind::Git, env.store.root(), &wc, "op_heads.add.before", Cut::Kill, child);
+    crash_child(BackendKind::Git, env.store.root(), &wc, "head.rename.before", Cut::Kill, child);
     let left = operations().into_iter().find(|id| !before.contains(id)).expect("the killed child's operation");
     let store = env.reopen();
     let heads = store.visible_heads().unwrap();

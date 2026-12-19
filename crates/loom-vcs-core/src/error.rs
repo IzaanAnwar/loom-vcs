@@ -13,6 +13,9 @@ pub enum Error {
     NotFound(String),
     #[error("unavailable: {0}")]
     Unavailable(String),
+    /// A path that must never run did: the store is untouched, and the cause is in loom-vcs, not the request.
+    #[error("bug: {0}")]
+    Bug(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

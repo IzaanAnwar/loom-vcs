@@ -16,7 +16,6 @@ use std::path::Path;
 
 use gix::objs::Write as _;
 
-use super::op_heads::Flush as _;
 use super::{GitStore, collect_locks, durable, set_aside};
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;

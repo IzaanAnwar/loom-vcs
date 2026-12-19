@@ -35,6 +35,7 @@ pub use self::settings::{Identity, StoreOptions};
 pub use self::signing::{SignCallback, SignFn};
 use super::op_context::{self, ContextGuard, OperationContext};
 use super::store::{BackendKind, FsckDepth, FsckReport};
+use super::store_git::head::StoreHead;
 use super::store_git::{self, FoldReport, GitStore, RecoveryReport, durable};
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
@@ -136,6 +137,8 @@ pub struct Repo {
 pub(in crate::engine) struct Writer<'a> {
     repo: &'a Repo,
     provenance: &'a Provenance,
+    /// The store's head when the lock was taken, which every transaction of this writer starts from.
+    base: StoreHead,
     pub(in crate::engine) head: Arc<ReadonlyRepo>,
     _lock: FileLock,
     /// Every commit written meanwhile records this provenance, also those jj restacks on its own.
@@ -160,8 +163,17 @@ impl Writer<'_> {
     }
 
     fn publish(self, operation: UnpublishedOperation) -> Result<Arc<ReadonlyRepo>> {
+        if operation.operation().parent_ids() != [self.base.op.clone()] {
+            return Err(Error::Bug(format!(
+                "a transaction not started from the head ({}) reached the publisher",
+                self.base.op.hex()
+            )));
+        }
         kill_point("tx.publish.before");
-        let repo = block_on(operation.publish()).ctx("publishing the operation")?;
+        let repo = operation.leave_unpublished();
+        if self.repo.store.publish(self.base.version, Some(repo.op_id()), None)?.is_none() {
+            return Err(Error::Bug("the head moved under the store lock".into()));
+        }
         kill_point("tx.publish.after");
         let store = &self.repo.store;
         drop(self);
@@ -295,22 +307,22 @@ impl Repo {
         self.store.git_dir().to_path_buf()
     }
 
+    /// The history at the operation `HEAD` names. A read never merges and never writes.
     pub(in crate::engine) fn head(&self) -> Result<Arc<ReadonlyRepo>> {
-        // Loading merges divergent operation heads, which can restack commits. A caller that only reads has set no
-        // context, so the merge gets its own and its commits still record who wrote them.
-        let _reconcile = op_context::current().is_none().then(|| {
-            op_context::enter(OperationContext {
-                attributes: [("loom-vcs.via".to_string(), "reconcile".to_string())].into(),
-            })
-        });
-        block_on(self.loader.load_at_head(None)).ctx("loading the store")
+        self.load_head(&self.store.head()?)
+    }
+
+    fn load_head(&self, head: &StoreHead) -> Result<Arc<ReadonlyRepo>> {
+        let op = block_on(self.loader.load_operation(&head.op)).ctx("loading the head operation")?;
+        block_on(self.loader.load_at(&op)).ctx("loading the store")
     }
 
     /// Takes the right to publish an operation, the only way to do it.
     pub(in crate::engine) fn write<'a>(&'a self, provenance: &'a Provenance) -> Result<Writer<'a>> {
         let _lock = self.lock("operations")?;
         let _context = op_context::enter(OperationContext { attributes: provenance.clone() });
-        Ok(Writer { repo: self, provenance, head: self.head()?, _lock, _context })
+        let base = self.store.head()?;
+        Ok(Writer { repo: self, provenance, head: self.load_head(&base)?, base, _lock, _context })
     }
 
     /// jj's view of the commit store, for the engine's own tree and commit types.
@@ -1107,8 +1119,7 @@ impl Repo {
         Ok(repo.op_id().hex())
     }
 
-    /// Ids of the current operation heads (more than one only after a crash or concurrent writers, until the next
-    /// load merges them).
+    /// Ids of the operations jj sees as heads: always the one `HEAD` names.
     pub fn op_heads(&self) -> Result<Vec<String>> {
         let heads = block_on(self.loader.op_heads_store().get_op_heads()).ctx("reading operation heads")?;
         Ok(heads.iter().map(|id| id.hex()).collect())
@@ -1145,35 +1156,61 @@ mod tests {
         [("loom-vcs.via".to_string(), "test".to_string())].into()
     }
 
+    /// A transaction built on an operation that is no longer the head would drop what came after it.
     #[test]
-    fn a_read_that_merges_divergent_operations_can_restack_commits() {
+    fn a_transaction_not_started_from_the_head_is_refused_and_nothing_is_published() {
         let (_dir, store) = store();
         let p = prov();
         let a = store.write_change(&Rev::Commit(&store.root_commit_id()), &[("f", Some(b"a"))], "a", &p).unwrap();
-        let b = store.write_change(&Rev::Commit(&a.commit_id), &[("g", Some(b"b"))], "b", &p).unwrap();
-        let base = store.head().unwrap();
-        let c_change = {
-            // One operation rewrites `a`; a sibling operation from the same starting point adds a child of `b`.
-            let writer = store.write(&p).unwrap();
-            let mut tx = base.start_transaction();
-            let a_commit = store.resolve(&base, &Rev::Change(&a.change_id)).unwrap();
-            let builder = block_on(tx.repo_mut().rewrite_commit(&a_commit)).set_description("a2").detach();
-            block_on(write_unique(tx.repo_mut(), builder)).unwrap();
-            writer.commit(tx, "rewrite a").unwrap();
-            let writer = store.write(&p).unwrap();
-            let mut tx = base.start_transaction();
-            let b_commit = store.resolve(&base, &Rev::Change(&b.change_id)).unwrap();
-            let builder =
-                tx.repo_mut().new_commit(vec![b_commit.id().clone()], b_commit.tree()).set_description("c").detach();
-            let c = block_on(write_unique(tx.repo_mut(), builder)).unwrap();
-            writer.commit(tx, "add c").unwrap();
-            c.change_id().reverse_hex()
-        };
-        assert_eq!(store.op_heads().unwrap().len(), 2);
-        // No context here: the merge restacks `c` onto the rewritten `b` on its own.
-        let c = store.show(&Rev::Change(&c_change)).unwrap();
-        assert_ne!(c.parent_commit_ids, vec![b.commit_id.clone()], "restacked onto the rewritten b");
-        assert_eq!(store.op_heads().unwrap().len(), 1);
+        let stale = store.head().unwrap();
+        store.write_change(&Rev::Commit(&a.commit_id), &[("g", Some(b"b"))], "b", &p).unwrap();
+        let head = store.store.head().unwrap();
+        let writer = store.write(&p).unwrap();
+        let mut tx = stale.start_transaction();
+        let a_commit = store.resolve(&stale, &Rev::Change(&a.change_id)).unwrap();
+        let builder = block_on(tx.repo_mut().rewrite_commit(&a_commit)).set_description("a2").detach();
+        block_on(write_unique(tx.repo_mut(), builder)).unwrap();
+        let err = writer.commit(tx, "rewrite a").unwrap_err();
+        assert!(matches!(err, Error::Bug(_)), "{err}");
+        assert_eq!(store.store.head().unwrap(), head, "nothing published");
+        store.write_change(&Rev::Commit(&a.commit_id), &[("h", Some(b"c"))], "c", &p).unwrap();
+    }
+
+    /// Heads left in jj's directory, by an older build or a hand, are not the store's: reads load `HEAD` and publish
+    /// nothing.
+    #[test]
+    fn operation_heads_left_on_disk_change_nothing() {
+        let (_dir, store) = store();
+        let p = prov();
+        let a = store.write_change(&Rev::Commit(&store.root_commit_id()), &[("f", Some(b"a"))], "a", &p).unwrap();
+        let first = store.oplog(10).unwrap().last().unwrap().id.clone();
+        store.write_change(&Rev::Commit(&a.commit_id), &[("g", Some(b"b"))], "b", &p).unwrap();
+        let head = store.store.head().unwrap();
+        let heads = store.root().join(store_git::REPO_DIR).join("op_heads/heads");
+        std::fs::create_dir_all(&heads).unwrap();
+        for op in [first, "ab".repeat(64)] {
+            std::fs::write(heads.join(op), "").unwrap();
+        }
+        assert_eq!(store.op_heads().unwrap(), vec![head.op.hex()]);
+        store.show(&Rev::Change(&a.change_id)).unwrap();
+        assert_eq!(store.store.head().unwrap(), head, "a read published nothing");
+    }
+
+    /// An operation becomes current only through `HEAD`: jj's own publish is refused.
+    #[test]
+    fn a_stray_publish_of_an_operation_fails_and_publishes_nothing() {
+        let (_dir, store) = store();
+        let head = store.store.head().unwrap();
+        let repo = store.head().unwrap();
+        let _context = op_context::enter(OperationContext { attributes: prov() });
+        let mut tx = repo.start_transaction();
+        let tree = block_on(repo.store().root_commit()).tree();
+        let builder = tx.repo_mut().new_commit(vec![repo.store().root_commit_id().clone()], tree).detach();
+        block_on(write_unique(tx.repo_mut(), builder)).unwrap();
+        let operation = block_on(tx.write("stray")).unwrap();
+        assert!(block_on(operation.publish()).is_err());
+        assert_eq!(store.store.head().unwrap(), head);
+        assert_eq!(store.op_heads().unwrap(), vec![head.op.hex()]);
     }
 
     #[test]

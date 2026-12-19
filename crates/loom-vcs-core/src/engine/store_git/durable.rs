@@ -2,8 +2,9 @@
 //!
 //! The rule: a file gets its name in the store only after its content is flushed, so a name found there means the
 //! content is there too, whoever wrote it. jj and gix flush neither objects nor refs, so they write both into a
-//! private git directory (`incoming`). `Durability::flush` moves them into the store, each under its own name: content
-//! first, then the objects, then the refs that name them. `git` flushes what it writes before naming it once it is
+//! private git directory (`incoming`). `Durability::place_written` moves them into the store, each under its own name:
+//! content first, then the objects, then the refs that name them. An object already in the store under its name is
+//! read back and its hash checked before it is relied on: a power cut can leave a name with no or part of its content. `git` flushes what it writes before naming it once it is
 //! told to (`git_cmd`), and jj does the same for its operations, metadata tables and index.
 //!
 //! A name is an entry of its directory, and stays only once that is flushed. A process flushes the directory of every
@@ -19,10 +20,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use super::REPO_DIR;
 use super::incoming::Incoming;
 use super::keep::KEEP_PREFIX;
-use super::op_heads::Flush;
 use super::provenance::ProvenanceLog;
 use crate::error::{Error, Result};
 use crate::fault::{Flushed, journal_flush, kill_point};
@@ -193,15 +192,20 @@ impl Durability {
         order(&objects)
     }
 
-    /// Moves `paths`, whose content is flushed, into the store and flushes the directories they are in.
-    fn place(&self, paths: &[PathBuf]) -> Result<()> {
+    /// Moves `paths`, whose content is flushed, into the store and flushes the directories they are in. `verify` checks
+    /// what is there already under a name, which another writer may have named before a power cut took its content.
+    fn place(&self, paths: &[PathBuf], verify: impl Fn(&Path) -> Result<()>) -> Result<()> {
         let mut dirs = BTreeSet::new();
         for path in paths {
             let (from, to) = (self.incoming.git_dir().join(path), self.git_dir.join(path));
             dirs.extend(to.ancestors().skip(1).take_while(|dir| *dir != self.git_dir).map(Path::to_path_buf));
             loop {
-                // Both are named by what they hold, so one that is there already is the same.
-                let moved = if to.exists() { std::fs::remove_file(&from) } else { std::fs::rename(&from, &to) };
+                let moved = if to.exists() {
+                    verify(path)?;
+                    std::fs::remove_file(&from)
+                } else {
+                    std::fs::rename(&from, &to)
+                };
                 match moved {
                     Err(e) if e.kind() == ErrorKind::NotFound && from.exists() => {
                         // git removes a directory of refs with its last one, at any moment.
@@ -228,7 +232,7 @@ impl Durability {
         self.flush()
     }
 
-    fn flush_written(&self, written: &Written) -> Result<()> {
+    fn place_all(&self, written: &Written) -> Result<()> {
         for path in written.objects.iter().chain(&written.refs) {
             if_present(sync_file(&self.incoming.git_dir().join(path)))?;
         }
@@ -237,22 +241,18 @@ impl Durability {
         kill_point("flush.contents.after");
         // An object jj found in the store may be in a pack that a killed import left.
         sync_dir(&self.git_dir.join("objects/pack"))?;
-        self.place(&written.objects)?;
+        self.place(&written.objects, |object| verify_object(&self.git_dir, object))?;
         kill_point("flush.objects.after");
-        self.place(&written.refs)?;
-        let jj = self.root.join(REPO_DIR);
-        for dir in ["op_store/operations", "op_store/views", "store/extra", "store/extra/heads"] {
-            sync_dir(&jj.join(dir))?;
-        }
-        barrier(&self.root)
+        // A keep ref is named by the commit it holds, so one already there is the same.
+        self.place(&written.refs, |_| Ok(()))
     }
-}
 
-impl Flush for Durability {
-    fn flush(&self) -> Result<()> {
+    /// Puts everything written so far into the store under its names, flushed and ordered before anything written
+    /// after, with no barrier of its own: the publisher's one barrier comes after the head that names it.
+    pub(crate) fn place_written(&self) -> Result<()> {
         let _one = lock(&self.flushing);
         let written = std::mem::take(&mut *lock(&self.written));
-        let done = self.flush_written(&written);
+        let done = self.place_all(&written);
         if done.is_err() {
             let mut now = lock(&self.written);
             now.objects.splice(0..0, written.objects);
@@ -261,6 +261,29 @@ impl Flush for Durability {
         }
         done
     }
+
+    /// As `place_written`, then durable when this returns, for a caller that names what was written outside a head.
+    pub(crate) fn flush(&self) -> Result<()> {
+        self.place_written()?;
+        barrier(&self.root)
+    }
+}
+
+/// Checks that the loose object at `path` in `git_dir` holds what its name says. One that does not is a fault: jj
+/// and gix skip writing an object the store already names, so there is nothing to replace it with.
+fn verify_object(git_dir: &Path, path: &Path) -> Result<()> {
+    let damaged = |why: String| Error::Engine { context: format!("checking {}", path.display()), message: why };
+    let hex: String = path.iter().skip(1).map(|part| part.to_string_lossy()).collect();
+    let id = gix::ObjectId::from_hex(hex.as_bytes()).map_err(|e| damaged(e.to_string()))?;
+    let store = gix::odb::loose::Store::at(git_dir.join("objects"), gix::hash::Kind::Sha1);
+    let mut buf = vec![];
+    let found = store.try_find(&id, &mut buf).map_err(|e| damaged(format!("the store's copy does not read: {e}")))?;
+    let object = found.ok_or_else(|| damaged("the store's copy is gone".into()))?;
+    gix::objs::compute_hash(gix::hash::Kind::Sha1, object.kind, object.data)
+        .ok()
+        .filter(|actual| *actual == id)
+        .map(drop)
+        .ok_or_else(|| damaged("the store's copy fails its hash check".into()))
 }
 
 /// The parent file a file of jj's metadata table names, if any. Reads only the header: a length, the parent's name
@@ -396,6 +419,25 @@ mod tests {
         for file in [object, &keep] {
             assert!(dir.path().join("bridge").join(file).is_file(), "{}", file.display());
         }
+    }
+
+    /// A name kept by a power cut without its content: jj skips writing an object the store names, so trusting the
+    /// name would lose the object for good.
+    #[test]
+    fn an_object_in_the_store_that_fails_its_hash_check_refuses_the_write_and_is_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let durability = durability(dir.path());
+        let blob = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, b"x").unwrap().to_string();
+        let path = object_path(&blob);
+        let (incoming, stored) = (durability.incoming.git_dir().join(&path), dir.path().join("bridge").join(&path));
+        for (file, bytes) in [(&incoming, &b"whole"[..]), (&stored, &b""[..])] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, bytes).unwrap();
+        }
+        durability.object(&blob);
+        let err = durability.place_written().unwrap_err();
+        assert!(err.to_string().contains("does not read") || err.to_string().contains("hash check"), "{err}");
+        assert_eq!(std::fs::read(&stored).unwrap(), b"", "nothing replaced");
     }
 
     #[test]
