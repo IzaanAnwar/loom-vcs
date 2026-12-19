@@ -98,23 +98,15 @@ const DROPPED: &[Dropped] = &[
     },
     Dropped {
         git: "rebase",
-        instead: "move @ --onto <rev>, or sync",
+        instead: "sync (onto trunk), or move @ --onto <rev>",
         why: "sync restacks onto the base; move puts a change and those above it onto another",
-        replace: |args| match revisions(args).first() {
-            Some(onto) => Replacement::steps(&[&["move", "@", "--onto", onto]]),
-            None => Replacement::steps(&[&["sync"]]),
-        },
+        replace: rebase,
     },
     Dropped {
         git: "cherry-pick",
         instead: "new @, then restore --from <rev> --base <rev>-",
         why: "start a change, then apply the picked change's own diff to it",
-        replace: |args| match revisions(args).first() {
-            Some(rev) => {
-                Replacement::steps(&[&["new", "@"], &["restore", "--from", rev, "--base", &format!("{rev}-")]])
-            }
-            None => Replacement::steps(&[&["help", "git"]]),
-        },
+        replace: cherry_pick,
     },
     Dropped {
         git: "merge",
@@ -166,6 +158,74 @@ pub fn dropped(words: &[String]) -> Option<Failure> {
 /// Every git command this map drops.
 pub fn dropped_commands() -> impl Iterator<Item = &'static str> {
     DROPPED.iter().map(|d| d.git)
+}
+
+/// A git revision in loom-vcs's names: trunk's names as `trunk`, `HEAD` and its ancestors as `@`, `@-`, `@--`, and
+/// `origin/b` as `b@origin`. Hex ids, tags and plain names pass through. `None` when there is no plain equivalent,
+/// so no replacement names a revision that would not resolve.
+fn translate(rev: &str) -> Option<String> {
+    let trunk = |name: &str| TRUNK_NAMES.contains(&name);
+    if trunk(rev) || ["@{u}", "@{upstream}"].contains(&rev) {
+        return Some("trunk".to_owned());
+    }
+    if let Some(back) = rev.strip_prefix("HEAD").or_else(|| (rev == "@").then_some("")) {
+        let steps = match back {
+            "" => 0,
+            "~" => 1,
+            carets if carets.chars().all(|c| c == '^') => carets.len(),
+            tilde => tilde.strip_prefix('~')?.parse().ok()?,
+        };
+        return Some(format!("@{}", "-".repeat(steps)));
+    }
+    if let Some((remote, branch)) = rev.split_once('/').filter(|(remote, _)| REMOTES.contains(remote)) {
+        return Some(if trunk(branch) || branch == "HEAD" { "trunk".to_owned() } else { format!("{branch}@{remote}") });
+    }
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./@".contains(c);
+    (!rev.starts_with('-') && !rev.contains("..") && rev.chars().all(plain)).then(|| rev.to_owned())
+}
+
+/// Names git users give trunk.
+const TRUNK_NAMES: &[&str] = &["main", "master", "trunk"];
+
+/// Remote names whose `<remote>/<branch>` form is translated; any other `a/b` is a branch name with a slash.
+const REMOTES: &[&str] = &["origin", "upstream"];
+
+/// The revisions translated, or the replacement that explains the first one that cannot be.
+fn translated(args: &[String]) -> Result<Vec<String>, Replacement> {
+    revisions(args).into_iter().map(|rev| translate(rev).ok_or_else(|| untranslatable(rev))).collect()
+}
+
+fn untranslatable(arg: &str) -> Replacement {
+    Replacement::steps(&[&["help", "git"]]).noted(format!("`{arg}` has no loom-vcs name; help git shows the map"))
+}
+
+/// `rebase` onto trunk is `sync`, which restacks onto the base. Onto anything else it is a `move`; `-i` reshapes a
+/// stack, which has no single replacement.
+fn rebase(args: &[String]) -> Replacement {
+    if let Some(flag) = args.iter().find(|a| *a == "-i" || *a == "--interactive") {
+        return untranslatable(flag);
+    }
+    let revisions = match translated(args) {
+        Ok(revisions) => revisions,
+        Err(replacement) => return replacement,
+    };
+    match revisions.first() {
+        None => Replacement::steps(&[&["sync"]]),
+        Some(onto) if onto == "trunk" => Replacement::steps(&[&["sync"]]),
+        Some(onto) => Replacement::steps(&[&["move", "@", "--onto", onto]])
+            .noted("move takes this change and those above it; name a stack's bottom change to move all of it"),
+    }
+}
+
+fn cherry_pick(args: &[String]) -> Replacement {
+    let revisions = match translated(args) {
+        Ok(revisions) => revisions,
+        Err(replacement) => return replacement,
+    };
+    match revisions.first() {
+        None => Replacement::steps(&[&["help", "git"]]),
+        Some(rev) => Replacement::steps(&[&["new", "@"], &["restore", "--from", rev, "--base", &format!("{rev}-")]]),
+    }
 }
 
 /// `reset` by what its flags ask for. `--hard` discards edits, which `restore` does; `--soft` and `--mixed` with a
@@ -249,7 +309,7 @@ mod tests {
 
     #[test]
     fn a_replacement_takes_the_revisions_and_message_git_was_given() {
-        assert_eq!(next("rebase -i main"), [["loom-vcs", "move", "@", "--onto", "main"]]);
+        assert_eq!(next("rebase feature@origin"), [["loom-vcs", "move", "@", "--onto", "feature@origin"]]);
         assert_eq!(next("rebase"), [["loom-vcs", "sync"]]);
         assert_eq!(
             next("cherry-pick -x kztm"),
@@ -261,6 +321,44 @@ mod tests {
         assert_eq!(next("commit --amend --message=fix"), [["loom-vcs", "describe", "-m", "fix"]]);
         assert_eq!(next("commit -mfix --amend"), [["loom-vcs", "describe", "-m", "fix"]]);
         assert_eq!(next("pull"), [["loom-vcs", "sync"], ["loom-vcs", "update"]]);
+    }
+
+    #[test]
+    fn git_revision_names_become_loom_vcs_names_or_the_map() {
+        for (git, loom) in [
+            ("HEAD", "@"),
+            ("HEAD~", "@-"),
+            ("HEAD^^", "@--"),
+            ("HEAD~3", "@---"),
+            ("main", "trunk"),
+            ("origin/main", "trunk"),
+            ("origin/HEAD", "trunk"),
+            ("@{u}", "trunk"),
+            ("origin/feature", "feature@origin"),
+            ("team/feature", "team/feature"),
+            ("a1b2c3d", "a1b2c3d"),
+            ("@-", "@-"),
+        ] {
+            assert_eq!(translate(git).as_deref(), Some(loom), "{git}");
+        }
+        for git in ["HEAD~x", "main~2", "a^", "a..b", "HEAD@{1}", ":/fix"] {
+            assert_eq!(translate(git), None, "{git}");
+        }
+    }
+
+    #[test]
+    fn rebase_onto_trunk_is_sync_and_an_untranslatable_argument_names_help_git() {
+        for line in ["rebase main", "rebase origin/main", "rebase @{u}"] {
+            assert_eq!(next(line), [["loom-vcs", "sync"]], "{line}");
+        }
+        for line in ["rebase -i HEAD~3", "rebase main~2", "cherry-pick HEAD@{2}"] {
+            assert_eq!(next(line), [["loom-vcs", "help", "git"]], "{line}");
+            assert!(dropped(&words(line)).expect(line).message.contains("has no loom-vcs name"), "{line}");
+        }
+        assert_eq!(
+            next("cherry-pick HEAD~2"),
+            [vec!["loom-vcs", "new", "@"], vec!["loom-vcs", "restore", "--from", "@--", "--base", "@---"]]
+        );
     }
 
     #[test]
