@@ -35,8 +35,9 @@ Everything in this section is **planned, not built**:
 - **A `git` shim for agent tools.** Reads go to a read-only git view of the working copy, and writes become loom-vcs
   operations.
 
-loom-vcs is meant to be standalone. It is built on [jj-lib](https://github.com/jj-vcs/jj) (Apache-2.0). Host tools are
-meant to plug in through extension traits, and loom-vcs is never to depend on a host.
+loom-vcs is meant to be standalone. It is to be built on [jj-lib](https://github.com/jj-vcs/jj) (Apache-2.0); the engine
+in the open pull requests uses it. Host tools are meant to plug in through extension traits, and loom-vcs is never to
+depend on a host.
 
 ## Layout
 
@@ -55,10 +56,13 @@ The toolchain is pinned in `rust-toolchain.toml`, and rustup installs it on firs
 cargo build --locked --workspace
 cargo test --locked --workspace
 scripts/check-no-skips.sh
-scripts/check-neutral.sh   # needs NEUTRAL_PATTERNS or ~/.config/loom-vcs/neutral-names; skips without them
+scripts/check-neutral.sh   # needs NEUTRAL_PATTERNS or $XDG_CONFIG_HOME/loom-vcs/neutral-names (default ~/.config); skips without them
 ```
 
 Tests are never to push to a real remote. They use scratch repositories and local bare remotes only.
+
+The neutral-names check runs in CI on pushes to `main` and on pull requests from this repository. Pull requests from
+forks get no secrets, so it skips there and runs again when the change reaches `main`.
 
 ## License
 
