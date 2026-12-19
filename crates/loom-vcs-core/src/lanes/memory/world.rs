@@ -65,15 +65,13 @@ pub(super) struct Generation {
     /// Whether a prune removed the files of the base. Their bytes are in the store, so a capture saved them.
     pub base_removed: bool,
     pub holders: Vec<Holder>,
-    /// The number loom built it under; `None` for an entry another process made.
-    pub id: Option<GenId>,
     /// Counts writes; `captured` is the count a saved capture held.
     pub epoch: Epoch,
     pub captured: Epoch,
 }
 
 impl Generation {
-    pub(super) fn new(base: TreeId, files: BTreeMap<String, Option<FileBytes>>, id: Option<GenId>) -> Self {
+    pub(super) fn new(base: TreeId, files: BTreeMap<String, Option<FileBytes>>) -> Self {
         Self {
             base,
             files,
@@ -81,7 +79,6 @@ impl Generation {
             unreadable: BTreeSet::new(),
             base_removed: false,
             holders: vec![],
-            id,
             epoch: Epoch(0),
             captured: Epoch(0),
         }
@@ -289,7 +286,7 @@ impl State {
     fn foreign_entry_owned(&mut self, files: Vec<(String, FileBytes)>) -> u64 {
         let identity = self.new_identity();
         let files = files.into_iter().map(|(path, bytes)| (path, Some(bytes))).collect();
-        self.generations.insert(identity, Generation::new(tree_of(None), files, None));
+        self.generations.insert(identity, Generation::new(tree_of(None), files));
         identity
     }
 

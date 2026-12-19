@@ -25,7 +25,7 @@ pub(super) struct Found {
 pub(super) fn sweep(history: &mut dyn History, backend: &mut dyn CopyBackend, lane: &Lane) -> Result<Found> {
     let mut found = Found::default();
     for item in backend.unsettled(&lane.place)? {
-        let names = names_of(history, backend, lane, &item)?;
+        let names = names_of(history, lane, &item)?;
         let named: Vec<&Binding> = names.retired.iter().chain(&names.pending).collect();
         match area::disposition(item.entry, naming(backend, &item, &named)?) {
             Disposition::RemoveBuild => {
@@ -54,15 +54,15 @@ pub(super) fn sweep(history: &mut dyn History, backend: &mut dyn CopyBackend, la
     Ok(found)
 }
 
-/// The generations the lane names at an entry's path: the retired one the entry records it was built as, when that one
-/// is at this path, and the pending publish's generations at its slot.
+/// The generations the lane names at an entry's path: the retired one whose slot it is, or every retired generation for
+/// an entry of the prune area, whose names are fresh; and the pending publish's generations at its slot.
 struct Names {
-    retired: Option<Binding>,
+    retired: Vec<Binding>,
     pending: Vec<Binding>,
 }
 
-fn names_of(history: &dyn History, backend: &dyn CopyBackend, lane: &Lane, item: &AreaItem) -> Result<Names> {
-    let mut names = Names { retired: None, pending: vec![] };
+fn names_of(history: &dyn History, lane: &Lane, item: &AreaItem) -> Result<Names> {
+    let mut names = Names { retired: vec![], pending: vec![] };
     let path = match item.entry {
         AreaEntry::Slot { generation, .. } => Some(generation),
         AreaEntry::Prune => None,
@@ -74,16 +74,13 @@ fn names_of(history: &dyn History, backend: &dyn CopyBackend, lane: &Lane, item:
     {
         names.pending = pending.next.iter().chain(&pending.prior).map(|g| g.binding.clone()).collect();
     }
-    if let Some(number) = backend.built_as(&item.binding)? {
-        let head = history.head()?;
-        if let Some(retired) = head.lanes.retired_generation(history.nodes(), lane.id, number)? {
-            // A slot names the generation only at its own slot; the prune area's names are fresh, so it names every
-            // retired generation that may have moved there.
-            if path.is_none_or(|slot| slot == retired.slot) {
-                names.retired = Some(retired.generation.binding);
-            }
+    let (head, nodes) = (history.head()?, history.nodes());
+    names.retired = match path {
+        Some(slot) => {
+            head.lanes.retired_in_slot(nodes, lane.id, slot)?.into_iter().map(|r| r.generation.binding).collect()
         }
-    }
+        None => head.lanes.retired(nodes, lane.id)?.into_iter().map(|r| r.generation.binding).collect(),
+    };
     Ok(names)
 }
 

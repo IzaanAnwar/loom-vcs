@@ -1,8 +1,8 @@
 //! Every lane, retired generation and foreign entry of a store, as one value an operation can name.
 //!
-//! Lanes, name keys, archived names, retired generations and foreign entries are separate tries. Retired generations
-//! and foreign entries are kept per copy, and archived copies per name, each in a trie of their own under the outer
-//! key, so listing one copy's retired generations reads only that copy's trie, and a save of one lane rewrites only
+//! Lanes, name keys, archived names, retired generations, the slots they are in, and foreign entries are separate
+//! tries. Retired generations, slots and foreign entries are kept per copy, and archived copies per name, each in a
+//! trie of their own under the outer key, so listing one copy's retired generations reads only that copy's trie, and a save of one lane rewrites only
 //! that lane's path.
 
 use super::codec::{self, Reader, Writer};
@@ -20,13 +20,15 @@ pub struct LaneRoot {
     /// Every copy archived under a name key, so a name a person still uses after its copy closed finds that copy.
     archived: Root,
     retired: Root,
+    /// Each retired generation's slot, to the generation: what a slot holds is one lookup, and two never share one.
+    slots: Root,
     foreign: Root,
     next_number: u64,
 }
 
 impl Default for LaneRoot {
     fn default() -> Self {
-        Self { lanes: None, names: None, archived: None, retired: None, foreign: None, next_number: 1 }
+        Self { lanes: None, names: None, archived: None, retired: None, slots: None, foreign: None, next_number: 1 }
     }
 }
 
@@ -103,15 +105,40 @@ impl LaneRoot {
         found.map(|value| codec::decode_retired(&value)).transpose()
     }
 
+    /// The retired generation of the copy whose slot is `slot`: one lookup, whatever the copy's count.
+    pub fn retired_in_slot(&self, nodes: &dyn NodeStore, copy: CopyId, slot: GenId) -> Result<Option<Retired>> {
+        let Some(inner) = trie::get(nodes, self.slots, &copy.0.to_be_bytes())? else { return Ok(None) };
+        let Some(generation) = trie::get(nodes, Some(node_id_of(&inner)?), &slot.0.to_be_bytes())? else {
+            return Ok(None);
+        };
+        self.retired_generation(nodes, copy, GenId(u64_of(&generation, "a slot's generation")?))
+    }
+
+    /// Stores a retired generation and its slot together. A slot another retired generation is in is refused: two
+    /// generations never share one path.
     pub fn put_retired(&mut self, nodes: &mut dyn NodeStore, copy: CopyId, retired: &Retired) -> Result<()> {
+        let generation = retired.generation.id;
+        if let Some(other) = self.retired_in_slot(nodes, copy, retired.slot)?
+            && other.generation.id != generation
+        {
+            return Err(Error::Refused(format!(
+                "slot {} of copy {copy} holds retired generation {}; generation {generation} cannot retire there",
+                retired.slot, other.generation.id
+            )));
+        }
+        let (copy_key, key) = (copy.0.to_be_bytes(), generation.0.to_be_bytes());
         let value = codec::encode_retired(retired)?;
-        let key = retired.generation.id.0.to_be_bytes();
-        self.retired = set_nested(nodes, self.retired, &copy.0.to_be_bytes(), &key, Some(&value))?;
+        self.retired = set_nested(nodes, self.retired, &copy_key, &key, Some(&value))?;
+        self.slots = set_nested(nodes, self.slots, &copy_key, &retired.slot.0.to_be_bytes(), Some(&key))?;
         Ok(())
     }
 
+    /// Removes a retired generation and its slot together.
     pub fn remove_retired(&mut self, nodes: &mut dyn NodeStore, copy: CopyId, generation: GenId) -> Result<()> {
-        self.retired = set_nested(nodes, self.retired, &copy.0.to_be_bytes(), &generation.0.to_be_bytes(), None)?;
+        let Some(retired) = self.retired_generation(nodes, copy, generation)? else { return Ok(()) };
+        let copy_key = copy.0.to_be_bytes();
+        self.retired = set_nested(nodes, self.retired, &copy_key, &generation.0.to_be_bytes(), None)?;
+        self.slots = set_nested(nodes, self.slots, &copy_key, &retired.slot.0.to_be_bytes(), None)?;
         Ok(())
     }
 
@@ -146,7 +173,7 @@ impl LaneRoot {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut w = Writer::default();
         w.u8(codec::LANE_FORMAT);
-        for root in [self.lanes, self.names, self.archived, self.retired, self.foreign] {
+        for root in [self.lanes, self.names, self.archived, self.retired, self.slots, self.foreign] {
             put_root(&mut w, root);
         }
         w.u64(self.next_number);
@@ -159,10 +186,10 @@ impl LaneRoot {
             return Err(Error::Refused("the lane root is in another lane format; it is left unchanged".into()));
         }
         let (lanes, names, archived) = (get_root(&mut r)?, get_root(&mut r)?, get_root(&mut r)?);
-        let (retired, foreign) = (get_root(&mut r)?, get_root(&mut r)?);
+        let (retired, slots, foreign) = (get_root(&mut r)?, get_root(&mut r)?, get_root(&mut r)?);
         let next_number = r.u64()?;
         r.end()?;
-        Ok(Self { lanes, names, archived, retired, foreign, next_number })
+        Ok(Self { lanes, names, archived, retired, slots, foreign, next_number })
     }
 }
 

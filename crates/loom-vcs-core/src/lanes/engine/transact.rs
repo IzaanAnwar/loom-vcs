@@ -105,7 +105,7 @@ pub(super) fn save_following<T>(
             return Ok((value, head));
         }
         match history.publish(&head, Edit { lanes, carries, backups })? {
-            Published::Done(head) => return Ok((value, head)),
+            Published::Done(head) => return Ok((value, *head)),
             Published::Moved if lock.is_some() => {
                 return Err(Error::Unavailable("the head moved while the publisher lock was held".into()));
             }

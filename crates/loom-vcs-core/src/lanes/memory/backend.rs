@@ -51,7 +51,7 @@ impl CopyBackend for State {
         let area = self.area_of_mut(place)?;
         area.log.insert(generation, identity);
         area.slots.insert(generation, Entry::Generation(identity));
-        self.generations.insert(identity, Generation::new(target.clone(), carried, Some(generation)));
+        self.generations.insert(identity, Generation::new(target.clone(), carried));
         Ok(Some(binding(identity)))
     }
 
@@ -105,10 +105,13 @@ impl CopyBackend for State {
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>> {
         let area = self.area_of(place)?;
         let entries = area.name.iter().chain(area.slots.values()).chain(area.prune.values());
-        let generations = entries.filter_map(|entry| self.generations.get(&entry.identity()));
-        Ok(generations
-            .filter(|generation| generation.epoch > generation.captured)
-            .filter_map(|generation| generation.id.map(|id| (id, generation.epoch)))
+        let present: BTreeSet<u64> = entries.map(|entry| entry.identity()).collect();
+        // The build log, not the entry, says which number a generation was built under.
+        let built = area.log.iter().filter(|(_, identity)| present.contains(identity));
+        Ok(built
+            .filter_map(|(id, identity)| self.generations.get(identity).map(|generation| (*id, generation)))
+            .filter(|(_, generation)| generation.epoch > generation.captured)
+            .map(|(id, generation)| (id, generation.epoch))
             .collect())
     }
 
@@ -185,10 +188,6 @@ impl CopyBackend for State {
             self.area_of_mut(place)?.settled.insert(path, identity);
         }
         Ok(())
-    }
-
-    fn built_as(&self, entry: &Binding) -> Result<Option<GenId>> {
-        Ok(self.generations.get(&number_of(entry)?).and_then(|generation| generation.id))
     }
 
     fn same_entry(&self, entry: &Binding, generation: &Binding) -> Result<bool> {

@@ -44,7 +44,7 @@ pub struct Edit {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Published {
-    Done(Head),
+    Done(Box<Head>),
     /// The head moved since `base`; nothing was published. The caller rebuilds its edit on the new head.
     Moved,
 }

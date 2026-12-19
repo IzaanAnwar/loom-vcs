@@ -76,9 +76,6 @@ pub trait CopyBackend {
     fn unsettled(&mut self, place: &Binding) -> Result<Vec<AreaItem>>;
     /// Records that a sweep judged `item` as it is now: it is listed again only once something replaces it.
     fn settle(&mut self, place: &Binding, item: &AreaItem) -> Result<()>;
-    /// The number loom built an area entry under, as the entry records it; `None` when it records none. Only a key to
-    /// look the entry up by: the identity check that follows decides what it is.
-    fn built_as(&self, entry: &Binding) -> Result<Option<GenId>>;
     /// Whether an area entry, as `area` listed it, is the generation `generation`, by identity.
     fn same_entry(&self, entry: &Binding, generation: &Binding) -> Result<bool>;
     /// Reads an entry loom did not make into a tree, so a backup keeps what it holds.

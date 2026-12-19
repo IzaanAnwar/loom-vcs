@@ -201,10 +201,6 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().settle(place, item)
     }
 
-    fn built_as(&self, entry: &Binding) -> Result<Option<GenId>> {
-        self.state.borrow().built_as(entry)
-    }
-
     fn same_entry(&self, entry: &Binding, generation: &Binding) -> Result<bool> {
         self.state.borrow().same_entry(entry, generation)
     }

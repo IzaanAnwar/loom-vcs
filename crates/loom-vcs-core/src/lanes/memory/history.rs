@@ -141,7 +141,7 @@ impl History for MemoryHistory {
         self.backups.extend(edit.backups);
         let changes = self.apply(latest.changes, edit.carries)?;
         self.ops.push(Snapshot { lanes: edit.lanes, changes, backups: self.backups.len() });
-        self.head().map(Published::Done)
+        self.head().map(|head| Published::Done(Box::new(head)))
     }
 
     fn lock_publisher(&mut self) -> Result<Box<dyn PublisherLock>> {

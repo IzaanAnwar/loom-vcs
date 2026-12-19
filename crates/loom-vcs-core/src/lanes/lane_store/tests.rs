@@ -101,6 +101,29 @@ fn retired_generations_are_kept_per_copy_oldest_first() {
     assert_eq!(ids(&nodes, &root, 2), [4]);
 }
 
+/// The slot index answers what a slot holds in one lookup, moves with each record, and refuses a second generation in
+/// a slot another already holds.
+#[test]
+fn each_slot_holds_at_most_one_retired_generation() {
+    let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+    let first = retired(1);
+    root.put_retired(&mut nodes, CopyId(1), &first).unwrap();
+    assert_eq!(root.retired_in_slot(&nodes, CopyId(1), first.slot).unwrap(), Some(first.clone()));
+    assert_eq!(root.retired_in_slot(&nodes, CopyId(2), first.slot).unwrap(), None);
+    root.put_retired(&mut nodes, CopyId(1), &first).unwrap();
+
+    let mut other = retired(7);
+    other.slot = first.slot;
+    let err = root.put_retired(&mut nodes, CopyId(1), &other).unwrap_err();
+    assert!(err.to_string().contains("holds retired generation 1"), "{err}");
+    root.put_retired(&mut nodes, CopyId(2), &other).unwrap();
+
+    root.remove_retired(&mut nodes, CopyId(1), first.generation.id).unwrap();
+    assert_eq!(root.retired_in_slot(&nodes, CopyId(1), first.slot).unwrap(), None);
+    root.put_retired(&mut nodes, CopyId(1), &other).unwrap();
+    assert_eq!(root.retired_in_slot(&nodes, CopyId(1), first.slot).unwrap(), Some(other));
+}
+
 #[test]
 fn removing_the_last_retired_generation_leaves_no_trace() {
     let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
