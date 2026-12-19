@@ -117,16 +117,30 @@ impl LaneRoot {
 
     /// Entries found in the copy's area that loom did not make, in the order they were found.
     pub fn foreign(&self, nodes: &dyn NodeStore, copy: CopyId) -> Result<Vec<Binding>> {
-        let mut all = nested(nodes, self.foreign, &copy.0.to_be_bytes())?;
-        all.sort_by(|a, b| a.0.cmp(&b.0));
-        all.into_iter().map(|(_, v)| codec::decode_binding(&v)).collect()
+        let all = nested(nodes, self.foreign, &copy.0.to_be_bytes())?;
+        let mut found = all
+            .into_iter()
+            .map(|(binding, order)| Ok((u64_of(&order, "a foreign entry's order")?, codec::decode_binding(&binding)?)))
+            .collect::<Result<Vec<_>>>()?;
+        found.sort_by_key(|(order, _)| *order);
+        Ok(found.into_iter().map(|(_, binding)| binding).collect())
     }
 
-    pub fn add_foreign(&mut self, nodes: &mut dyn NodeStore, copy: CopyId, entry: &Binding) -> Result<()> {
-        let key = self.allocate().to_be_bytes();
-        let entry = codec::encode_binding(entry)?;
-        self.foreign = set_nested(nodes, self.foreign, &copy.0.to_be_bytes(), &key, Some(&entry))?;
-        Ok(())
+    /// Whether the entry is recorded as the copy's foreign entry: one lookup, however many are recorded.
+    pub fn is_foreign(&self, nodes: &dyn NodeStore, copy: CopyId, entry: &Binding) -> Result<bool> {
+        let Some(inner) = trie::get(nodes, self.foreign, &copy.0.to_be_bytes())? else { return Ok(false) };
+        Ok(trie::get(nodes, Some(node_id_of(&inner)?), &codec::encode_binding(entry)?)?.is_some())
+    }
+
+    /// Records a foreign entry of the copy. Returns false, recording nothing, when it is recorded already.
+    pub fn add_foreign(&mut self, nodes: &mut dyn NodeStore, copy: CopyId, entry: &Binding) -> Result<bool> {
+        if self.is_foreign(nodes, copy, entry)? {
+            return Ok(false);
+        }
+        let order = self.allocate().to_be_bytes();
+        let key = codec::encode_binding(entry)?;
+        self.foreign = set_nested(nodes, self.foreign, &copy.0.to_be_bytes(), &key, Some(&order))?;
+        Ok(true)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {

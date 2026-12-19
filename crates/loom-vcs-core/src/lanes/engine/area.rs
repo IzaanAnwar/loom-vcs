@@ -35,8 +35,7 @@ pub(super) fn sweep(history: &mut dyn History, backend: &mut dyn CopyBackend, la
                 continue;
             }
             Disposition::Foreign => {
-                let head = history.head()?;
-                if !head.lanes.foreign(history.nodes(), lane.id)?.contains(&item.binding) {
+                if !history.head()?.lanes.is_foreign(history.nodes(), lane.id, &item.binding)? {
                     record(history, backend, lane.id, &item.binding)?;
                 }
                 found.foreign.push(item.binding.clone());
@@ -104,8 +103,9 @@ fn naming(backend: &dyn CopyBackend, item: &AreaItem, named: &[&Binding]) -> Res
 fn record(history: &mut dyn History, backend: &mut dyn CopyBackend, copy: CopyId, entry: &Binding) -> Result<()> {
     let backup = backend.capture_entry(history.trees_mut(), entry)?;
     transact::save(history, |c| {
-        c.lanes.add_foreign(c.nodes, copy, entry)?;
-        c.backups.push(backup.clone());
+        if c.lanes.add_foreign(c.nodes, copy, entry)? {
+            c.backups.push(backup.clone());
+        }
         Ok(())
     })?;
     Ok(())

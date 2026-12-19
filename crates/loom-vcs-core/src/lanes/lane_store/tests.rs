@@ -111,12 +111,34 @@ fn removing_the_last_retired_generation_leaves_no_trace() {
 }
 
 #[test]
-fn foreign_entries_keep_the_order_they_were_found_in() {
+fn foreign_entries_keep_the_order_they_were_found_in_and_are_recorded_once() {
     let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
     for n in [30, 10, 20] {
         root.add_foreign(&mut nodes, CopyId(1), &binding(n)).unwrap();
     }
     assert_eq!(root.foreign(&nodes, CopyId(1)).unwrap(), [binding(30), binding(10), binding(20)]);
+    assert!(!root.add_foreign(&mut nodes, CopyId(1), &binding(10)).unwrap(), "recorded once");
+    assert_eq!(root.foreign(&nodes, CopyId(1)).unwrap(), [binding(30), binding(10), binding(20)]);
+    assert!(root.is_foreign(&nodes, CopyId(1), &binding(20)).unwrap());
+    assert!(!root.is_foreign(&nodes, CopyId(1), &binding(40)).unwrap());
+    assert!(!root.is_foreign(&nodes, CopyId(2), &binding(20)).unwrap());
+}
+
+/// A sweep asks whether each changed entry is recorded already: that costs the same for 1 recorded entry as for
+/// 1,000.
+#[test]
+fn a_foreign_lookup_costs_the_same_however_many_are_recorded() {
+    let reads = |recorded: u64| {
+        let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+        for n in 0..recorded {
+            root.add_foreign(&mut nodes, CopyId(1), &binding(n)).unwrap();
+        }
+        let before = nodes.reads();
+        assert!(root.is_foreign(&nodes, CopyId(1), &binding(0)).unwrap());
+        nodes.reads() - before
+    };
+    let (one, thousand) = (reads(1), reads(1_000));
+    assert!(thousand <= one + 4, "1 recorded: {one} node reads; 1,000 recorded: {thousand}");
 }
 
 #[test]
