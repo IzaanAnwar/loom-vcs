@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use loom_vcs::commands::{self, Command as LoomCommand, Hook};
-use loom_vcs_core::host::HostKind;
+use loom_vcs_core::host::LoginSetup;
 use loom_vcs_fakehub::FakeGitHub;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -198,7 +198,7 @@ pub fn named(line: &[&str]) -> Option<&'static LoomCommand> {
 }
 
 /// A `next` is something a caller can run as given: `loom-vcs` with a registered command, `cd` into a folder, or
-/// exactly the login setup a known kind of host renders.
+/// exactly a host tool's login setup.
 pub fn check_next(argv: &[String]) {
     let args: Vec<&str> = argv.iter().map(String::as_str).collect();
     match args.split_first() {
@@ -209,7 +209,7 @@ pub fn check_next(argv: &[String]) {
         }
         Some((&"cd", [dir])) => assert!(!dir.is_empty(), "cd names a folder: {argv:?}"),
         _ => assert!(
-            HostKind::ALL.iter().any(|host| host.login_setup() == argv),
+            LoginSetup::ALL.iter().any(|setup| setup.argv() == argv),
             "next is neither loom-vcs, cd, nor a host's login setup: {argv:?}"
         ),
     }

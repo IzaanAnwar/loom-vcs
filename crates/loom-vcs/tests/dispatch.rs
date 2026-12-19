@@ -24,12 +24,12 @@ fn fixed_now() -> Result<SystemTime, Failure> {
 fn refuse(_: &Context, args: &ArgMatches) -> Result<Outcome, Failure> {
     let name = args.get_one::<String>("rule").expect("a rule");
     let rule = Rule::ALL.iter().copied().find(|rule| rule.name() == name).expect("a known rule");
-    let mut failure = Failure::new(rule, "refused for the test");
+    let mut failure = match rule {
+        Rule::ApiLogin => HostKind::GitHub.login_needed("github.com"),
+        rule => Failure::new(rule, "refused for the test"),
+    };
     if rule == Rule::Busy {
         failure.retry_after = Some(Duration::from_millis(1500));
-    }
-    if rule == Rule::ApiLogin {
-        failure.next.push(Next::HostLogin(HostKind::GitHub));
     }
     Err(failure)
 }

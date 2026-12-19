@@ -9,38 +9,53 @@ pub mod github;
 use std::fmt;
 
 use crate::lanes::ids::CommitId;
-use crate::rule::{Failure, closed_list};
+use crate::rule::{Failure, Next, Rule, closed_list};
 
 closed_list! {
-    /// The kinds of host whose login loom-vcs can tell a person how to set up. git uses the same login for pushes,
-    /// so setting it up once serves both.
+    /// The kinds of host loom-vcs talks to.
     pub enum HostKind {
         GitHub = "github",
-        /// Any other git host: git's own credential helper for this platform.
+        /// Any other git host.
         Generic = "generic",
     }
 }
 
-impl HostKind {
-    /// The command that sets up the person's login for git and the host's API.
-    pub fn login_setup(self) -> Vec<String> {
+closed_list! {
+    /// The hosts with one command that logs a person in for both git and the host's API, by reusing the login the
+    /// host's own tool already holds. A step is meant to run, so a host without one gets advice and no step.
+    pub enum LoginSetup {
+        GitHub = "github",
+    }
+}
+
+impl LoginSetup {
+    pub fn argv(self) -> Vec<String> {
         let argv: &[&str] = match self {
-            HostKind::GitHub => &["gh", "auth", "setup-git"],
-            HostKind::Generic => &["git", "config", "--global", "credential.helper", CREDENTIAL_HELPER],
+            LoginSetup::GitHub => &["gh", "auth", "setup-git"],
         };
         argv.iter().map(|arg| (*arg).to_owned()).collect()
     }
 }
 
-/// The helper that keeps a login in the platform's own secret store, where there is one; elsewhere, in memory only,
-/// never in a plain file.
-const CREDENTIAL_HELPER: &str = if cfg!(target_os = "macos") {
-    "osxkeychain"
-} else if cfg!(windows) {
-    "manager"
-} else {
-    "cache"
-};
+impl HostKind {
+    /// The `api-login` refusal for `host`: the login step where one exists, else what to set up.
+    pub fn login_needed(self, host: &str) -> Failure {
+        match self {
+            HostKind::GitHub => Failure::new(
+                Rule::ApiLogin,
+                format!("{host} needs a login; this gives git the login gh holds, then run the command again"),
+            )
+            .with_next(Next::HostLogin(LoginSetup::GitHub)),
+            HostKind::Generic => Failure::new(
+                Rule::ApiLogin,
+                format!(
+                    "{host} needs a login: set up a git credential helper that holds one (`git help credentials`), \
+                     then run the command again"
+                ),
+            ),
+        }
+    }
+}
 
 /// A pull request's number on its host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -107,4 +122,22 @@ pub trait Host {
     /// Points the pull request at another base branch, as after the change below it lands.
     fn retarget(&self, number: PrNumber, base: &str) -> Result<PullRequest, Failure>;
     fn comment(&self, number: PrNumber, body: &str) -> Result<(), Failure>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_host_whose_tool_logs_in_gets_a_step_and_any_other_gets_advice() {
+        let github = HostKind::GitHub.login_needed("github.com");
+        assert_eq!(github.rule, Rule::ApiLogin);
+        assert_eq!(github.next, [Next::HostLogin(LoginSetup::GitHub)]);
+        assert_eq!(github.next[0].argv(), ["gh", "auth", "setup-git"]);
+
+        let other = HostKind::Generic.login_needed("git.example.com");
+        assert_eq!(other.rule, Rule::ApiLogin);
+        assert!(other.next.is_empty(), "a step is meant to run, and no one command logs in to any host");
+        assert!(other.message.contains("git.example.com") && other.message.contains("credential helper"));
+    }
 }

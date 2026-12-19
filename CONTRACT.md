@@ -48,9 +48,8 @@ without flags that settle it, and the two sides of a `parent-conflict`, are answ
 
 - `loom-vcs` and a command this build has;
 - `["cd", <folder>]`;
-- a host's login setup, from a closed list: `["gh", "auth", "setup-git"]` for GitHub, and for any other host git's
-  credential helper for the platform, `["git", "config", "--global", "credential.helper", <helper>]` with `osxkeychain`
-  on macOS, `manager` on Windows and `cache` elsewhere.
+- a host tool's login setup, from a closed list: `["gh", "auth", "setup-git"]` for GitHub, which gives git the login gh
+  holds. A host with no such command gets no step; `api-login`'s message says what to set up.
 
 The tests check every `next` any test prints. A process that must be restarted is named in a message, never in `next`.
 
