@@ -28,8 +28,8 @@ pub enum Unflushed {
     /// Its name, with the first half of its content.
     Half,
     /// As `Gone`, and in an order the disks chose. On a copy's disk, new directories stay and new files do not;
-    /// removed files stay removed and removed directories come back empty. In a working copy's state in the store, a
-    /// removal its directory was not flushed and fenced after is undone.
+    /// removed files stay removed and removed directories come back empty, while renamed ones stay renamed. In a
+    /// working copy's state in the store, a removal its directory was not flushed and fenced after is undone.
     Reordered,
 }
 
@@ -185,7 +185,10 @@ pub fn power_cut(root: &Path, before: &Tree, journal: &Path, unflushed: Unflushe
         }
     }
     if unflushed == Unflushed::Reordered {
-        for dir in before.dirs.keys().filter(|dir| !after.dirs.contains_key(*dir) && on_copy(dir)) {
+        // A directory renamed away is still there under its new name; only one that is gone comes back.
+        let still_there: HashSet<&String> = after.dirs.values().collect();
+        let gone = |(dir, key): &(&PathBuf, &String)| !after.dirs.contains_key(*dir) && !still_there.contains(key);
+        for (dir, _) in before.dirs.iter().filter(gone).filter(|(dir, _)| on_copy(dir)) {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         let in_state = |path: &Path| {

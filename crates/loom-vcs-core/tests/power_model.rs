@@ -50,3 +50,22 @@ fn an_order_fences_the_directory_entries_flushed_before_it() {
     }
 }
 
+/// A rename is one directory entry: a copy's directory renamed away is at its new name or its old one, never at both.
+/// A directory that is gone for good may still come back empty.
+#[test]
+fn a_renamed_away_copy_directory_never_comes_back_under_its_old_name() {
+    let (dir, log) = (scratch(), scratch());
+    let (root, log) = (dir.path(), log.path().join("journal"));
+    write(root, "copies/moved/x", "x");
+    write(root, "copies/removed/y", "y");
+    let before = tree_under(root);
+    std::fs::create_dir(root.join("copies/aside")).unwrap();
+    std::fs::rename(root.join("copies/moved"), root.join("copies/aside/moved")).unwrap();
+    std::fs::remove_dir_all(root.join("copies/removed")).unwrap();
+    journal(&log, Flushed::Dir, &root.join("copies/aside/moved"));
+    journal(&log, Flushed::Barrier, &root.join("copies/aside/moved"));
+    power_cut(root, &before, &log, Unflushed::Reordered);
+    assert_eq!(std::fs::read_to_string(root.join("copies/aside/moved/x")).unwrap(), "x");
+    assert!(!root.join("copies/moved").exists(), "the old name came back beside the new one");
+    assert!(root.join("copies/removed").is_dir(), "a removed directory may come back");
+}
