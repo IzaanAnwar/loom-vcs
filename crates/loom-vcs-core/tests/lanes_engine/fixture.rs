@@ -5,7 +5,7 @@ use loom_vcs_core::lanes::decide::Found;
 use loom_vcs_core::lanes::decide::area::AreaEntry;
 use loom_vcs_core::lanes::decide::prune::Location;
 use loom_vcs_core::lanes::engine::{Lanes, Run, Step};
-use loom_vcs_core::lanes::history::{ChangeTree, History};
+use loom_vcs_core::lanes::history::{ChangeTree, File, History};
 use loom_vcs_core::lanes::ids::{ChangeId, CopyId, TreeId};
 use loom_vcs_core::lanes::lane::{Binding, Lane, Retired};
 use loom_vcs_core::lanes::memory::{MemoryBackend, MemoryHistory, Outside};
@@ -42,7 +42,7 @@ impl Store {
     pub fn edit_change(&mut self, path: &str, bytes: &str) {
         let head = self.history.head().unwrap();
         let ChangeTree::One(tree) = self.history.change_tree(&head, &self.change).unwrap() else { panic!("no tree") };
-        let edit = [(path.to_string(), Some(bytes.as_bytes().into()))];
+        let edit = [(path.to_string(), Some(File::normal(bytes.as_bytes())))];
         let next = self.history.trees_mut().edit(&tree, &edit).unwrap();
         let change = self.change.clone();
         self.history.set_change(&change, ChangeTree::One(next));
@@ -51,7 +51,7 @@ impl Store {
     pub fn tree(&mut self, files: &[(&str, &str)]) -> TreeId {
         let trees = self.history.trees_mut();
         let empty = trees.empty_tree().unwrap();
-        let edits: Vec<_> = files.iter().map(|(p, b)| (p.to_string(), Some(b.as_bytes().into()))).collect();
+        let edits: Vec<_> = files.iter().map(|(p, b)| (p.to_string(), Some(File::normal(b.as_bytes())))).collect();
         trees.edit(&empty, &edits).unwrap()
     }
 
@@ -73,7 +73,7 @@ impl Store {
     pub fn change_file(&self, path: &str) -> Option<String> {
         let head = self.history.head().unwrap();
         let ChangeTree::One(tree) = self.history.change_tree(&head, &self.change).unwrap() else { panic!("no tree") };
-        self.history.trees().file(&tree, path).unwrap().map(text)
+        self.history.trees().file(&tree, path).unwrap().map(|f| text(f.bytes))
     }
 
     /// What a reader of the copy's name sees.

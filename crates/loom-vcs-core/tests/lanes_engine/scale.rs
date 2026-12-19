@@ -5,7 +5,7 @@
 //! Deduplication makes a rewritten node free in bytes, so reads and writes catch work that new bytes alone hide. The
 //! backend's visits count the area entries and generations it looked at, which store counts do not see.
 
-use loom_vcs_core::lanes::history::{ChangeTree, History};
+use loom_vcs_core::lanes::history::{ChangeTree, File, History};
 use loom_vcs_core::lanes::ids::{ChangeId, GenId};
 use loom_vcs_core::lanes::memory::{Costs, tree_from};
 
@@ -32,14 +32,14 @@ const PLANTED_FROM: u64 = 1 << 40;
 /// What one update of one copy costs in a store of `population`, and the backend's visits.
 fn cost_of_one_update(population: &Population) -> (Costs, u64) {
     let mut store = Store::with(&[]);
-    let file = |n: usize| (format!("src/{:03}/{n}.rs", n % 997), b"fn main() {}".to_vec().into());
+    let file = |n: usize| (format!("src/{:03}/{n}.rs", n % 997), File::normal(&b"fn main() {}"[..]));
     let base = tree_from(store.history.nodes_mut(), (0..population.files).map(file).collect()).unwrap();
     let change = store.change.clone();
     store.history.set_change(&change, ChangeTree::One(base.clone()));
 
     for n in 0..population.copies {
         let other = ChangeId::new(format!("c{n}").as_bytes()).unwrap();
-        let edit = [(format!("src/{n}.rs"), Some(format!("copy {n}").into_bytes().into()))];
+        let edit = [(format!("src/{n}.rs"), Some(File::normal(format!("copy {n}").into_bytes())))];
         let tree = store.history.trees_mut().edit(&base, &edit).unwrap();
         store.history.set_change(&other, ChangeTree::One(tree));
         store.lanes().reserve(&format!("copy-{n}"), &other).unwrap();

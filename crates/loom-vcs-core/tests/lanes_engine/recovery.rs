@@ -141,7 +141,8 @@ fn entries_planted_in_the_area_are_kept_backed_up_and_never_reused_as_a_slot() {
     let report = store.lanes().update(copy).unwrap();
     assert!(report.found.len() >= 3, "planted entries are reported: {report:?}");
     let trees = store.history.trees();
-    let held = store.history.backups().iter().filter_map(|tree| trees.file(tree, "held.txt").unwrap().map(text));
+    let held =
+        store.history.backups().iter().filter_map(|tree| trees.file(tree, "held.txt").unwrap().map(|f| text(f.bytes)));
     assert_eq!(held.count(), report.found.len(), "each planted entry is backed up");
 }
 
@@ -167,7 +168,7 @@ fn an_entry_planted_in_the_slot_an_archive_names_is_kept_backed_up_and_reported(
     let held = store.history.backups().iter().filter(|t| trees.file(t, "held.txt").unwrap().is_some()).count();
     assert_eq!(held, 1, "and backed up once");
     let backup = first.found[0].backup.as_ref().expect("the first sighting names its backup");
-    assert_eq!(trees.file(backup, "held.txt").unwrap().map(text).as_deref(), Some("a process's file"));
+    assert_eq!(trees.file(backup, "held.txt").unwrap().map(|f| text(f.bytes)).as_deref(), Some("a process's file"));
     assert_eq!(second.found[0].backup, None, "a later sighting makes none");
     assert_eq!(first.found[0].at, AreaEntry::Slot { generation: slot, logged: Logged::No });
     assert_eq!(store.read(copy, "a.txt").as_deref(), Some("1"), "the copy is still at its name");

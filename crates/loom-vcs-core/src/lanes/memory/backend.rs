@@ -13,7 +13,7 @@ use crate::lanes::decide::Found;
 use crate::lanes::decide::area::{AreaEntry, Logged};
 use crate::lanes::decide::prune::{Captured, Left, Location};
 use crate::lanes::decide::recovery::Evidence;
-use crate::lanes::history::{FileBytes, Trees};
+use crate::lanes::history::{File, FileBytes, FileKind, Trees};
 use crate::lanes::ids::{CopyId, GenId, TreeId};
 use crate::lanes::lane::{Binding, Gen, Pending, PendingKind, Retired};
 use crate::{Error, Result};
@@ -132,11 +132,11 @@ impl CopyBackend for State {
 
     fn archive_ignored(&mut self, trees: &mut dyn Trees, generation: &Gen) -> Result<Option<TreeId>> {
         let read = self.generation(&generation.binding)?;
-        let mut edits: Vec<(String, Option<FileBytes>)> = vec![];
+        let mut edits: Vec<(String, Option<File>)> = vec![];
         for (path, bytes) in &read.files {
             let kept_aside = self.is_ignored(path) && !self.is_cache(path);
             if kept_aside && bytes.is_some() && trees.file(&read.base, path)?.is_none() {
-                edits.push((path.clone(), bytes.clone()));
+                edits.push((path.clone(), as_written(trees, &read.base, path, bytes)?));
             }
         }
         if edits.is_empty() {
@@ -149,7 +149,10 @@ impl CopyBackend for State {
     /// A backup keeps every file the entry holds, ignored ones too.
     fn capture_entry(&mut self, trees: &mut dyn Trees, entry: &Binding) -> Result<TreeId> {
         let Ok(read) = self.generation(entry) else { return trees.empty_tree() };
-        let edits: Vec<_> = read.files.iter().map(|(path, bytes)| (path.clone(), bytes.clone())).collect();
+        let mut edits = vec![];
+        for (path, bytes) in &read.files {
+            edits.push((path.clone(), as_written(trees, &read.base, path, bytes)?));
+        }
         trees.edit(&read.base, &edits)
     }
 
@@ -353,6 +356,13 @@ impl CopyBackend for State {
     }
 }
 
+/// What a process wrote at `path`, as a tree holds it: a write keeps the kind the file had, as on a file system.
+fn as_written(trees: &dyn Trees, base: &TreeId, path: &str, bytes: &Option<FileBytes>) -> Result<Option<File>> {
+    let Some(bytes) = bytes else { return Ok(None) };
+    let kind = trees.file(base, path)?.map_or(FileKind::Normal, |file| file.kind);
+    Ok(Some(File { kind, bytes: bytes.clone() }))
+}
+
 /// A file's identity in a memory capture: its path and its stamp.
 fn file_key(path: &str, stamp: u64) -> Box<[u8]> {
     let mut key = path_prefix(path);
@@ -380,7 +390,7 @@ impl State {
     /// in `since`, so the read starts from `since` and applies only what is there.
     fn read_into(&self, trees: &mut dyn Trees, entry: &Binding, since: &TreeId, mode: Capture) -> Result<TreeId> {
         let read = self.generation(entry)?;
-        let mut edits: Vec<(String, Option<FileBytes>)> = vec![];
+        let mut edits: Vec<(String, Option<File>)> = vec![];
         for (path, bytes) in &read.files {
             if self.is_ignored(path) && trees.file(&read.base, path)?.is_none() {
                 continue;
@@ -388,7 +398,7 @@ impl State {
             if mode == Capture::AfterRemovalBegan && bytes.is_none() {
                 continue;
             }
-            edits.push((path.clone(), bytes.clone()));
+            edits.push((path.clone(), as_written(trees, &read.base, path, bytes)?));
         }
         let from = if mode == Capture::AfterRemovalBegan { since } else { &read.base };
         trees.edit(from, &edits)

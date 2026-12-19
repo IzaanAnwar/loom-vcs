@@ -163,7 +163,10 @@ fn a_stopped_copy_reports_how_far_behind_its_change_it_is() {
     assert_eq!((report.obstruction, report.behind.clone()), (Some(Obstruction::ChangeGone), Some(Behind::ChangeGone)));
     let [backup] = &report.backups[..] else { panic!("the copy's edit is backed up: {report:?}") };
     assert_eq!(backup.why, Why::ChangeGone);
-    assert_eq!(store.history.trees().file(&backup.tree, "mine.txt").unwrap().map(text).as_deref(), Some("edit"));
+    assert_eq!(
+        store.history.trees().file(&backup.tree, "mine.txt").unwrap().map(|f| text(f.bytes)).as_deref(),
+        Some("edit")
+    );
     assert_eq!(store.lanes().archive(copy).unwrap().behind, None, "an archived copy stands nowhere");
 }
 

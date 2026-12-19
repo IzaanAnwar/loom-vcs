@@ -52,12 +52,38 @@ pub enum Published {
 /// A file's bytes at a path, as a tree holds them.
 pub type FileBytes = Box<[u8]>;
 
+/// What a tree holds at a path: a file's bytes and how it is checked out, or a link's target.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct File {
+    pub kind: FileKind,
+    pub bytes: FileBytes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileKind {
+    Normal,
+    Executable,
+    /// A symbolic link; the bytes are its target, never followed.
+    Symlink,
+}
+
+impl File {
+    pub fn normal(bytes: impl Into<FileBytes>) -> Self {
+        Self { kind: FileKind::Normal, bytes: bytes.into() }
+    }
+}
+
 /// Reading and editing trees by path. Paths are `/`-separated and relative to the copy's root.
 pub trait Trees {
     fn empty_tree(&mut self) -> Result<TreeId>;
-    fn file(&self, tree: &TreeId, path: &str) -> Result<Option<FileBytes>>;
-    /// The tree with each path set to its bytes, or removed when `None`. Costs what the edits touch, not the tree.
-    fn edit(&mut self, base: &TreeId, edits: &[(String, Option<FileBytes>)]) -> Result<TreeId>;
+    fn file(&self, tree: &TreeId, path: &str) -> Result<Option<File>>;
+    /// The tree with each path set to its file, or removed when `None`. Costs what the edits touch, not the tree.
+    fn edit(&mut self, base: &TreeId, edits: &[(String, Option<File>)]) -> Result<TreeId>;
+    /// The edits that make `from` into `to`, in path order. Costs what differs, not the trees: a build from a tree
+    /// already on disk writes only that.
+    fn diff(&self, from: &TreeId, to: &TreeId) -> Result<Vec<(String, Option<File>)>>;
+    /// Every path the tree holds and its kind, in path order, without reading any file's bytes.
+    fn paths(&self, tree: &TreeId) -> Result<Vec<(String, FileKind)>>;
 }
 
 /// The operation log, as lane code sees it.
