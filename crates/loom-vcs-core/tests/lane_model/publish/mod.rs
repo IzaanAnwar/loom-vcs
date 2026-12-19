@@ -10,8 +10,10 @@
 //! - `retired in place`: once the process is done, every retired generation is in the slot its entry records.
 //! - examples the checker must find, so the properties are not met by never reaching the cases: a fault the copy
 //!   recovers from, and an obstruction.
-//! - `settles`: once the process is done, the copy is live at its name with the change's tree, archived, or obstructed
-//!   by a foreign entry, and every foreign entry is where its maker put it (L1, I7).
+//! - `no write lost`: no generation holding bytes loom has not captured is ever removed (I9).
+//! - `settles`: once the process is done, the copy is live at its name with the change's tree, or archived, or
+//!   obstructed only by what the outside world did; every foreign entry is where its maker put it; and every byte
+//!   written into a generation is captured or in a generation the lane names, where a later capture finds it (L1, I7).
 
 mod real_lane;
 mod steps;
@@ -19,12 +21,14 @@ mod world;
 
 use std::collections::BTreeMap;
 
+use loom_vcs_core::lanes::decide::Obstruction;
+use loom_vcs_core::lanes::decide::publish::LOST_BEFORE_LOCK;
 use loom_vcs_core::lanes::lane::PendingKind;
 use stateright::{Model, Property};
 
 pub use self::world::World;
 use self::world::{Content, Lane, LaneState, Op, Process, Step, TORN, WRITTEN};
-use crate::ns::{Entry, Names, Place};
+use crate::ns::{Entry, Names, Num, Place};
 
 /// A guard removed from the protocol, to show the guard is needed: the model must then find a counterexample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,6 +46,8 @@ pub enum Weakening {
     NoNamedBuildRule,
     /// Area cleanup takes any slot for one of loom's builds, without the build log.
     NoBuildLog,
+    /// The pending record is written without checking that the change still resolves to the built tree.
+    NoTargetCheck,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -58,6 +64,7 @@ pub struct PublishModel {
     pub faults: u8,
     pub takes: u8,
     pub plants: u8,
+    pub moves: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -65,15 +72,22 @@ pub enum Action {
     Start,
     Step,
     Kill,
-    PowerCut { kept: usize },
-    WriteHeld,
-    WriteAtName,
+    PowerCut {
+        kept: usize,
+    },
+    /// The writer writes into a generation the lane names, wherever it is.
+    Write(Num),
     TakeName,
-    PlantSlot,
+    /// Another process makes an entry at a slot path: one loom used, or the next one loom will try.
+    Plant(Num),
+    /// Another copy of the change saves an edit into it.
+    MoveChange,
 }
 
-/// A slot number loom never uses, where the outside world plants an entry.
+/// The number of the entry the outside world plants in a slot.
 const PLANTED: u8 = 200;
+/// The tracked file's value after another copy's edit.
+const MOVED: u8 = 7;
 
 impl Model for PublishModel {
     type State = World;
@@ -107,11 +121,13 @@ impl Model for PublishModel {
             process: None,
             queue: vec![op],
             next_number: 2,
-            held: live.map(|(g, _)| g),
             writes_left: 1,
             faults_left: self.faults,
             takes_left: self.takes,
             plants_left: self.plants,
+            moves_left: self.moves,
+            asked: None,
+            bytes_lost: false,
             chained: false,
             foreign_home: BTreeMap::new(),
             foreign_removed: false,
@@ -133,18 +149,22 @@ impl Model for PublishModel {
             actions.extend((0..=w.names.uncommitted()).map(|kept| Action::PowerCut { kept }));
         }
         if w.writes_left > 0 {
-            if w.held.is_some() {
-                actions.push(Action::WriteHeld);
-            }
-            if matches!(w.names.at(Place::Name), Some(Entry::Gen(_))) {
-                actions.push(Action::WriteAtName);
-            }
+            actions.extend(
+                w.named_generations()
+                    .into_iter()
+                    .filter(|g| w.names.place_of(Entry::Gen(*g)).is_some())
+                    .map(Action::Write),
+            );
         }
-        if w.takes_left > 0 && matches!(w.names.at(Place::Name), Some(Entry::Gen(_))) {
+        if w.takes_left > 0 && matches!(w.names.at(Place::Name), Some(Entry::Gen(_) | Entry::Foreign(_))) {
             actions.push(Action::TakeName);
         }
         if w.plants_left > 0 {
-            actions.push(Action::PlantSlot);
+            actions.extend((1..=w.next_number).filter(|n| w.names.at(Place::Slot(*n)).is_none()).map(Action::Plant));
+        }
+        let locked = w.process.as_ref().is_some_and(|p| p.rebuilds >= LOST_BEFORE_LOCK);
+        if w.moves_left > 0 && w.lane.state != LaneState::Archived && !locked {
+            actions.push(Action::MoveChange);
         }
     }
 
@@ -158,20 +178,18 @@ impl Model for PublishModel {
                 w.process = None;
             }
             Action::PowerCut { kept } => power_cut(&mut w, kept),
-            Action::WriteHeld => {
-                let held = w.held.expect("held");
-                write(&mut w, held);
-            }
-            Action::WriteAtName => match w.names.at(Place::Name) {
-                Some(Entry::Gen(g)) => write(&mut w, g),
-                _ => unreachable!("offered only with a generation at the name"),
-            },
+            Action::Write(g) => write(&mut w, g),
             Action::TakeName => take_name(&mut w),
-            Action::PlantSlot => {
+            Action::Plant(n) => {
                 w.plants_left -= 1;
-                w.names.make(Place::Slot(PLANTED), Entry::Foreign(PLANTED));
+                w.names.make(Place::Slot(n), Entry::Foreign(PLANTED));
                 w.names.commit();
-                w.foreign_home.insert(PLANTED, Place::Slot(PLANTED));
+                w.foreign_home.insert(PLANTED, Place::Slot(n));
+            }
+            Action::MoveChange => {
+                w.moves_left -= 1;
+
+                w.lane.tree = steps::carry(w.lane.tree, w.lane.tree, MOVED);
             }
         }
         Some(w)
@@ -181,6 +199,7 @@ impl Model for PublishModel {
         vec![
             Property::always("honest", |_, w: &World| honest(w)),
             Property::always("foreign kept", |_, w: &World| !w.foreign_removed),
+            Property::always("no write lost", |_, w: &World| !w.bytes_lost),
             Property::always("settles", |_, w: &World| !is_done(w) || settled(w)),
             Property::always("no leak", |_, w: &World| !is_done(w) || !leaks(w)),
             Property::always("retired in place", |_, w: &World| !is_done(w) || retired_in_place(w)),
@@ -199,7 +218,8 @@ fn start(w: &mut World) {
         Op::Update => PendingKind::Update,
         Op::Archive => PendingKind::Archive,
     };
-    w.process = Some(Process { op, kind, at: Step::Cleanup, building: 0, finish_with: None });
+    w.process =
+        Some(Process { op, kind, at: Step::Cleanup, building: 0, build_attempts: 0, rebuilds: 0, finish_with: None });
 }
 
 fn power_cut(w: &mut World, kept: usize) {
@@ -218,12 +238,18 @@ fn write(w: &mut World, g: u8) {
     }
 }
 
+/// Another process moves whatever is at the copy's name away, to a place of its own, and puts its own entry there.
 fn take_name(w: &mut World) {
+    let take = w.takes_left;
     w.takes_left -= 1;
-    if w.names.at(Place::Away).is_none() && w.names.rename(Place::Name, Place::Away) {
-        w.names.make(Place::Name, Entry::Foreign(1));
+    let moved = w.names.at(Place::Name);
+    if w.names.rename(Place::Name, Place::Away(take)) {
+        if let Some(Entry::Foreign(n)) = moved {
+            w.foreign_home.insert(n, Place::Away(take));
+        }
+        w.names.make(Place::Name, Entry::Foreign(take));
         w.names.commit();
-        w.foreign_home.insert(1, Place::Name);
+        w.foreign_home.insert(take, Place::Name);
         w.took_name = true;
     }
 }
@@ -243,10 +269,10 @@ fn is_done(w: &World) -> bool {
 
 /// Whether a generation of loom's is left in a slot its lane does not name, so no reclaim would ever free it.
 fn leaks(w: &World) -> bool {
-    let named = w.named_slots(true);
+    let named = w.named_at_slots(true);
     w.names.now().into_iter().any(|(place, entry)| match (place, entry) {
-        (Place::Slot(n), Entry::Gen(_)) => !named.contains(&n),
-        (Place::Name | Place::Away, _) | (_, Entry::Foreign(_)) => false,
+        (Place::Slot(n), Entry::Gen(g)) => !named.get(&n).is_some_and(|gens| gens.contains(&g)),
+        (Place::Name | Place::Away(_), _) | (_, Entry::Foreign(_)) => false,
         (_, Entry::Gen(_)) => true,
     })
 }
@@ -256,20 +282,39 @@ fn retired_in_place(w: &World) -> bool {
     w.lane.retired.iter().all(|(g, r)| w.names.at(Place::Slot(r.slot)) == Some(Entry::Gen(*g)))
 }
 
-/// A process that took the copy's name excuses only what is at the name: an open after it refuses the copy and names
-/// the entry. It never excuses a pending publish, a lane behind its change, or a foreign entry loom moved.
+/// What the outside world did excuses only the obstruction it causes: a taken name, or an entry planted where loom
+/// builds or archives. It never excuses a pending publish left without an obstruction, a lane behind its change, a
+/// foreign entry loom moved, or a written byte no capture will find.
 fn settled(w: &World) -> bool {
-    if w.lane.obstruction.is_some() {
-        return w.took_name && w.foreign_at_home();
+    if !w.foreign_at_home() || !writes_reachable(w) {
+        return false;
     }
-    if w.lane.pending.is_some() || !w.foreign_at_home() {
+    if let Some(obstruction) = w.lane.obstruction {
+        return excused(w, obstruction);
+    }
+    if w.lane.pending.is_some() {
         return false;
     }
     match (w.lane.state, w.lane.live) {
         (LaneState::Active, Some((g, seen))) => {
-            seen == w.lane.tree && (w.took_name || w.names.at(Place::Name) == Some(Entry::Gen(g)))
+            seen == w.asked.unwrap_or(w.lane.tree) && (w.took_name || w.names.at(Place::Name) == Some(Entry::Gen(g)))
         }
         (LaneState::Archived, None) => w.took_name || !matches!(w.names.at(Place::Name), Some(Entry::Gen(_))),
         _ => false,
     }
+}
+
+fn excused(w: &World, obstruction: Obstruction) -> bool {
+    let planted = w.foreign_home.values().any(|home| matches!(home, Place::Slot(_)));
+    match obstruction {
+        Obstruction::ForeignAtName | Obstruction::RootMissing => w.took_name,
+        Obstruction::ForeignInSlot | Obstruction::SlotTaken => planted,
+        _ => false,
+    }
+}
+
+/// Every byte the writer wrote that no capture has read is in a generation the lane names.
+fn writes_reachable(w: &World) -> bool {
+    let named = w.named_generations();
+    w.content.iter().all(|(g, c)| !c.written || named.contains(g))
 }

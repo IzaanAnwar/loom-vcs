@@ -8,25 +8,29 @@ mod ns;
 mod progress;
 #[path = "lane_model/publish/mod.rs"]
 mod publish;
-#[path = "lane_model/reclaim.rs"]
+#[path = "lane_model/reclaim/mod.rs"]
 mod reclaim;
 
 use stateright::{Checker, Model as _};
 
 use self::progress::ProgressModel;
 use self::publish::{PublishModel, Scenario, Weakening};
-use self::reclaim::{Holder, ReclaimModel, Weakening as ReclaimWeakening};
+use self::reclaim::{Holder, Platform, ReclaimModel, Weakening as ReclaimWeakening};
 
 const SCENARIOS: [Scenario; 3] = [Scenario::Create, Scenario::Update, Scenario::Archive];
 /// Kills and power cuts per run. Two cover a cut during the recovery of an earlier cut.
 const FAULTS: u8 = 2;
 
 fn publish(scenario: Scenario, weakening: Weakening) -> impl Checker<PublishModel> {
-    PublishModel { scenario, weakening, faults: FAULTS, takes: 1, plants: 1 }.checker().threads(2).spawn_bfs().join()
+    PublishModel { scenario, weakening, faults: FAULTS, takes: 2, plants: 1, moves: 1 }
+        .checker()
+        .threads(2)
+        .spawn_bfs()
+        .join()
 }
 
-fn reclaim(holder: Holder, weakening: ReclaimWeakening) -> impl Checker<ReclaimModel> {
-    ReclaimModel { holder, weakening, faults: FAULTS }.checker().threads(2).spawn_bfs().join()
+fn reclaim(holder: Holder, platform: Platform, weakening: ReclaimWeakening) -> impl Checker<ReclaimModel> {
+    ReclaimModel { holder, platform, weakening, faults: FAULTS }.checker().threads(2).spawn_bfs().join()
 }
 
 #[test]
@@ -50,6 +54,8 @@ fn each_publish_guard_removed_gives_a_counterexample() {
         (Weakening::NoIdentityCheck, Scenario::Archive, "settles"),
         (Weakening::NoNamedBuildRule, Scenario::Update, "settles"),
         (Weakening::NoBuildLog, Scenario::Update, "foreign kept"),
+        (Weakening::NoTargetCheck, Scenario::Update, "settles"),
+        (Weakening::NoTargetCheck, Scenario::Create, "settles"),
     ];
     for (weakening, scenario, property) in cases {
         let checker = publish(scenario, weakening);
@@ -57,28 +63,41 @@ fn each_publish_guard_removed_gives_a_counterexample() {
     }
 }
 
-/// A process holding descriptors dies with its boot, so its generation is reclaimed after a reboot. A mount made
-/// from the generation's old path survives reboots, so that generation is kept.
+const HOLDERS: [Holder; 3] = [Holder::Descriptors, Holder::Unseen, Holder::Mount];
+const PLATFORMS: [Platform; 2] = [Platform::Boot, Platform::Lease];
+
+/// Processes end with their boot and write leases exclude writers, so a generation only processes held is reclaimed
+/// without losing a byte, on either proof. A mount made from the generation's old path survives reboots, so that
+/// generation is kept, whole, in its slot.
 #[test]
 fn a_retired_generation_is_reclaimed_without_losing_a_byte_and_kept_while_a_mount_exposes_it() {
-    for (holder, reclaimable) in [(Holder::Descriptors, true), (Holder::Mount, false)] {
-        let checker = reclaim(holder, ReclaimWeakening::None);
-        checker.assert_no_discovery("nothing lost");
-        checker.assert_no_discovery("no false deletion");
-        assert_eq!(checker.discovery("reclaimed").is_some(), reclaimable, "{holder:?}");
+    for holder in HOLDERS {
+        for platform in PLATFORMS {
+            let checker = reclaim(holder, platform, ReclaimWeakening::None);
+            checker.assert_properties();
+        }
     }
 }
 
 #[test]
 fn each_reclaim_guard_removed_gives_a_counterexample() {
+    use Platform::{Boot, Lease};
     let cases = [
-        (ReclaimWeakening::NoFinalCapture, Holder::Descriptors, "nothing lost"),
-        (ReclaimWeakening::NoUnlinkingMark, Holder::Descriptors, "no false deletion"),
-        (ReclaimWeakening::NoMountCheck, Holder::Mount, "nothing lost"),
+        (ReclaimWeakening::NoFinalCapture, Holder::Descriptors, Boot, "nothing lost"),
+        (ReclaimWeakening::NoUnlinkingMark, Holder::Descriptors, Boot, "no false deletion"),
+        (ReclaimWeakening::NoMountCheck, Holder::Mount, Boot, "nothing lost"),
+        (ReclaimWeakening::NoRenameFlush, Holder::Descriptors, Boot, "settles"),
+        (ReclaimWeakening::NoRemoveFence, Holder::Descriptors, Boot, "settles"),
+        (ReclaimWeakening::NoExclusion, Holder::Unseen, Lease, "nothing lost"),
+        (ReclaimWeakening::BootOfBuild, Holder::Unseen, Boot, "nothing lost"),
+        (ReclaimWeakening::NoIdentityCheck, Holder::Descriptors, Boot, "foreign kept"),
     ];
-    for (weakening, holder, property) in cases {
-        let checker = reclaim(holder, weakening);
-        assert!(checker.discovery(property).is_some(), "{weakening:?} with {holder:?} kept {property:?}");
+    for (weakening, holder, platform, property) in cases {
+        let checker = reclaim(holder, platform, weakening);
+        assert!(
+            checker.discovery(property).is_some(),
+            "{weakening:?} with {holder:?} on {platform:?} kept {property:?}"
+        );
     }
 }
 

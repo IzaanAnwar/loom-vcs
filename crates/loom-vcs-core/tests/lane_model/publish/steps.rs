@@ -1,9 +1,10 @@
 //! What each step of create, update, archive and recovery does, in the engine's order. Decisions come from the
 //! library's `decide` functions; a weakening removes one guard to show the guard is needed.
 
-use loom_vcs_core::lanes::decide::area::{self, AreaEntry, Disposition, Logged, Named};
+use loom_vcs_core::lanes::decide::area::{self, AreaEntry, Disposition, Logged, Naming};
+use loom_vcs_core::lanes::decide::publish::{self, BUILD_ATTEMPTS};
 use loom_vcs_core::lanes::decide::recovery::{self, Evidence, Recovery};
-use loom_vcs_core::lanes::decide::{Found, publish};
+use loom_vcs_core::lanes::decide::{Found, Obstruction};
 use loom_vcs_core::lanes::ids::GenId;
 use loom_vcs_core::lanes::lane::PendingKind;
 
@@ -74,11 +75,7 @@ fn done(w: &mut World) {
 }
 
 fn cleanup(w: &mut World, weak: Weakening) -> Option<Step> {
-    let ids = |nums: &mut dyn Iterator<Item = Num>| nums.map(|g| GenId(g.into())).collect();
-    let named = Named {
-        slots: ids(&mut w.named_slots(weak != Weakening::NoNamedBuildRule).into_iter()),
-        retired: ids(&mut w.lane.retired.keys().copied()),
-    };
+    let named = w.named_at_slots(weak != Weakening::NoNamedBuildRule);
     for (place, entry) in w.names.now() {
         let Place::Slot(n) = place else { continue };
         let logged = match (w.lane.build_log.contains(&n), entry == Entry::Gen(n)) {
@@ -87,9 +84,15 @@ fn cleanup(w: &mut World, weak: Weakening) -> Option<Step> {
             (true, true) => Logged::SameIdentity,
             (true, false) => Logged::OtherIdentity,
         };
-        match area::disposition(AreaEntry::Slot { generation: GenId(n.into()), logged }, &named) {
+        let naming = match named.get(&n) {
+            None => Naming::Unnamed,
+            Some(gens) if gens.iter().any(|g| entry == Entry::Gen(*g)) => Naming::Named,
+            Some(_) => Naming::NamedOther,
+        };
+        match area::disposition(AreaEntry::Slot { generation: GenId(n.into()), logged }, naming) {
             Disposition::RemoveBuild => {
                 w.foreign_removed |= matches!(entry, Entry::Foreign(_));
+                w.bytes_lost |= w.content.get(&n).is_some_and(|c| c.written);
                 w.names.remove(place);
             }
             Disposition::Foreign => {
@@ -173,6 +176,8 @@ fn ready(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
     Some(Step::Save)
 }
 
+/// Carries the live generation's edits and what was written into retired generations, then decides whether there is
+/// anything to publish.
 fn save(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
     let (g, seen) = w.lane.live.expect("an active lane");
     let read = w.content[&g];
@@ -181,8 +186,10 @@ fn save(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
         w.lane.live = Some((g, read.value));
         w.content.get_mut(&g).expect("read").written = false;
     }
+    capture_retired(w);
     let behind = w.lane.live.is_some_and(|(_, seen)| seen != w.lane.tree);
     if p.op == Op::Update && !behind {
+        w.asked = Some(w.lane.tree);
         return None;
     }
     Some(after(Step::Save, p.kind, weak))
@@ -205,8 +212,15 @@ fn log_build(w: &mut World) -> Option<Step> {
     Some(Step::MakeBuild)
 }
 
+/// Makes the build in its slot. A slot something else took costs one number; after a few, the copy is left as it was.
 fn make_build(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
     if !w.names.make(Place::Slot(p.building), Entry::Gen(p.building)) {
+        let process = w.process.as_mut().expect("running");
+        process.build_attempts += 1;
+        if process.build_attempts == BUILD_ATTEMPTS {
+            w.lane.obstruction = Some(Obstruction::SlotTaken);
+            return None;
+        }
         return Some(Step::LogBuild);
     }
     w.content.insert(p.building, Content { value: w.lane.tree, flushed: false, written: false });
@@ -219,8 +233,21 @@ fn build_fence(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
     Some(after(Step::BuildFence, p.kind, weak))
 }
 
+/// Records the publish, only while the change still has the tree that was built; otherwise the build is removed and
+/// the publish starts over from the change.
 fn write_pending(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
-    let built = (p.building, w.lane.tree);
+    let built = (p.building, w.content.get(&p.building).map_or(w.lane.tree, |c| c.value));
+    let moved = p.kind != PendingKind::Archive && built.1 != w.lane.tree;
+    if moved && weak != Weakening::NoTargetCheck {
+        w.names.remove(Place::Slot(p.building));
+        let process = w.process.as_mut().expect("running");
+        process.rebuilds += 1;
+        process.build_attempts = 0;
+        return Some(if p.op == Op::Create { Step::Ready } else { Step::Save });
+    }
+    if p.kind != PendingKind::Archive {
+        w.asked = Some(w.lane.tree);
+    }
     w.lane.pending = Some(match p.kind {
         PendingKind::Create => Pending { kind: p.kind, next: Some(built), prior: None },
         PendingKind::Update => Pending { kind: p.kind, next: Some(built), prior: w.lane.live },
@@ -269,25 +296,30 @@ fn finish(w: &mut World, p: &Process) -> Option<Step> {
     }
 }
 
-/// Captures the retired generation once more: writes that landed during the publish window go into the change, and
+/// Captures the retired generations once more: writes that landed during the publish window go into the change, and
 /// one more update is chained, at most once.
 fn window_capture(w: &mut World) -> Option<Step> {
+    if capture_retired(w) && !w.chained {
+        w.chained = true;
+        w.queue.insert(1, Op::Update);
+    }
+    None
+}
+
+/// Carries what was written into each retired generation since its last capture. Returns whether any was.
+fn capture_retired(w: &mut World) -> bool {
     let changed: Vec<(Num, RetiredAt, u8)> = w
         .lane
         .retired
         .iter()
         .filter_map(|(g, r)| w.content.get(g).filter(|c| c.value != r.seen).map(|c| (*g, *r, c.value)))
         .collect();
-    for (g, retired, value) in changed {
-        w.lane.tree = carry(w.lane.tree, retired.seen, value);
-        w.lane.retired.insert(g, RetiredAt { seen: value, ..retired });
-        w.content.get_mut(&g).expect("read").written = false;
-        if !w.chained {
-            w.chained = true;
-            w.queue.insert(1, Op::Update);
-        }
+    for (g, retired, value) in &changed {
+        w.lane.tree = carry(w.lane.tree, retired.seen, *value);
+        w.lane.retired.insert(*g, RetiredAt { seen: *value, ..*retired });
+        w.content.get_mut(g).expect("read").written = false;
     }
-    None
+    !changed.is_empty()
 }
 
 fn retire_next(w: &mut World, p: &Process) -> Option<Step> {
