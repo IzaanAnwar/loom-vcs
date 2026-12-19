@@ -24,7 +24,10 @@ use crate::{Error, Result};
 pub use self::area::Found;
 pub use self::close::{CloseTarget, close, close_target};
 pub use self::costs::{Cost, costs};
-pub use self::prune::{ArchiveOutcome, Disposition, GenerationReport, Kept, PruneOptions, PruneReport, prune};
+pub use self::prune::{
+    ArchiveOutcome, Disposition, GenerationReport, Kept, PausedPrune, PruneOptions, PruneReport, PruneStep, Pruning,
+    prune,
+};
 pub use self::run::{Paused, Run, Step};
 
 /// What an operation on a copy did.

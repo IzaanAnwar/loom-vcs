@@ -7,13 +7,15 @@ use loom_vcs_core::lanes::decide::Obstruction;
 use loom_vcs_core::lanes::decide::area::AreaEntry;
 use loom_vcs_core::lanes::decide::prune::{Left, Location, State as PruneState};
 use loom_vcs_core::lanes::engine::{
-    ArchiveOutcome, CloseTarget, Disposition, GenerationReport, Kept, Op, PruneOptions, PruneReport, Step, Why, close,
-    close_target, costs, prune,
+    ArchiveOutcome, CloseTarget, Disposition, GenerationReport, Kept, Op, PausedPrune, PruneOptions, PruneReport,
+    PruneStep, Pruning, Step, Why, close, close_target, costs, prune,
 };
-use loom_vcs_core::lanes::history::History;
-use loom_vcs_core::lanes::ids::CopyId;
-use loom_vcs_core::lanes::lane::Binding;
+use loom_vcs_core::lanes::history::{Edit, History, Published};
+use loom_vcs_core::lanes::ids::{CopyId, GenId};
+use loom_vcs_core::lanes::lane::{Binding, Pending, PendingKind, Retired};
+use loom_vcs_core::lanes::lane_store::LaneRoot;
 use loom_vcs_core::lanes::memory::{Act, During};
+use loom_vcs_core::lanes::trie::NodeStore;
 
 use super::fixture::{Store, run_to};
 
@@ -437,4 +439,124 @@ fn an_abandoned_build_is_backed_up_then_freed_and_never_reaches_the_change() {
     assert_eq!(store.change_file("stray.txt"), None, "never into the change");
     assert_eq!(store.change_file("a.txt").as_deref(), Some("3"));
     store.assert_no_leak(copy);
+}
+
+/// Starts a prune of `copy` and runs it until its next step is `step`.
+fn prune_to(store: &mut Store, copy: CopyId, step: PruneStep) -> PausedPrune {
+    let mut pruning = Pruning::start(&mut store.history, &mut store.backend, copy, PruneOptions::default()).unwrap();
+    while pruning.at().map(|(_, at)| at) != Some(step) {
+        assert!(pruning.step().unwrap(), "the run ended before {step:?}");
+    }
+    pruning.pause()
+}
+
+fn resume(store: &mut Store, paused: PausedPrune) -> Pruning<'_> {
+    Pruning::resume(&mut store.history, &mut store.backend, paused)
+}
+
+/// Publishes the lanes as `edit` leaves them, with nothing carried: a store written by hand.
+fn publish_lanes(store: &mut Store, edit: impl FnOnce(&mut LaneRoot, &mut dyn NodeStore)) {
+    let head = store.history.head().unwrap();
+    let mut lanes = head.lanes;
+    edit(&mut lanes, store.history.nodes_mut());
+    let published = store.history.publish(&head, Edit { lanes, carries: vec![], backups: vec![] }).unwrap();
+    assert!(matches!(published, Published::Done(_)));
+}
+
+/// What a finished prune of the one generation `retired_one` leaves: freed, with what was written saved.
+fn assert_freed_and_saved(store: &mut Store, copy: CopyId) {
+    let report = one(store, copy);
+    assert_eq!(report.disposition, Disposition::Freed, "{report:?}");
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
+    assert_eq!(store.change_file("a.txt").as_deref(), Some("2"));
+    assert!(store.retired(copy).is_empty());
+    store.assert_no_leak(copy);
+}
+
+#[test]
+fn a_prune_dropped_between_any_two_steps_is_finished_by_the_next_run() {
+    let mut seen = vec![];
+    for steps in 0.. {
+        let (mut store, copy, _) = retired_one();
+        let mut pruning =
+            Pruning::start(&mut store.history, &mut store.backend, copy, PruneOptions::default()).unwrap();
+        for _ in 0..steps {
+            pruning.step().unwrap();
+        }
+        let Some((_, at)) = pruning.at() else { break };
+        drop(pruning);
+        seen.push(at);
+        assert_freed_and_saved(&mut store, copy);
+    }
+    use PruneStep::*;
+    assert_eq!(seen, [Look, Move, Fence, Capture, Commit, Remove, RemoveRoot, Clear]);
+}
+
+#[test]
+fn a_prune_stopped_inside_any_step_is_finished_by_the_next_run() {
+    for during in [During::Locate, During::Move, During::Fence, During::Read, During::Walk, During::RemoveRoot] {
+        let (mut store, copy, _) = retired_one();
+        store.outside.during(during, Act::Stop);
+        let stopped = prune(&mut store.history, &mut store.backend, copy, PruneOptions::default());
+        assert!(stopped.is_err(), "stopped during {during:?}");
+        assert_freed_and_saved(&mut store, copy);
+    }
+}
+
+/// A lane operation may capture a retired generation while a prune reads it: the prune's read is older, and carrying
+/// it onto the change would undo that capture.
+#[test]
+fn a_capture_made_during_the_read_is_kept_and_the_next_run_frees_the_generation() {
+    let (mut store, copy, old) = retired_one();
+    let paused = prune_to(&mut store, copy, PruneStep::Commit);
+    store.outside.write(&old, "late.txt", Some(b"later")).unwrap();
+    store.lanes().update(copy).unwrap();
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("later"));
+
+    let report = resume(&mut store, paused).finish().unwrap();
+    assert_eq!(report.generations.len(), 1, "{report:?}");
+    assert_eq!(report.generations[0].disposition, Disposition::Kept(Kept::CapturedMeanwhile));
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("later"), "the newer capture stands");
+    assert_eq!(store.read_generation(&old, "late.txt").as_deref(), Some("later"), "nothing removed");
+
+    let report = run(&mut store, copy, false);
+    assert!(report.generations.iter().all(|g| g.disposition == Disposition::Freed), "{report:?}");
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("later"));
+    assert!(store.retired(copy).is_empty());
+}
+
+#[test]
+fn a_generation_a_pending_publish_names_is_left_to_that_publish() {
+    let by_id = |retired: &Retired| Pending {
+        kind: PendingKind::Update,
+        slot: GenId(retired.slot.0 + 1000),
+        next: None,
+        prior: Some(retired.generation.clone()),
+    };
+    let by_slot =
+        |retired: &Retired| Pending { kind: PendingKind::Archive, slot: retired.slot, next: None, prior: None };
+    for names in [by_id, by_slot] {
+        let (mut store, copy, _) = retired_one();
+        let retired = store.retired(copy).remove(0);
+        let mut lane = store.lane(copy);
+        lane.pending = Some(names(&retired));
+        publish_lanes(&mut store, |lanes, nodes| lanes.put_lane(nodes, &lane).unwrap());
+
+        let report = one(&mut store, copy);
+        assert_eq!(report.disposition, Disposition::Kept(Kept::Pending));
+        assert_eq!(store.retired(copy), [retired], "untouched");
+        assert_eq!(store.change_file("late.txt"), None, "not read");
+    }
+}
+
+/// Only a prune removes a retired record, and the prune lock keeps every other prune out: a record gone under it was
+/// removed by something that is not loom, and the run stops rather than report the generation freed.
+#[test]
+fn a_record_that_vanishes_under_the_prune_lock_is_refused() {
+    let (mut store, copy, _) = retired_one();
+    let paused = prune_to(&mut store, copy, PruneStep::Commit);
+    let generation = store.retired(copy)[0].generation.id;
+    publish_lanes(&mut store, |lanes, nodes| lanes.remove_retired(nodes, copy, generation).unwrap());
+    let err = resume(&mut store, paused).finish().unwrap_err();
+    assert!(matches!(&err, Error::Refused(why) if why.contains("vanished")), "{err}");
 }

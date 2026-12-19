@@ -1,20 +1,21 @@
 //! Pruning a copy's retired generations, only when a person or an agent asks: each generation is moved out of its
 //! slot into the prune area, saved, recorded as `Removing`, cleared of what was saved and has not changed since, and
-//! its root removed. Every step resumes from what the next run finds, in the order the prune model proved
-//! (`tests/lane_model/prune`).
+//! its root removed. Every run resumes from what it finds, by the rows of `decide::prune::next`.
 //!
-//! The copy lock is held only for the guards, the move and the commits. The prune lock is held for the whole run, so
-//! lane operations on the copy go on during the long reads and removals.
+//! A prune is a run of steps, as a lane operation is: it can pause between two steps, letting go of the store while
+//! keeping its locks, and a run dropped between two steps is a process stopped there. The copy lock is held only for
+//! the guards, the move and the commits. The prune lock is held for the whole run, so lane operations on the copy go
+//! on during the long reads and removals.
 
 use super::area::{self, Found};
 use super::transact::{self, Saved};
 use super::{Backup, Why, lane_at};
-use crate::Result;
-use crate::lanes::backend::{CopyBackend, CopyLock, Holders, Moved, PruneCapture, RootRemoval, Size};
+use crate::lanes::backend::{CaptureSet, CopyBackend, CopyLock, Holders, Moved, PruneCapture, RootRemoval, Size};
 use crate::lanes::decide::prune::{self, Capture, Left, Next, State as PruneState};
 use crate::lanes::history::History;
-use crate::lanes::ids::{CopyId, GenId, TreeId};
+use crate::lanes::ids::{CopyId, GenId};
 use crate::lanes::lane::{Binding, Retired};
+use crate::{Error, Result};
 
 /// What one prune run did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +82,11 @@ pub enum Kept {
     },
     /// The change is divergent: its capture is in a backup, and the generation stays until a person picks a commit.
     ChangeDivergent,
+    /// A lane operation captured it during this run's read: nothing was saved or removed, and the next run reads it
+    /// again from what that operation saved.
+    CapturedMeanwhile,
+    /// A publish still pending names it or its slot: the operation that wrote it finishes first.
+    Pending,
 }
 
 /// What a prune may override.
@@ -90,6 +96,27 @@ pub struct PruneOptions {
     pub held: bool,
 }
 
+/// Where a generation's prune stands: the step it runs next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PruneStep {
+    /// Under the copy lock: the record, the guards, where the generation is, and what to do with it.
+    Look,
+    /// The exclusive move into the prune area.
+    Move,
+    /// The slots and the prune area flushed, so a move is durable before anything is recorded on top of it.
+    Fence,
+    /// The long read, without the copy lock.
+    Capture,
+    /// Under the copy lock: the capture saved and the state `Removing`, only while the record is as the read found it.
+    Commit,
+    /// Without the copy lock: only what the capture saved, unchanged since, removed.
+    Remove,
+    /// Under the copy lock: the state `RootRemoving`, then the root removed while empty.
+    RemoveRoot,
+    /// The record removed.
+    Clear,
+}
+
 /// Prunes every retired generation of `copy`.
 pub fn prune(
     history: &mut dyn History,
@@ -97,33 +124,322 @@ pub fn prune(
     copy: CopyId,
     options: PruneOptions,
 ) -> Result<PruneReport> {
-    // A copy's place never changes, so it is the one thing read before the locks.
-    let place = lane_at(history, copy)?.place;
-    let _prune_lock = backend.lock_prune(&place)?;
-    let (found, retired) = {
-        let _lock = backend.lock_copy(&place)?;
-        let found = area::sweep(history, backend, copy)?;
-        (found, history.head()?.lanes.retired(history.nodes(), copy)?)
-    };
-    let mut report = PruneReport { copy, archive: None, found, generations: vec![] };
-    for retired in retired {
-        let run = Run { history: &mut *history, backend: &mut *backend, copy, place: &place, options };
-        report.generations.push(run.generation(retired)?);
-    }
-    Ok(report)
+    Pruning::start(history, backend, copy, options)?.finish()
 }
 
-struct Run<'a> {
+/// A prune run, one step at a time.
+pub struct Pruning<'a> {
     history: &'a mut dyn History,
     backend: &'a mut dyn CopyBackend,
-    copy: CopyId,
-    place: &'a Binding,
-    options: PruneOptions,
+    state: PausedPrune,
 }
 
-impl Run<'_> {
-    fn generation(mut self, retired: Retired) -> Result<GenerationReport> {
-        let mut report = GenerationReport {
+/// A prune between two steps, holding its locks but not the store, so a caller can act on the store and then resume
+/// it, as another process acts between two of loom's steps.
+pub struct PausedPrune {
+    copy: CopyId,
+    place: Binding,
+    options: PruneOptions,
+    _prune_lock: Box<dyn CopyLock>,
+    copy_lock: Option<Box<dyn CopyLock>>,
+    /// Generations not started yet, the next one last.
+    queue: Vec<Retired>,
+    current: Option<InFlight>,
+    report: PruneReport,
+}
+
+/// The generation being pruned.
+struct InFlight {
+    /// The record as the last step under the copy lock read or wrote it.
+    retired: Retired,
+    stage: Stage,
+    report: GenerationReport,
+}
+
+/// The step a generation runs next, with what the steps before it learned.
+enum Stage {
+    Look,
+    Move(Capture),
+    Fence(AfterFence),
+    Capture(Capture),
+    Commit(PruneCapture),
+    Remove(CaptureSet),
+    RemoveRoot,
+    Clear(Disposition),
+}
+
+enum AfterFence {
+    Capture(Capture),
+    Clear(Disposition),
+}
+
+impl Stage {
+    fn step(&self) -> PruneStep {
+        match self {
+            Stage::Look => PruneStep::Look,
+            Stage::Move(_) => PruneStep::Move,
+            Stage::Fence(_) => PruneStep::Fence,
+            Stage::Capture(_) => PruneStep::Capture,
+            Stage::Commit(_) => PruneStep::Commit,
+            Stage::Remove(_) => PruneStep::Remove,
+            Stage::RemoveRoot => PruneStep::RemoveRoot,
+            Stage::Clear(_) => PruneStep::Clear,
+        }
+    }
+}
+
+/// What a step did to its generation.
+enum Done {
+    Next(Stage),
+    Finished(Disposition),
+}
+
+impl<'a> Pruning<'a> {
+    /// Takes the prune lock, sweeps the copy's area under the copy lock, and queues its retired generations.
+    pub fn start(
+        history: &'a mut dyn History,
+        backend: &'a mut dyn CopyBackend,
+        copy: CopyId,
+        options: PruneOptions,
+    ) -> Result<Self> {
+        // A copy's place never changes, so it is the one thing read before the locks.
+        let place = lane_at(history, copy)?.place;
+        let prune_lock = backend.lock_prune(&place)?;
+        let (found, mut queue) = {
+            let _lock = backend.lock_copy(&place)?;
+            let found = area::sweep(history, backend, copy)?;
+            (found, history.head()?.lanes.retired(history.nodes(), copy)?)
+        };
+        queue.reverse();
+        let state = PausedPrune {
+            copy,
+            place,
+            options,
+            _prune_lock: prune_lock,
+            copy_lock: None,
+            queue,
+            current: None,
+            report: PruneReport { copy, archive: None, found, generations: vec![] },
+        };
+        Ok(Self { history, backend, state })
+    }
+
+    /// Continues a paused prune.
+    pub fn resume(history: &'a mut dyn History, backend: &'a mut dyn CopyBackend, paused: PausedPrune) -> Self {
+        Self { history, backend, state: paused }
+    }
+
+    /// Lets go of the store between two steps, keeping the locks.
+    pub fn pause(self) -> PausedPrune {
+        self.state
+    }
+
+    /// The generation and the step the run takes next; `None` once every generation is done.
+    pub fn at(&self) -> Option<(GenId, PruneStep)> {
+        match &self.state.current {
+            Some(flight) => Some((flight.retired.generation.id, flight.stage.step())),
+            None => self.state.queue.last().map(|retired| (retired.generation.id, PruneStep::Look)),
+        }
+    }
+
+    /// Runs the remaining steps and returns what the run did.
+    pub fn finish(mut self) -> Result<PruneReport> {
+        while self.step()? {}
+        Ok(self.state.report)
+    }
+
+    /// Runs one step; `false` once every generation is done.
+    pub fn step(&mut self) -> Result<bool> {
+        let mut flight = match self.state.current.take() {
+            Some(flight) => flight,
+            None => match self.state.queue.pop() {
+                Some(retired) => InFlight::new(retired),
+                None => return Ok(false),
+            },
+        };
+        let stage = std::mem::replace(&mut flight.stage, Stage::Look);
+        match self.run(&mut flight, stage)? {
+            Done::Next(stage) => {
+                flight.stage = stage;
+                self.state.current = Some(flight);
+            }
+            Done::Finished(disposition) => {
+                self.state.copy_lock = None;
+                if let Disposition::Partial { .. } = disposition {
+                    flight.report.left = Some(self.backend.size(&flight.retired.generation)?);
+                }
+                flight.report.disposition = disposition;
+                self.state.report.generations.push(flight.report);
+            }
+        }
+        Ok(true)
+    }
+
+    fn run(&mut self, flight: &mut InFlight, stage: Stage) -> Result<Done> {
+        Ok(match stage {
+            Stage::Look => self.look(flight)?,
+            Stage::Move(mode) => self.move_out(flight, mode)?,
+            Stage::Fence(after) => {
+                self.backend.fence(&self.state.place)?;
+                match after {
+                    AfterFence::Capture(mode) => {
+                        self.state.copy_lock = None;
+                        Done::Next(Stage::Capture(mode))
+                    }
+                    AfterFence::Clear(disposition) => Done::Next(Stage::Clear(disposition)),
+                }
+            }
+            Stage::Capture(mode) => {
+                let (generation, since) = (&flight.retired.generation, &flight.retired.last_capture);
+                Done::Next(Stage::Commit(self.backend.capture_for_prune(
+                    self.history.trees_mut(),
+                    generation,
+                    since,
+                    mode,
+                )?))
+            }
+            Stage::Commit(capture) => self.commit(flight, capture)?,
+            Stage::Remove(set) => {
+                let left = self.backend.remove_captured(&flight.retired.generation, &set)?;
+                if left.is_empty() {
+                    Done::Next(Stage::RemoveRoot)
+                } else {
+                    Done::Finished(Disposition::Partial { left })
+                }
+            }
+            Stage::RemoveRoot => self.remove_root(flight)?,
+            Stage::Clear(disposition) => {
+                let (copy, generation) = (self.state.copy, flight.retired.generation.id);
+                transact::save(self.history, |c| c.lanes.remove_retired(c.nodes, copy, generation))?;
+                Done::Finished(disposition)
+            }
+        })
+    }
+
+    fn look(&mut self, flight: &mut InFlight) -> Result<Done> {
+        self.state.copy_lock = Some(self.backend.lock_copy(&self.state.place)?);
+        flight.retired = self.current(&flight.retired)?;
+        if let Some(kept) = self.not_ours(&flight.retired)? {
+            return Ok(Done::Finished(Disposition::Kept(kept)));
+        }
+        let (location, at) = self.backend.locate(&self.state.place, &flight.retired)?;
+        flight.report.location = at;
+        let next = prune::next(flight.retired.prune, location);
+        if let Next::Move(_) | Next::Capture(_) = next {
+            flight.report.holders = self.backend.holders(&flight.retired.generation)?;
+            if !flight.report.holders.seen.is_empty() && !self.state.options.held {
+                return Ok(Done::Finished(Disposition::Kept(Kept::HeldBy)));
+            }
+            flight.report.size_before = Some(self.backend.size(&flight.retired.generation)?);
+        }
+        // A run cut between its move and its fence left the move in memory only: nothing is recorded on top of it
+        // until the fence.
+        Ok(Done::Next(match next {
+            Next::Move(mode) => Stage::Move(mode),
+            Next::Capture(mode) => Stage::Fence(AfterFence::Capture(mode)),
+            Next::RemoveRoot => Stage::RemoveRoot,
+            Next::Clear => Stage::Fence(AfterFence::Clear(Disposition::Freed)),
+            Next::Missing => Stage::Fence(AfterFence::Clear(Disposition::Missing { state: flight.retired.prune })),
+        }))
+    }
+
+    /// Why the record is not this run's to act on: a pending publish names it or its slot, so the operation that wrote
+    /// it has not finished. The slot itself is this generation's by the store, whose index moves with each record.
+    fn not_ours(&self, retired: &Retired) -> Result<Option<Kept>> {
+        let named = lane_at(self.history, self.state.copy)?.pending.is_some_and(|pending| {
+            pending.slot == retired.slot
+                || [&pending.next, &pending.prior].into_iter().flatten().any(|g| g.id == retired.generation.id)
+        });
+        Ok(named.then_some(Kept::Pending))
+    }
+
+    fn move_out(&mut self, flight: &mut InFlight, mode: Capture) -> Result<Done> {
+        let place = &self.state.place;
+        Ok(match self.backend.move_to_prune(place, &flight.retired)? {
+            Moved::Moved => {
+                flight.report.location = self.backend.locate(place, &flight.retired)?.1;
+                Done::Next(Stage::Fence(AfterFence::Capture(mode)))
+            }
+            Moved::Mismatch { found, at } => Done::Finished(Disposition::Kept(Kept::IdentityMismatch { found, at })),
+            Moved::Gone => Done::Finished(Disposition::Kept(Kept::Moved)),
+            Moved::Unsupported => Done::Finished(Disposition::Kept(Kept::RenameUnsupported)),
+            Moved::Denied { errno } => Done::Finished(Disposition::Kept(Kept::RenameDenied { errno })),
+        })
+    }
+
+    /// Saves the capture into the change, the ignored files into a backup, and the state `Removing`, in one operation,
+    /// only while the record holds the state and the last capture the read started from: a lane operation that
+    /// captured the generation meanwhile saved a newer tree, and carrying this read onto it would undo that save.
+    fn commit(&mut self, flight: &mut InFlight, capture: PruneCapture) -> Result<Done> {
+        self.state.copy_lock = Some(self.backend.lock_copy(&self.state.place)?);
+        let PruneCapture { tree, ignored, set } = capture;
+        let (copy, read_from) = (self.state.copy, &flight.retired);
+        let ((outcome, backups), _) = transact::save_following(self.history, read_from.change.as_ref(), |c| {
+            let now = c
+                .lanes
+                .retired_generation(c.nodes, copy, read_from.generation.id)?
+                .ok_or_else(|| vanished(read_from))?;
+            if now.prune != read_from.prune || now.last_capture != read_from.last_capture {
+                return Ok((Committed::CapturedMeanwhile, vec![]));
+            }
+            let saved = c.keep(&read_from.last_capture, &tree)?;
+            c.backups.extend(ignored.clone().map(|tree| Backup { tree, why: Why::Ignored }));
+            let backups = c.backups.clone();
+            if saved == Saved::Frozen {
+                return Ok((Committed::Divergent, backups));
+            }
+            let removing = Retired { prune: PruneState::Removing, last_capture: tree.clone(), ..now };
+            c.lanes.put_retired(c.nodes, copy, &removing)?;
+            Ok((Committed::Removing(removing), backups))
+        })?;
+        flight.report.backups.extend(backups);
+        Ok(match outcome {
+            Committed::Removing(removing) => {
+                flight.retired = removing;
+                self.state.copy_lock = None;
+                Done::Next(Stage::Remove(set))
+            }
+            Committed::Divergent => Done::Finished(Disposition::Kept(Kept::ChangeDivergent)),
+            Committed::CapturedMeanwhile => Done::Finished(Disposition::Kept(Kept::CapturedMeanwhile)),
+        })
+    }
+
+    fn remove_root(&mut self, flight: &mut InFlight) -> Result<Done> {
+        if self.state.copy_lock.is_none() {
+            self.state.copy_lock = Some(self.backend.lock_copy(&self.state.place)?);
+        }
+        let now = self.current(&flight.retired)?;
+        if now.prune != PruneState::RootRemoving {
+            let root_removing = Retired { prune: PruneState::RootRemoving, ..now };
+            let copy = self.state.copy;
+            transact::save(self.history, |c| c.lanes.put_retired(c.nodes, copy, &root_removing))?;
+            flight.retired = root_removing;
+        }
+        if self.backend.remove_root(&self.state.place, &flight.retired.generation)? == RootRemoval::NotEmpty {
+            return Ok(Done::Finished(Disposition::Partial { left: vec![(String::new(), Left::NotEmpty)] }));
+        }
+        Ok(Done::Next(Stage::Clear(Disposition::Freed)))
+    }
+
+    /// The record as it is now, read under the copy lock.
+    fn current(&self, retired: &Retired) -> Result<Retired> {
+        let head = self.history.head()?;
+        head.lanes
+            .retired_generation(self.history.nodes(), self.state.copy, retired.generation.id)?
+            .ok_or_else(|| vanished(retired))
+    }
+}
+
+/// What a commit did.
+enum Committed {
+    Removing(Retired),
+    Divergent,
+    CapturedMeanwhile,
+}
+
+impl InFlight {
+    fn new(retired: Retired) -> Self {
+        let report = GenerationReport {
             generation: retired.generation.id,
             location: String::new(),
             disposition: Disposition::Freed,
@@ -132,134 +448,12 @@ impl Run<'_> {
             holders: Holders::default(),
             backups: vec![],
         };
-        let lock = self.backend.lock_copy(self.place)?;
-        let Some(retired) = self.current(&retired)? else { return Ok(report) };
-        let retired_generation = retired.generation.clone();
-        let (location, at) = self.backend.locate(self.place, &retired)?;
-        report.location = at;
-        let next = prune::next(retired.prune, location);
-        if matches!(next, Next::Move(_) | Next::Capture(_)) {
-            report.holders = self.backend.holders(&retired.generation)?;
-            if !report.holders.seen.is_empty() && !self.options.held {
-                report.disposition = Disposition::Kept(Kept::HeldBy);
-                return Ok(report);
-            }
-            report.size_before = Some(self.backend.size(&retired.generation)?);
-        }
-        report.disposition = match next {
-            Next::Move(mode) => match self.backend.move_to_prune(self.place, &retired)? {
-                Moved::Moved => {
-                    report.location = self.backend.locate(self.place, &retired)?.1;
-                    self.remove(retired, mode, lock, &mut report)?
-                }
-                Moved::Mismatch { found, at } => Disposition::Kept(Kept::IdentityMismatch { found, at }),
-                Moved::Gone => Disposition::Kept(Kept::Moved),
-                Moved::Unsupported => Disposition::Kept(Kept::RenameUnsupported),
-                Moved::Denied { errno } => Disposition::Kept(Kept::RenameDenied { errno }),
-            },
-            Next::Capture(mode) => self.remove(retired, mode, lock, &mut report)?,
-            Next::RemoveRoot => self.remove_root(&retired, lock)?,
-            Next::Clear => {
-                self.backend.fence(self.place)?;
-                self.clear(&retired)?;
-                Disposition::Freed
-            }
-            Next::Missing => {
-                self.backend.fence(self.place)?;
-                self.clear(&retired)?;
-                Disposition::Missing { state: retired.prune }
-            }
-        };
-        if let Disposition::Partial { .. } = report.disposition {
-            report.left = Some(self.backend.size(&retired_generation)?);
-        }
-        Ok(report)
+        Self { retired, stage: Stage::Look, report }
     }
+}
 
-    /// Saves the generation, records that removal began, removes what was saved, and removes the root. The copy lock
-    /// is let go for the read and for the removals, and taken again for each commit.
-    fn remove(
-        &mut self,
-        retired: Retired,
-        mode: Capture,
-        lock: Box<dyn CopyLock>,
-        report: &mut GenerationReport,
-    ) -> Result<Disposition> {
-        // A run cut between its move and this fence left the move in memory only: nothing is recorded on top of it.
-        self.backend.fence(self.place)?;
-        drop(lock);
-        let generation = &retired.generation;
-        let PruneCapture { tree, ignored, set } =
-            self.backend.capture_for_prune(self.history.trees_mut(), generation, &retired.last_capture, mode)?;
-        let lock = self.backend.lock_copy(self.place)?;
-        let Some(saved) = self.commit_capture(&retired, &tree, ignored, report)? else {
-            return Ok(Disposition::Kept(Kept::ChangeDivergent));
-        };
-        drop(lock);
-        let left = self.backend.remove_captured(generation, &set)?;
-        if !left.is_empty() {
-            return Ok(Disposition::Partial { left });
-        }
-        let lock = self.backend.lock_copy(self.place)?;
-        let Some(saved) = self.current(&saved)? else { return Ok(Disposition::Freed) };
-        let root_removing = Retired { prune: PruneState::RootRemoving, ..saved };
-        self.put(&root_removing)?;
-        self.remove_root(&root_removing, lock)
-    }
-
-    /// Saves the capture into the change, the ignored files into a backup, and the state `Removing`, in one operation.
-    /// `None` when the change is divergent: the capture is kept in a backup and nothing is removed.
-    fn commit_capture(
-        &mut self,
-        retired: &Retired,
-        tree: &TreeId,
-        ignored: Option<TreeId>,
-        report: &mut GenerationReport,
-    ) -> Result<Option<Retired>> {
-        let copy = self.copy;
-        let ((removing, backups), _) = transact::save_following(self.history, retired.change.as_ref(), |c| {
-            let Some(now) = c.lanes.retired_generation(c.nodes, copy, retired.generation.id)? else {
-                return Ok((None, vec![]));
-            };
-            let saved = c.keep(&retired.last_capture, tree)?;
-            c.backups.extend(ignored.clone().map(|tree| Backup { tree, why: Why::Ignored }));
-            let backups = c.backups.clone();
-            if saved == Saved::Frozen {
-                return Ok((None, backups));
-            }
-            let removing = Retired { prune: PruneState::Removing, last_capture: tree.clone(), ..now };
-            c.lanes.put_retired(c.nodes, copy, &removing)?;
-            Ok((Some(removing), backups))
-        })?;
-        report.backups.extend(backups);
-        Ok(removing)
-    }
-
-    fn remove_root(&mut self, retired: &Retired, lock: Box<dyn CopyLock>) -> Result<Disposition> {
-        let outcome = self.backend.remove_root(self.place, &retired.generation)?;
-        if outcome == RootRemoval::NotEmpty {
-            return Ok(Disposition::Partial { left: vec![(String::new(), Left::NotEmpty)] });
-        }
-        self.clear(retired)?;
-        drop(lock);
-        Ok(Disposition::Freed)
-    }
-
-    /// The record as it is now, read under the copy lock; `None` once another run removed it.
-    fn current(&self, retired: &Retired) -> Result<Option<Retired>> {
-        let head = self.history.head()?;
-        head.lanes.retired_generation(self.history.nodes(), self.copy, retired.generation.id)
-    }
-
-    fn put(&mut self, retired: &Retired) -> Result<()> {
-        let copy = self.copy;
-        transact::save(self.history, |c| c.lanes.put_retired(c.nodes, copy, retired))?;
-        Ok(())
-    }
-
-    fn clear(&mut self, retired: &Retired) -> Result<()> {
-        let (copy, generation) = (self.copy, retired.generation.id);
-        transact::save(self.history, |c| c.lanes.remove_retired(c.nodes, copy, generation))?;
-        Ok(())
-    }
+/// Only a prune removes a retired record, and the prune lock keeps every other prune of the copy out, so a record
+/// gone under it means the store was changed by something that is not loom.
+fn vanished(retired: &Retired) -> Error {
+    Error::Refused(format!("the record of retired generation {} vanished under the prune lock", retired.generation.id))
 }

@@ -127,6 +127,11 @@ impl LaneRoot {
             )));
         }
         let (copy_key, key) = (copy.0.to_be_bytes(), generation.0.to_be_bytes());
+        if let Some(before) = self.retired_generation(nodes, copy, generation)?
+            && before.slot != retired.slot
+        {
+            self.slots = set_nested(nodes, self.slots, &copy_key, &before.slot.0.to_be_bytes(), None)?;
+        }
         let value = codec::encode_retired(retired)?;
         self.retired = set_nested(nodes, self.retired, &copy_key, &key, Some(&value))?;
         self.slots = set_nested(nodes, self.slots, &copy_key, &retired.slot.0.to_be_bytes(), Some(&key))?;

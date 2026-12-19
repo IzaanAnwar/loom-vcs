@@ -124,6 +124,24 @@ fn each_slot_holds_at_most_one_retired_generation() {
     assert_eq!(root.retired_in_slot(&nodes, CopyId(1), first.slot).unwrap(), Some(other));
 }
 
+/// A record names its slot, and the index names the record back: a generation that changes slot leaves its old slot
+/// free, so whatever the index answers for a slot is the generation whose record is in it.
+#[test]
+fn a_generation_that_changes_slot_frees_the_old_one() {
+    let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+    let first = retired(1);
+    root.put_retired(&mut nodes, CopyId(1), &first).unwrap();
+    let moved = Retired { slot: GenId(first.slot.0 + 100), ..first.clone() };
+    root.put_retired(&mut nodes, CopyId(1), &moved).unwrap();
+    assert_eq!(root.retired_in_slot(&nodes, CopyId(1), first.slot).unwrap(), None);
+    assert_eq!(root.retired_in_slot(&nodes, CopyId(1), moved.slot).unwrap(), Some(moved));
+
+    let mut other = retired(7);
+    other.slot = first.slot;
+    root.put_retired(&mut nodes, CopyId(1), &other).unwrap();
+    assert_eq!(root.retired_in_slot(&nodes, CopyId(1), first.slot).unwrap(), Some(other));
+}
+
 #[test]
 fn removing_the_last_retired_generation_leaves_no_trace() {
     let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
