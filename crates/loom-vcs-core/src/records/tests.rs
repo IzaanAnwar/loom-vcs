@@ -99,3 +99,14 @@ fn landed_reads_landings_and_reapply_returns_only_the_touched_ones_that_landed()
     let touched = [change(3), change(2), change(5)];
     assert_eq!(store.reapply(&touched).unwrap(), [landing(2, None)]);
 }
+
+#[test]
+fn landed_commits_are_every_sent_and_landed_commit_and_no_published_one() {
+    let mut store = MemoryRecords::default();
+    write(&mut store, &landing(1, None)).unwrap();
+    write(&mut store, &landing(2, Some(change(9)))).unwrap();
+    write(&mut store, &publish(3)).unwrap();
+
+    let expected = [commit(1), commit(2), commit(101), commit(102)].into_iter().collect();
+    assert_eq!(store.landed_commits().unwrap(), expected);
+}
