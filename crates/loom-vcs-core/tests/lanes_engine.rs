@@ -1,10 +1,32 @@
-//! The lane engine over the memory backend and history: what a person and a writer in the copy see through create,
-//! update and archive, interrupted runs, foreign entries, prunes, and a store at scale.
+//! The lane engine over the memory history and each backend: what a person and a writer in the copy see through
+//! create, update and archive, interrupted runs, foreign entries, prunes, and a store at scale. A test that is generic
+//! over the disk runs on the memory backend and on real directories; one that needs a step-by-step hook into the
+//! backend runs on the memory backend only.
+
+/// Runs each named test, generic over the disk, once on the memory backend and once on real directories.
+macro_rules! on_both_backends {
+    ($($test:ident),+ $(,)?) => {
+        mod memory {
+            $(#[test]
+            fn $test() {
+                super::$test::<loom_vcs_core::lanes::memory::Outside>()
+            })+
+        }
+        mod directory {
+            $(#[test]
+            fn $test() {
+                super::$test::<crate::disk::Directory>()
+            })+
+        }
+    };
+}
 
 #[path = "lanes_engine/captures.rs"]
 mod captures;
 #[path = "lanes_engine/contention.rs"]
 mod contention;
+#[path = "lanes_engine/disk.rs"]
+mod disk;
 #[path = "lanes_engine/fixture.rs"]
 mod fixture;
 #[path = "lanes_engine/prune.rs"]
@@ -20,11 +42,11 @@ use loom_vcs_core::lanes::engine::{Behind, Chain, Op, Step, Why};
 use loom_vcs_core::lanes::history::{ChangeTree, History};
 use loom_vcs_core::lanes::lane::LaneState;
 
+use self::disk::Disk;
 use self::fixture::{Store, run_to, text};
 
-#[test]
-fn a_new_copy_shows_its_change_and_an_update_publishes_where_the_change_moved() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_new_copy_shows_its_change_and_an_update_publishes_where_the_change_moved<D: Disk>() {
+    let mut store = Store::<D>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     assert_eq!(store.read(copy, "a.txt").as_deref(), Some("1"));
 
@@ -36,9 +58,8 @@ fn a_new_copy_shows_its_change_and_an_update_publishes_where_the_change_moved() 
     store.assert_no_leak(copy);
 }
 
-#[test]
-fn edits_in_the_copy_reach_the_change_before_the_copy_moves_on() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn edits_in_the_copy_reach_the_change_before_the_copy_moves_on<D: Disk>() {
+    let mut store = Store::<D>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     store.write(copy, "b.txt", "mine");
     store.move_change(&[("a.txt", "2")]);
@@ -49,9 +70,8 @@ fn edits_in_the_copy_reach_the_change_before_the_copy_moves_on() {
     assert_eq!(store.read(copy, "b.txt").as_deref(), Some("mine"));
 }
 
-#[test]
-fn an_update_with_nothing_new_publishes_nothing() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn an_update_with_nothing_new_publishes_nothing<D: Disk>() {
+    let mut store = Store::<D>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let live = store.lane(copy).live;
 
@@ -60,10 +80,9 @@ fn an_update_with_nothing_new_publishes_nothing() {
     assert_eq!(store.lane(copy).live, live);
 }
 
-#[test]
-fn untracked_and_ignored_files_move_to_the_new_generation() {
-    let mut store = Store::with(&[("a.txt", "1")]);
-    store.backend.ignore("target/");
+fn untracked_and_ignored_files_move_to_the_new_generation<D: Disk>() {
+    let mut store = Store::<D>::with(&[("a.txt", "1")]);
+    store.ignore("target/");
     let copy = store.create("main");
     store.write(copy, "target/out", "built");
     store.move_change(&[("a.txt", "2")]);
@@ -73,9 +92,8 @@ fn untracked_and_ignored_files_move_to_the_new_generation() {
     assert_eq!(store.change_file("target/out"), None, "ignored files never enter the change");
 }
 
-#[test]
-fn a_write_through_the_old_generation_during_the_publish_is_carried_and_published() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_write_through_the_old_generation_during_the_publish_is_carried_and_published<D: Disk>() {
+    let mut store = Store::<D>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let old = store.lane(copy).live.unwrap().binding;
     store.move_change(&[("a.txt", "2")]);
@@ -95,9 +113,8 @@ fn a_write_through_the_old_generation_during_the_publish_is_carried_and_publishe
 
 /// Late writes land again during the update that publishes the first ones: one chain per operation, so the second
 /// batch is in the change and the report says the copy is behind it.
-#[test]
-fn late_writes_during_the_chained_update_are_carried_and_reported_as_behind() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn late_writes_during_the_chained_update_are_carried_and_reported_as_behind<D: Disk>() {
+    let mut store = Store::<D>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let first = store.lane(copy).live.unwrap().binding;
     store.move_change(&[("a.txt", "2")]);
@@ -121,9 +138,8 @@ fn late_writes_during_the_chained_update_are_carried_and_reported_as_behind() {
 }
 
 /// The update that would publish late writes stops: the report says so, and the writes are in the change.
-#[test]
-fn a_chained_update_that_stops_is_reported() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_chained_update_that_stops_is_reported<D: Disk>() {
+    let mut store = Store::<D>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let place = store.lane(copy).place;
     let first = store.lane(copy).live.unwrap().binding;
@@ -143,9 +159,8 @@ fn a_chained_update_that_stops_is_reported() {
 }
 
 /// A stopped copy says where it stands: an update helps when the change moved, and none helps when it is gone.
-#[test]
-fn a_stopped_copy_reports_how_far_behind_its_change_it_is() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_stopped_copy_reports_how_far_behind_its_change_it_is<D: Disk>() {
+    let mut store = Store::<D>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let place = store.lane(copy).place;
     store.outside.take_name(&place, &[("theirs.txt", b"theirs")]).unwrap();
@@ -154,7 +169,7 @@ fn a_stopped_copy_reports_how_far_behind_its_change_it_is() {
     assert_eq!(report.obstruction, Some(Obstruction::ForeignAtName));
     assert!(matches!(report.behind, Some(Behind::Behind { .. })), "{report:?}");
 
-    let mut store = Store::with(&[("a.txt", "1")]);
+    let mut store = Store::<D>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let change = store.change.clone();
     store.history.set_change(&change, ChangeTree::Gone);
@@ -170,9 +185,8 @@ fn a_stopped_copy_reports_how_far_behind_its_change_it_is() {
     assert_eq!(store.lanes().archive(copy).unwrap().behind, None, "an archived copy stands nowhere");
 }
 
-#[test]
-fn archiving_frees_the_name_for_a_new_copy_and_names_are_unique_by_their_folded_form() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn archiving_frees_the_name_for_a_new_copy_and_names_are_unique_by_their_folded_form<D: Disk>() {
+    let mut store = Store::<D>::with(&[("a.txt", "1")]);
     let copy = store.create("Main");
     let change = store.change.clone();
     let taken = store.lanes().create("MAIN", &change).unwrap_err();
@@ -189,9 +203,8 @@ fn archiving_frees_the_name_for_a_new_copy_and_names_are_unique_by_their_folded_
     assert_eq!(store.read(again, "notes.txt").as_deref(), Some("kept"));
 }
 
-#[test]
-fn a_divergent_change_stops_the_copy_and_its_edits_are_kept_whole() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_divergent_change_stops_the_copy_and_its_edits_are_kept_whole<D: Disk>() {
+    let mut store = Store::<D>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     store.write(copy, "mine.txt", "edit");
     let change = store.change.clone();
@@ -205,9 +218,8 @@ fn a_divergent_change_stops_the_copy_and_its_edits_are_kept_whole() {
     assert!(kept, "no commit could take the edits, so a backup holds them");
 }
 
-#[test]
-fn a_copy_whose_change_was_abandoned_can_still_be_archived() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_copy_whose_change_was_abandoned_can_still_be_archived<D: Disk>() {
+    let mut store = Store::<D>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let change = store.change.clone();
     store.history.set_change(&change, ChangeTree::Gone);
@@ -219,10 +231,9 @@ fn a_copy_whose_change_was_abandoned_can_still_be_archived() {
     assert_eq!(store.lane(copy).state, LaneState::Archived);
 }
 
-#[test]
-fn a_save_takes_the_publisher_lock_after_three_lost_compares_so_busy_writers_cannot_starve_it() {
+fn a_save_takes_the_publisher_lock_after_three_lost_compares_so_busy_writers_cannot_starve_it<D: Disk>() {
     for (others, longest) in [(2, 2), (50, 3)] {
-        let mut store = Store::with(&[("a.txt", "1")]);
+        let mut store = Store::<D>::with(&[("a.txt", "1")]);
         let copy = store.create("main");
         store.move_change(&[("a.txt", "2")]);
         store.history.interfere(others);
@@ -232,3 +243,18 @@ fn a_save_takes_the_publisher_lock_after_three_lost_compares_so_busy_writers_can
         assert_eq!(store.read(copy, "a.txt").as_deref(), Some("2"));
     }
 }
+
+on_both_backends!(
+    a_new_copy_shows_its_change_and_an_update_publishes_where_the_change_moved,
+    edits_in_the_copy_reach_the_change_before_the_copy_moves_on,
+    an_update_with_nothing_new_publishes_nothing,
+    untracked_and_ignored_files_move_to_the_new_generation,
+    a_write_through_the_old_generation_during_the_publish_is_carried_and_published,
+    late_writes_during_the_chained_update_are_carried_and_reported_as_behind,
+    a_chained_update_that_stops_is_reported,
+    a_stopped_copy_reports_how_far_behind_its_change_it_is,
+    archiving_frees_the_name_for_a_new_copy_and_names_are_unique_by_their_folded_form,
+    a_divergent_change_stops_the_copy_and_its_edits_are_kept_whole,
+    a_copy_whose_change_was_abandoned_can_still_be_archived,
+    a_save_takes_the_publisher_lock_after_three_lost_compares_so_busy_writers_cannot_starve_it,
+);

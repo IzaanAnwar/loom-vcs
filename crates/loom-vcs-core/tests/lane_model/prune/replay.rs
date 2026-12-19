@@ -18,7 +18,7 @@ use loom_vcs_core::lanes::engine::{
 use loom_vcs_core::lanes::history::History;
 use loom_vcs_core::lanes::ids::{CopyId, GenId, TreeId};
 use loom_vcs_core::lanes::lane::Binding;
-use loom_vcs_core::lanes::memory::{Act, During};
+use loom_vcs_core::lanes::memory::{Act, During, Outside};
 
 use super::fs::{Bytes, Kind, Name};
 use super::{
@@ -88,7 +88,7 @@ impl Replay {
     /// A retired generation whose files were written since its last capture: the model's first state.
     fn new(scenario: Scenario) -> Self {
         let (saved, unsaved) = (bytes((0, 0)), bytes((1, 1)));
-        let mut store = Store::with(&[("a", &saved), ("d/c", &saved)]);
+        let mut store = Store::<Outside>::with(&[("a", &saved), ("d/c", &saved)]);
         store.backend.ignore("i");
         store.backend.cache("k");
         let copy = store.create("copy");

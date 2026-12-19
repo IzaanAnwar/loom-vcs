@@ -16,7 +16,7 @@ use loom_vcs_core::lanes::engine::{Op as EngineOp, Paused, Step as EngineStep};
 use loom_vcs_core::lanes::history::{FileBytes, History};
 use loom_vcs_core::lanes::ids::{CopyId, GenId};
 use loom_vcs_core::lanes::lane::{self, Binding, Gen, Lane as EngineLane, PendingKind};
-use loom_vcs_core::lanes::memory::{Act, AreaView, During};
+use loom_vcs_core::lanes::memory::{Act, AreaView, During, Outside};
 
 use super::world::{CONFLICT, LaneState, Op, Process, Step, World};
 use super::{Action, Scenario};
@@ -83,7 +83,7 @@ struct Replay {
 
 impl Replay {
     fn new(scenario: Scenario) -> Self {
-        let mut store = Store::with(&[(FILE, "0")]);
+        let mut store = Store::<Outside>::with(&[(FILE, "0")]);
         let change = store.change.clone();
         let copy = match scenario {
             Scenario::Create => store.lanes().reserve("copy", &change).unwrap(),

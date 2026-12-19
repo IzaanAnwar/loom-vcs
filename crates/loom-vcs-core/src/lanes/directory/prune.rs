@@ -1,0 +1,334 @@
+//! Pruning a retired generation: moved from its slot into the prune area under a fresh name, read through the
+//! descriptor that names it, and then only what that read saved, unchanged since, removed bottom up.
+//!
+//! A file joins what may be removed only by the identity of the descriptor its bytes were read through, and is removed
+//! only while its ctime is the one recorded then. There is no unlink by descriptor, so the last check and the unlink are
+//! two calls: a file another process of the same user puts at that name in between is the one residue, stated in the
+//! command's help. Loom never changes a mode or a flag to force a removal.
+
+use std::ffi::CStr;
+use std::io::{self, Read as _};
+use std::os::unix::fs::MetadataExt;
+use std::sync::Arc;
+
+use super::DirectoryBackend;
+use super::area;
+use super::binding::Entry;
+use super::holders::holders_of;
+use super::identity::Identity;
+use super::ignores::{Caches, NoIgnores};
+use super::sys::{self, Dir, Kind, Stat, Time};
+use super::walk::{Class, Rules, Tracked, join, walk_all};
+use crate::lanes::backend::{Bytes, Capture, CaptureSet, Holders, Measure, Moved, PruneCapture, RootRemoval, Size};
+use crate::lanes::decide::prune::{self, Captured, Left, Location, Met};
+use crate::lanes::history::{File, FileKind, Trees};
+use crate::lanes::ids::TreeId;
+use crate::lanes::lane::{Binding, Gen, Retired};
+use crate::{Error, Result};
+
+/// How far apart two timestamps must be to tell a write from a read on every file system loom holds copies on.
+const GRANULE: i128 = 1_000_000_000;
+
+impl DirectoryBackend {
+    pub(super) fn locate_retired(&mut self, place: &Binding, retired: &Retired) -> Result<(Location, String)> {
+        let copy = self.copy(place)?;
+        let identity = super::binding::identity_of(&retired.generation.binding)?;
+        let Some(at) = copy.area.path_of(&identity, Some(retired.slot))? else {
+            return Ok((Location::Nowhere, String::new()));
+        };
+        if at.starts_with("slots/") {
+            return Ok((Location::Slot, at));
+        }
+        let (dir, name) = copy.area.at(&at)?;
+        let empty = dir.open_at(&name).and_then(|d| d.names()).map(|names| names.is_empty()).unwrap_or(false);
+        Ok((Location::Prune { empty }, at))
+    }
+
+    pub(super) fn move_retired(&mut self, place: &Binding, retired: &Retired) -> Result<Moved> {
+        let copy = self.copy(place)?;
+        let identity = super::binding::identity_of(&retired.generation.binding)?;
+        let (slots, slot) = copy.slot(retired.slot);
+        let fresh = sys::cstring(area::random_hex()?.as_bytes())?;
+        match slots.rename_no_replace(&slot, &copy.area.prune, &fresh) {
+            Ok(()) => {}
+            Err(e) if sys::is_missing(&e) => return Ok(Moved::Gone),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EXDEV | libc::EINVAL | libc::ENOTSUP)) => {
+                return Ok(Moved::Unsupported);
+            }
+            Err(e) => match e.raw_os_error() {
+                Some(errno @ (libc::EACCES | libc::EPERM | libc::EBUSY)) => return Ok(Moved::Denied { errno }),
+                _ => return Err(Error::io(format!("move slot {}", retired.slot))(e)),
+            },
+        }
+        let moved = Identity::of(copy.area.id, &copy.area.prune, &fresh)?;
+        if moved == Some(identity) {
+            return Ok(Moved::Moved);
+        }
+        let at = format!("prune/{}", fresh.to_string_lossy());
+        let found = match moved {
+            Some(found) => Entry::Foreign { identity: found, at: at.clone() }.binding(),
+            None => return Ok(Moved::Gone),
+        };
+        match copy.area.prune.rename_no_replace(&fresh, slots, &slot) {
+            Ok(()) => Ok(Moved::Mismatch { found, at: None }),
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(Moved::Mismatch { found, at: Some(at) }),
+            Err(e) => Err(Error::io(format!("put slot {} back", retired.slot))(e)),
+        }
+    }
+
+    pub(super) fn fence_area(&mut self, place: &Binding) -> Result<()> {
+        let copy = self.copy(place)?;
+        let io = |e| Error::io("flush the slots and the prune area")(e);
+        copy.area.slots.sync().map_err(io)?;
+        copy.area.prune.sync().map_err(io)?;
+        sys::fence(&copy.area.prune).map_err(io)
+    }
+
+    pub(super) fn generation_holders(&mut self, generation: &Gen) -> Result<Holders> {
+        let identity = super::binding::identity_of(&generation.binding)?;
+        Ok(match self.copy_of(&identity)?.path_of(&identity)? {
+            Some(path) => holders_of(path),
+            None => Holders { seen: vec![], complete: true },
+        })
+    }
+
+    /// Reads the generation through the descriptor that names it. Each regular file is opened once, read whole, and
+    /// joins the set only as `prune::admit` judges the read; its bytes go into the change, or into the backup when it
+    /// is ignored, from that same read. A declared cache's entries are listed and never read.
+    pub(super) fn capture_retired(
+        &mut self,
+        trees: &mut dyn Trees,
+        generation: &Gen,
+        since: &TreeId,
+        mode: Capture,
+    ) -> Result<PruneCapture> {
+        let Some((_, root)) = self.open_generation(&generation.binding)? else {
+            return Ok(PruneCapture { tree: since.clone(), ignored: None, set: CaptureSet::default() });
+        };
+        let tracked = Tracked::of(trees, since)?;
+        let rules = Rules { ignores: self.settings.ignores.clone(), caches: &self.settings.caches, tracked: &tracked };
+        let now = (self.settings.now)();
+        let mut set = CaptureSet::default();
+        let mut edits: Vec<(String, Option<File>)> = vec![];
+        let mut backed_up: Vec<(String, Option<File>)> = vec![];
+        let mut seen = std::collections::HashSet::new();
+        let listing = walk_all(&root, &rules, &mut |dir, name, listed| {
+            let in_cache = listed.class == Class::Cache;
+            let to_change = matches!(listed.class, Class::Tracked | Class::Untracked);
+            if to_change {
+                seen.insert(listed.path.clone());
+            }
+            // The change takes only what differs from the last capture; a backup takes every ignored file.
+            let mut save = |file: File| -> Result<()> {
+                if !to_change {
+                    backed_up.push((listed.path.clone(), Some(file)));
+                } else if trees.file(since, &listed.path)?.as_ref() != Some(&file) {
+                    edits.push((listed.path.clone(), Some(file)));
+                }
+                Ok(())
+            };
+            let Some(birth) = dir.birth_at(name).ok().flatten() else {
+                set.left.push((listed.path.clone(), Left::Unreadable));
+                return Ok(());
+            };
+            let key = key(listed.stat.ino, birth);
+            let captured = match listed.stat.kind {
+                Kind::File if !in_cache => {
+                    let (captured, file) = read_admitted(dir, name, &listed.stat, now);
+                    if let (Captured::Saved { .. }, Some(file)) = (captured, file) {
+                        save(file)?;
+                    }
+                    captured
+                }
+                Kind::Symlink if !in_cache => match dir.read_link_at(name) {
+                    Ok(target) => {
+                        save(File { kind: FileKind::Symlink, bytes: target.into() })?;
+                        Captured::Saved { ctime: listed.stat.ctime.nanos() }
+                    }
+                    Err(_) => Captured::Left(Left::Unreadable),
+                },
+                _ => Captured::Saved { ctime: listed.stat.ctime.nanos() },
+            };
+            if let Captured::Left(why) = captured {
+                set.left.push((listed.path.clone(), why));
+            }
+            set.entries.insert(key, captured);
+            Ok(())
+        })?;
+        if mode == Capture::Whole {
+            for path in tracked.files.keys() {
+                if !seen.contains(path) && !listing.is_unknown(path) {
+                    edits.push((path.clone(), None));
+                }
+            }
+        }
+        let ignored = match backed_up.is_empty() {
+            true => None,
+            false => {
+                let empty = trees.empty_tree()?;
+                Some(trees.edit(&empty, &backed_up)?)
+            }
+        };
+        Ok(PruneCapture { tree: trees.edit(since, &edits)?, ignored, set })
+    }
+
+    pub(super) fn remove_saved(&mut self, generation: &Gen, set: &CaptureSet) -> Result<Vec<(String, Left)>> {
+        let Some((_, root)) = self.open_generation(&generation.binding)? else { return Ok(vec![]) };
+        sys::raise_descriptor_limit();
+        let dev = root.stat().map_err(Error::io("stat a generation's root"))?.dev;
+        let mut left = vec![];
+        remove_under(&root, "", dev, set, &mut left)?;
+        Ok(left)
+    }
+
+    pub(super) fn remove_retired_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval> {
+        let copy = self.copy(place)?;
+        let identity = super::binding::identity_of(&generation.binding)?;
+        let Some(at) = copy.area.path_of(&identity, None)? else { return Ok(RootRemoval::Gone) };
+        let (dir, name) = copy.area.at(&at)?;
+        if !at.starts_with("prune/") || Identity::of(copy.area.id, dir, &name)? != Some(identity) {
+            return Ok(RootRemoval::Gone);
+        }
+        match dir.rmdir_at(&name) {
+            Ok(()) => {}
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) => {
+                return Ok(RootRemoval::NotEmpty);
+            }
+            Err(e) if sys::is_missing(&e) => return Ok(RootRemoval::Gone),
+            Err(e) => return Err(Error::io(format!("remove {at}"))(e)),
+        }
+        let io = |e| Error::io("flush the prune area")(e);
+        copy.area.prune.sync().map_err(io)?;
+        sys::fence(&copy.area.prune).map_err(io)?;
+        Ok(RootRemoval::Removed)
+    }
+
+    /// Every block the generation holds, shared with clones or not, and how many of its files have other names.
+    pub(super) fn generation_size(&mut self, generation: &Gen) -> Result<Size> {
+        let empty = Size { bytes: Bytes { n: 0, how: Measure::Allocated }, shared_names: 0 };
+        let Some((_, root)) = self.open_generation(&generation.binding)? else { return Ok(empty) };
+        let (tracked, caches) = (Tracked::default(), Caches::default());
+        let rules = Rules { ignores: Arc::new(NoIgnores), caches: &caches, tracked: &tracked };
+        let mut size = empty;
+        walk_all(&root, &rules, &mut |_, _, listed| {
+            size.bytes.n += listed.stat.blocks * 512;
+            if listed.stat.kind != Kind::Dir && listed.stat.nlink > 1 {
+                size.shared_names += 1;
+            }
+            Ok(())
+        })?;
+        Ok(size)
+    }
+}
+
+/// An entry's key in a capture set: its inode number and birth time, which name one file for its whole life.
+fn key(ino: u64, birth: Time) -> Box<[u8]> {
+    let mut key = ino.to_be_bytes().to_vec();
+    key.extend(birth.sec.to_be_bytes());
+    key.extend(birth.nsec.to_be_bytes());
+    key.into()
+}
+
+/// One regular file's read, as `prune::admit` judges it: the stat the walk listed, the descriptor's stat after opening
+/// and after reading it whole, and when the read started.
+fn read_admitted(dir: &Dir, name: &CStr, listed: &Stat, now: i128) -> (Captured, Option<File>) {
+    let attempt = || -> io::Result<(Captured, Option<File>)> {
+        let mut file = dir.open_file_at(name)?;
+        let opened = file.metadata()?;
+        let mut bytes = Vec::with_capacity(opened.len() as usize);
+        file.read_to_end(&mut bytes)?;
+        let after = file.metadata()?;
+        let stat = |m: &std::fs::Metadata| prune::Stat {
+            identity: m.ino(),
+            size: m.size(),
+            mtime: Time { sec: m.mtime(), nsec: m.mtime_nsec() }.nanos(),
+            ctime: Time { sec: m.ctime(), nsec: m.ctime_nsec() }.nanos(),
+        };
+        let before = prune::Stat {
+            identity: listed.ino,
+            size: listed.size,
+            mtime: listed.mtime.nanos(),
+            ctime: listed.ctime.nanos(),
+        };
+        let read = prune::Read { before, opened: stat(&opened), after: stat(&after), started: now, granule: GRANULE };
+        let captured = prune::admit(&read);
+        let kind = if after.mode() & 0o111 != 0 { FileKind::Executable } else { FileKind::Normal };
+        Ok((captured, Some(File { kind, bytes: bytes.into() })))
+    };
+    attempt().unwrap_or((Captured::Left(Left::Unreadable), None))
+}
+
+/// Removes, bottom up, what the set saved and has not changed since, never through a link or into another mount.
+fn remove_under(dir: &Dir, rel: &str, dev: u64, set: &CaptureSet, left: &mut Vec<(String, Left)>) -> Result<()> {
+    let names = match dir.names() {
+        Ok(names) => names,
+        Err(e) => {
+            left.push((rel.to_string(), left_by(&e)));
+            return Ok(());
+        }
+    };
+    for name in names {
+        let path = join(rel, &name);
+        let stat = match dir.stat_at(&name) {
+            Ok(Some(stat)) => stat,
+            Ok(None) => continue,
+            Err(e) => {
+                left.push((path, left_by(&e)));
+                continue;
+            }
+        };
+        let captured = match dir.birth_at(&name) {
+            Ok(Some(birth)) => set.entries.get(&key(stat.ino, birth)).copied(),
+            Ok(None) => None,
+            Err(e) if sys::is_missing(&e) => continue,
+            Err(e) => {
+                left.push((path, left_by(&e)));
+                continue;
+            }
+        };
+        let met = Met { directory: stat.kind == Kind::Dir, same_mount: stat.dev == dev, ctime: stat.ctime.nanos() };
+        if let Err(why) = prune::may_remove(met, captured) {
+            left.push((path, why));
+            continue;
+        }
+        let removed = if stat.kind == Kind::Dir {
+            let child = match dir.open_at(&name) {
+                Ok(child) => child,
+                Err(e) if sys::is_missing(&e) => continue,
+                Err(e) => {
+                    left.push((path, left_by(&e)));
+                    continue;
+                }
+            };
+            if child.stat().map_err(Error::io(&path))?.ino != stat.ino {
+                left.push((path, Left::SwappedBeforeOpen));
+                continue;
+            }
+            let before = left.len();
+            remove_under(&child, &path, dev, set, left)?;
+            if left.len() > before {
+                continue;
+            }
+            dir.rmdir_at(&name)
+        } else {
+            dir.unlink_at(&name)
+        };
+        match removed {
+            Ok(()) => {}
+            Err(e) if sys::is_missing(&e) => {}
+            Err(e) => left.push((path, left_by(&e))),
+        }
+    }
+    Ok(())
+}
+
+/// Why a removal left an entry, from the error it met.
+fn left_by(e: &io::Error) -> Left {
+    match e.raw_os_error() {
+        Some(libc::ENOTEMPTY | libc::EEXIST) => Left::NotEmpty,
+        Some(errno @ (libc::EACCES | libc::EPERM)) => Left::Denied { errno },
+        Some(libc::EBUSY) => Left::Busy,
+        Some(libc::EMFILE | libc::ENFILE) => Left::DescriptorLimit,
+        _ => Left::Unreadable,
+    }
+}

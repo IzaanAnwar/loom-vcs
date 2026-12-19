@@ -2,6 +2,9 @@
 //! kills, power cuts and the outside world. The full protocol must hold every property; each weakened protocol, with
 //! one guard removed, must break one, which shows the guard is needed.
 
+#[path = "lanes_engine/disk.rs"]
+#[allow(dead_code)]
+mod disk;
 #[path = "lane_model/divergence.rs"]
 mod divergence;
 #[path = "lanes_engine/fixture.rs"]

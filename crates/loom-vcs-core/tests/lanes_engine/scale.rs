@@ -8,8 +8,9 @@
 use loom_vcs_core::lanes::engine::{Disposition, PruneOptions, prune};
 use loom_vcs_core::lanes::history::{ChangeTree, File, History};
 use loom_vcs_core::lanes::ids::{ChangeId, GenId};
-use loom_vcs_core::lanes::memory::{Costs, tree_from};
+use loom_vcs_core::lanes::memory::{Costs, Outside, tree_from};
 
+use super::disk::Disk;
 use super::fixture::Store;
 
 /// What one update of one copy may write: a few paths through the lane tries and a few tree edits.
@@ -32,7 +33,7 @@ const PLANTED_FROM: u64 = 1 << 40;
 
 /// What one update of one copy costs in a store of `population`, and the backend's visits.
 fn cost_of_one_update(population: &Population) -> (Costs, u64) {
-    let mut store = Store::with(&[]);
+    let mut store = Store::<Outside>::with(&[]);
     let file = |n: usize| (format!("src/{:03}/{n}.rs", n % 997), File::normal(&b"fn main() {}"[..]));
     let base = tree_from(store.history.nodes_mut(), (0..population.files).map(file).collect()).unwrap();
     let change = store.change.clone();
@@ -106,9 +107,8 @@ fn an_update_costs_the_same_in_a_store_a_thousand_times_larger() {
     assert!(large.new_bytes <= UPDATE_BYTES, "{} new bytes", large.new_bytes);
 }
 
-#[test]
-fn a_file_larger_than_a_lane_field_is_captured_published_and_read_back() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_file_larger_than_a_lane_field_is_captured_published_and_read_back<D: Disk>() {
+    let mut store = Store::<D>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let large = "x".repeat(LARGE_FILE);
     store.write(copy, "large.bin", &large);
@@ -120,3 +120,5 @@ fn a_file_larger_than_a_lane_field_is_captured_published_and_read_back() {
     assert_eq!(store.read(copy, "large.bin").as_deref(), Some(large.as_str()));
     assert_eq!(store.read(copy, "a.txt").as_deref(), Some("2"));
 }
+
+on_both_backends!(a_file_larger_than_a_lane_field_is_captured_published_and_read_back,);
