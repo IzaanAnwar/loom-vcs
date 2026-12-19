@@ -11,7 +11,8 @@ use futures::StreamExt as _;
 use jj_lib::backend::{CopyId, MergedTreeValue, MergedTreeValueExt as _, TreeValue};
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::conflicts::{
-    MaterializedFileConflictValue, MaterializedTreeValue, materialize_tree_value, parse_conflict, update_from_content,
+    MIN_CONFLICT_MARKER_LEN, MaterializedFileConflictValue, MaterializedTreeValue, materialize_tree_value,
+    parse_conflict, update_from_content,
 };
 use jj_lib::matchers::EverythingMatcher;
 use jj_lib::merge::Merge;
@@ -81,7 +82,9 @@ pub(super) fn stage_part(stage: &Path, part: &str) -> Result<PathBuf> {
 /// Makes a complete stage durable, before anything says that files are moved from it.
 pub(super) fn sync_stage(stage: &Path) -> Result<()> {
     durable::sync_tree(stage)?;
-    stage.parent().map_or(Ok(()), durable::sync_dir)
+    stage.parent().map_or(Ok(()), durable::sync_dir)?;
+    // The record that follows is written on the store's disk, and a barrier there does not reach the copy's.
+    durable::barrier(stage)
 }
 
 /// Removes a stage nobody needs any more.
@@ -160,6 +163,13 @@ fn live(root: &Path, path: &RepoPath) -> Result<PathBuf> {
     path.to_fs_path(root).ctx("a path on disk")
 }
 
+/// The conflict with every term that is not a file as an absent one, if such terms cancel each other, so that it
+/// stands for the same. jj, given a side typed into it, can then no longer put a file in a link's place.
+pub(super) fn files_only(conflict: &MergedTreeValue) -> Option<MergedTreeValue> {
+    conflict.to_file_id_merge()?;
+    Some(conflict.map(|term| term.clone().filter(|value| matches!(value, TreeValue::File { .. }))))
+}
+
 /// What the working copy at `root` has at `path`, read against what may be there: markers are the conflict
 /// `expected` is, as far as nobody resolved it, and a submodule's files are its own.
 pub(super) fn on_disk(
@@ -190,7 +200,8 @@ pub(super) fn on_disk(
     let mut id = None;
     if !expected.is_resolved() {
         let labels = ConflictLabels::unlabeled();
-        let conflict = block_on(materialize_tree_value(store, path, expected.clone(), &labels));
+        let files = files_only(expected).unwrap_or_else(|| expected.clone());
+        let conflict = block_on(materialize_tree_value(store, path, files.clone(), &labels));
         match conflict.ctx("reading a conflict")? {
             MaterializedTreeValue::FileConflict(conflict) => {
                 if shows(&conflict, &text) {
@@ -201,7 +212,7 @@ pub(super) fn on_disk(
                 match sides.ctx("reading a conflict from its file")?.into_resolved() {
                     Ok(resolved) => id = resolved,
                     Err(sides) if sides == conflict.unsimplified_ids => return Ok(expected.clone()),
-                    Err(sides) => return Ok(expected.with_new_file_ids(&sides)),
+                    Err(sides) => return Ok(files.with_new_file_ids(&sides)),
                 }
             }
             _ if is_placeholder(&text) => return Ok(expected.clone()),
@@ -246,7 +257,8 @@ fn marker_len(text: &[u8]) -> usize {
         let len = line.iter().take_while(|byte| **byte == b'<').count();
         line.get(len).is_none_or(u8::is_ascii_whitespace).then_some(len)
     };
-    text.split(|byte| *byte == b'\n').filter_map(opening).filter(|len| *len > 0).max().unwrap_or(usize::MAX)
+    let lens = text.split(|byte| *byte == b'\n').filter_map(opening);
+    lens.filter(|len| *len >= MIN_CONFLICT_MARKER_LEN).max().unwrap_or(usize::MAX)
 }
 
 /// Whether `text` is what jj writes for a conflict that is not between files: what each side has, and no content.

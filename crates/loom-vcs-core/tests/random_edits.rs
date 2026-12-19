@@ -30,7 +30,7 @@ use model::*;
 const SEEDS: (u64, u64) = (1, 60);
 /// Seeds beyond those that found a fault the others miss. Each holds only while this test draws its numbers as it does
 /// now.
-const FOUND: &[u64] = &[80];
+const FOUND: &[u64] = &[80, 9600];
 const STEPS: usize = 40;
 
 /// `a` is a file or a directory; `i.log` is ignored.
@@ -156,6 +156,9 @@ struct World {
     /// Commits of trunk, which nobody moves.
     fixed: HashSet<String>,
     commits: HashMap<String, Cells>,
+    /// Trees and file texts read with git so far: each is read once.
+    trees: HashMap<String, Tree>,
+    texts: HashMap<String, String>,
     steps: Vec<String>,
     /// A bare repository to push to, made on the first push.
     remote: Option<PathBuf>,
@@ -175,6 +178,8 @@ impl World {
             fixed: [root, trunk.clone()].into(),
             trunk,
             commits: HashMap::new(),
+            trees: HashMap::new(),
+            texts: HashMap::new(),
             steps: vec![],
             remote: None,
         };
@@ -207,16 +212,24 @@ impl World {
         out.stdout
     }
 
-    fn git_tree(&self, id: &str) -> Tree {
-        let mut tree = Tree::new();
+    fn git_tree(&mut self, id: &str) -> Tree {
+        if let Some(tree) = self.trees.get(id) {
+            return tree.clone();
+        }
         let listed = String::from_utf8(self.git(&["ls-tree", "-r", "-z", id])).unwrap();
-        for line in listed.split_terminator('\0') {
-            let (meta, path) = line.split_once('\t').unwrap();
-            let [mode, _, blob] = meta.split(' ').collect::<Vec<_>>()[..] else { panic!("{line}") };
-            if path == ".gitignore" {
-                continue;
-            }
-            let text = String::from_utf8(self.git(&["cat-file", "blob", blob])).unwrap();
+        let entries: Vec<(&str, &str, &str)> = listed
+            .split_terminator('\0')
+            .map(|line| {
+                let (meta, path) = line.split_once('\t').unwrap();
+                let [mode, _, blob] = meta.split(' ').collect::<Vec<_>>()[..] else { panic!("{line}") };
+                (mode, blob, path)
+            })
+            .filter(|(_, _, path)| *path != ".gitignore")
+            .collect();
+        self.read_texts(entries.iter().map(|(_, blob, _)| *blob));
+        let mut tree = Tree::new();
+        for (mode, blob, path) in entries {
+            let text = self.texts[blob].clone();
             let entry = match mode {
                 "120000" => Entry::Link(text),
                 mode => Entry::File { text, executable: mode == "100755" },
@@ -233,7 +246,36 @@ impl World {
                 },
             }
         }
+        self.trees.insert(id.into(), tree.clone());
         tree
+    }
+
+    /// Reads the texts of the blobs not read yet, with one git process.
+    fn read_texts<'a>(&mut self, blobs: impl Iterator<Item = &'a str>) {
+        let missing: Vec<&str> = blobs.filter(|blob| !self.texts.contains_key(*blob)).collect();
+        if missing.is_empty() {
+            return;
+        }
+        let mut git = Command::new("git")
+            .arg("--git-dir")
+            .arg(self.env.store.git_dir())
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        git.stdin.take().unwrap().write_all(format!("{}\n", missing.join("\n")).as_bytes()).unwrap();
+        let out = git.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let mut rest = &out.stdout[..];
+        for blob in missing {
+            let header_end = rest.iter().position(|byte| *byte == b'\n').unwrap();
+            let header = std::str::from_utf8(&rest[..header_end]).unwrap();
+            let size: usize = header.rsplit(' ').next().unwrap().parse().expect(header);
+            let text = String::from_utf8(rest[header_end + 1..header_end + 1 + size].to_vec()).unwrap();
+            self.texts.insert(blob.to_string(), text);
+            rest = &rest[header_end + 2 + size..];
+        }
     }
 
     /// What a commit holds, read with git. A conflicted commit names its trees in turn: one added, one removed.
@@ -350,7 +392,9 @@ impl World {
                 let rewritten = moved.iter().any(|path| path == name || path.starts_with(&format!("{name}/")));
                 assert!(
                     before.get(name) == after.get(name) || rewritten,
-                    "w{n}: {name} moved though nothing was behind"
+                    "w{n}: {name} moved though nothing was behind: {:?} is now {:?}",
+                    before.get(name),
+                    after.get(name)
                 );
             }
             assert_eq!(self.change(&format!("w{n}")), change, "w{n}: the change moved though nothing was behind");
@@ -371,13 +415,7 @@ impl World {
         let (mut seen, mut wrong) = (vec![], String::new());
         for old in &copy.seen {
             let disk = copy.saves(files.clone(), old);
-            // Alone with its change, a save says itself what it made of a half resolved conflict.
-            let mut of = stands_for_all(&disk, &old.disk, &old.of, &Cells::new());
-            for (name, cell) in stands_for_all(&disk, &old.disk, &old.of, &after) {
-                if cell_at(&before, &name) == cell_at(&old.of, &name) {
-                    of.insert(name, cell);
-                }
-            }
+            let of = stands_for_all(&disk, &old.disk, &old.of);
             let expected = carry_all(&before, &old.of, &of);
             if unsure && after == before {
                 seen.push(old.clone());
@@ -433,7 +471,10 @@ impl World {
                 if update || behind == Some(false) {
                     // The marks of a conflict stand for it. Everything else has to be there as it is.
                     if !current {
-                        panic!("w{n} is up to date, but its files are {of:?}\nand its change {change:?}");
+                        panic!(
+                            "w{n} is up to date, but its files are {of:?}\nand its change {change:?}\non disk {:?}",
+                            copy.disk()
+                        );
                     }
                     let marks = |entry: Option<&Entry>, cell: &Cell| match entry {
                         Some(Entry::File { text, .. }) => match cell.shown_text() {

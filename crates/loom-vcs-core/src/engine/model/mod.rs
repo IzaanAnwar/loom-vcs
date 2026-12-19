@@ -603,6 +603,8 @@ impl Repo {
         // Made before the state: state without it means its files were moved to `target`.
         let stage = place::stage(&target, "new")?;
         std::fs::create_dir(&state).map_err(Error::io(state.display()))?;
+        // Its name is fenced with the file written next, before any of the copy's files can be durable.
+        durable::sync_dir(&self.root.join("wc"))?;
         durable::write_atomic(&state.join(WC_PATH_FILE), target.as_os_str().as_encoded_bytes())?;
         let mut files = self.write_files(&state, &stage, &files_of.tree())?;
         self.save_state(&mut files, &state)?;
@@ -613,7 +615,6 @@ impl Repo {
         let commit = start(&mut tx, self.resolve(&writer.head, rev)?)?;
         let operation = writer.write_operation(tx, description)?;
         durable::write_atomic(&state.join(WC_OP_FILE), operation.operation().id().hex().as_bytes())?;
-        durable::sync_dir(&self.root.join("wc"))?;
         durable::order(&stage)?;
         // Only a rename on Unix replaces an empty directory; neither way replaces one that holds anything. The directory
         // is gone already when an interrupted copy's files were set aside with it.
@@ -625,6 +626,8 @@ impl Repo {
         }
         std::fs::rename(&stage, &target).map_err(Error::io(target.display()))?;
         target.parent().map_or(Ok(()), durable::sync_dir)?;
+        // Publishing fences only the store's disk, and the copy may be on another.
+        durable::barrier(&target)?;
         writer.publish(operation)?;
         self.info(&commit)
     }

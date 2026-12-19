@@ -23,7 +23,7 @@ use jj_lib::settings::SignBehavior;
 use jj_lib::transaction::UnpublishedOperation;
 use jj_lib::working_copy::SnapshotOptions;
 
-use super::place::{self, Difference, differences, on_disk};
+use super::place::{self, Difference, differences, files_only, on_disk};
 use super::{Provenance, Repo, Rev, SnapshotOutcome, Writer, block_on, nested, restack, write_unique};
 use crate::engine::store_git::durable;
 use crate::error::{EngineContext as _, Error, Result};
@@ -212,6 +212,7 @@ impl Repo {
                 let before = state.join(format!("{STATE_BEFORE}{}", operation.operation().id().hex()));
                 std::fs::hard_link(state.join("tree_state"), &before).map_err(Error::io(before.display()))?;
                 durable::sync_dir(state)?;
+                durable::order(state)?;
                 self.save_state(files, state)?;
                 writer.publish(operation)?;
                 forget(&before)
@@ -282,7 +283,7 @@ fn read_files(root: &Path, files: &mut TreeState) -> Result<bool> {
     while let Some((path, conflict)) = block_on(stream.next()) {
         conflicts.push((path, conflict.ctx("reading a conflict")?));
     }
-    let mut changed = drop_conflicts_gone_from_disk(root, files, &base, &conflicts)?;
+    let mut changed = record_conflicts_jj_misreads(root, files, &base, &conflicts)?;
     let options = SnapshotOptions {
         base_ignores: GitIgnoreFile::empty(),
         progress: None,
@@ -296,8 +297,9 @@ fn read_files(root: &Path, files: &mut TreeState) -> Result<bool> {
 }
 
 /// jj keeps a conflict that is not between files whatever is typed over it, and one in a directory that became a
-/// file. It is told first what is there instead. Returns whether it was told anything.
-fn drop_conflicts_gone_from_disk(
+/// file; and it fails on a side typed into one between files that also has other terms. It is told first what is there
+/// instead. Returns whether it was told anything.
+fn record_conflicts_jj_misreads(
     root: &Path,
     files: &mut TreeState,
     base: &MergedTree,
@@ -306,7 +308,7 @@ fn drop_conflicts_gone_from_disk(
     let mut gone = vec![];
     for (path, conflict) in conflicts {
         let found = on_disk(root, base.store(), path, conflict)?;
-        if found.is_absent() || (found != *conflict && conflict.to_file_id_merge().is_none()) {
+        if found.is_absent() || (found != *conflict && files_only(conflict).as_ref() != Some(conflict)) {
             gone.push((path.clone(), found));
         }
     }
@@ -371,6 +373,9 @@ fn replace(tree: &MergedTree, like: &MergedTree, to: &MergedTree, paths: &[RepoP
 /// Removes the record of an update whose files are in the saved state, and its stage.
 fn end_update(root: &Path, state: &Path) -> Result<()> {
     forget(&state.join(UPDATING_FILE))?;
+    // The record must be gone for good before any part of the stage is: a stage missing some files under a record
+    // that is still there would count them as moved.
+    durable::barrier(state)?;
     kill_point("wc.updated");
     place::clear(&place::beside(root, place::UPDATE))
 }
