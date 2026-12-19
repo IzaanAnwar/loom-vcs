@@ -1,6 +1,6 @@
 //! The directory backend's protocol steps, as lane code calls them.
 
-use super::DirectoryBackend;
+use super::DiskBackend;
 use super::binding::{self, Place};
 use super::identity::Identity;
 use super::settled;
@@ -16,7 +16,7 @@ use crate::lanes::ids::{CopyId, GenId, TreeId};
 use crate::lanes::lane::{Binding, Gen, Pending, PendingKind, Retired};
 use crate::{Error, Result};
 
-impl CopyBackend for DirectoryBackend {
+impl CopyBackend for DiskBackend {
     fn place_for(&mut self, copy: CopyId, name: &str) -> Result<Binding> {
         check_name(name)?;
         let area = self.settings.areas.join(copy.to_string());

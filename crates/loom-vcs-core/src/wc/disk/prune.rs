@@ -11,7 +11,7 @@ use std::io::{self, Read as _};
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 
-use super::DirectoryBackend;
+use super::DiskBackend;
 use super::area;
 use super::binding::Entry;
 use super::holders::holders_of;
@@ -29,7 +29,7 @@ use crate::{Error, Result};
 /// How far apart two timestamps must be to tell a write from a read on every file system loom holds copies on.
 const GRANULE: i128 = 1_000_000_000;
 
-impl DirectoryBackend {
+impl DiskBackend {
     pub(super) fn locate_retired(&mut self, place: &Binding, retired: &Retired) -> Result<(Location, String)> {
         let copy = self.copy(place)?;
         let identity = super::binding::identity_of(&retired.generation.binding)?;

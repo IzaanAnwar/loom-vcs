@@ -74,13 +74,13 @@ impl Settings {
 }
 
 /// The directory backend. One per process and store.
-pub struct DirectoryBackend {
+pub struct DiskBackend {
     settings: Settings,
     /// Each copy this process has opened, by its area's id, so a generation's identity leads to its copy.
     copies: HashMap<AreaId, Rc<Copy>>,
 }
 
-impl DirectoryBackend {
+impl DiskBackend {
     pub fn new(settings: Settings) -> Self {
         Self { settings, copies: HashMap::new() }
     }

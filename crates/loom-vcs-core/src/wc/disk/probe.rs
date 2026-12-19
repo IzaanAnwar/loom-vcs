@@ -5,7 +5,7 @@
 use std::ffi::CStr;
 use std::io;
 
-use super::DirectoryBackend;
+use super::DiskBackend;
 use super::area;
 use super::sys::{self, Dir, Fence};
 use crate::{Error, Result};
@@ -33,7 +33,7 @@ pub struct Probe {
 /// The scratch entries a probe makes and removes, beside the copies' areas.
 const SCRATCH: &str = ".probe-";
 
-impl DirectoryBackend {
+impl DiskBackend {
     /// Tries each guarantee once in a scratch directory beside the copies' areas, and removes what it made.
     pub fn probe(&self) -> Result<Probe> {
         let areas = Dir::open(&self.settings.areas)?;
@@ -116,12 +116,12 @@ fn clear(dir: &Dir) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lanes::directory::Settings;
+    use crate::wc::disk::Settings;
 
     #[test]
     fn a_probe_answers_on_a_scratch_volume_and_leaves_nothing_behind() {
         let scratch = tempfile::tempdir().unwrap();
-        let backend = DirectoryBackend::new(Settings::new(scratch.path().into(), scratch.path().into()));
+        let backend = DiskBackend::new(Settings::new(scratch.path().into(), scratch.path().into()));
         let probe = backend.probe().unwrap();
         assert!(probe.exclusive_rename && probe.exchange, "{probe:?}");
         assert!((1..=1_000_000_000).contains(&probe.timestamp_step), "{probe:?}");

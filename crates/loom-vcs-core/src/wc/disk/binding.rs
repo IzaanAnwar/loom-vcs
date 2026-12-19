@@ -142,8 +142,8 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lanes::directory::identity::AreaId;
-    use crate::lanes::directory::sys::Time;
+    use crate::wc::disk::identity::AreaId;
+    use crate::wc::disk::sys::Time;
 
     #[test]
     fn places_and_entries_round_trip_and_mixed_up_bindings_are_refused() {

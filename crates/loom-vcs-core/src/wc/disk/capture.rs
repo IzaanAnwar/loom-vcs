@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::ffi::CStr;
 use std::sync::Arc;
 
-use super::DirectoryBackend;
+use super::DiskBackend;
 use super::binding::Entry;
 use super::ignores::{Caches, NoIgnores};
 use super::read::{Read, read_entry};
@@ -27,7 +27,7 @@ struct Found {
     seen: HashSet<String>,
 }
 
-impl DirectoryBackend {
+impl DiskBackend {
     pub(super) fn capture_generation(
         &mut self,
         trees: &mut dyn Trees,

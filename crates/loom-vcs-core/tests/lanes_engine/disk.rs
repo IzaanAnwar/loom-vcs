@@ -9,12 +9,12 @@ use std::sync::Arc;
 
 use loom_vcs_core::Result;
 use loom_vcs_core::lanes::backend::{CopyBackend, HeldBy, Measure};
-use loom_vcs_core::lanes::directory::ignores::{Caches, IgnoreRules};
-use loom_vcs_core::lanes::directory::{DirectoryBackend, Settings};
 use loom_vcs_core::lanes::history::{FileBytes, Trees};
 use loom_vcs_core::lanes::ids::GenId;
 use loom_vcs_core::lanes::lane::Binding;
 use loom_vcs_core::lanes::memory::{MemoryBackend, Outside};
+use loom_vcs_core::wc::disk::ignores::{Caches, IgnoreRules};
+use loom_vcs_core::wc::disk::{DiskBackend, Settings};
 
 /// A backend and the other processes acting where it keeps generations.
 pub trait Disk: Clone + Sized {
@@ -123,7 +123,7 @@ impl Disk for Outside {
 pub struct Directory {
     scratch: Rc<tempfile::TempDir>,
     /// A second backend over the same folders: another process looking for generations.
-    finder: Rc<DirectoryBackend>,
+    finder: Rc<DiskBackend>,
     ignored: Rc<RefCell<Vec<String>>>,
     cached: Rc<RefCell<Vec<String>>>,
     /// Where each generation another process moved away now is.
@@ -145,7 +145,7 @@ impl Directory {
     }
 
     fn name(place: &Binding) -> PathBuf {
-        DirectoryBackend::path_of(place).unwrap()
+        DiskBackend::path_of(place).unwrap()
     }
 
     fn generation(&self, generation: &Binding) -> PathBuf {
@@ -187,17 +187,17 @@ impl Directory {
 }
 
 impl Disk for Directory {
-    type Backend = DirectoryBackend;
+    type Backend = DiskBackend;
     const MEASURE: Measure = Measure::Allocated;
     const SEES_EVERY_PROCESS: bool = false;
 
-    fn make() -> (DirectoryBackend, Directory) {
+    fn make() -> (DiskBackend, Directory) {
         let scratch = tempfile::tempdir().unwrap();
         for dir in ["copies", "areas"] {
             std::fs::create_dir(scratch.path().join(dir)).unwrap();
         }
-        let backend = DirectoryBackend::new(Self::settings(scratch.path()));
-        let finder = Rc::new(DirectoryBackend::new(Self::settings(scratch.path())));
+        let backend = DiskBackend::new(Self::settings(scratch.path()));
+        let finder = Rc::new(DiskBackend::new(Self::settings(scratch.path())));
         let directory = Directory {
             scratch: Rc::new(scratch),
             finder,
@@ -210,12 +210,12 @@ impl Disk for Directory {
         (backend, directory)
     }
 
-    fn ignore(&self, backend: &mut DirectoryBackend, prefix: &str) {
+    fn ignore(&self, backend: &mut DiskBackend, prefix: &str) {
         self.ignored.borrow_mut().push(prefix.trim_end_matches('/').to_string());
         backend.settings_mut().ignores = Arc::new(Prefixes(self.ignored.borrow().clone()));
     }
 
-    fn cache(&self, backend: &mut DirectoryBackend, prefix: &str) {
+    fn cache(&self, backend: &mut DiskBackend, prefix: &str) {
         self.cached.borrow_mut().push(prefix.to_string());
         backend.settings_mut().caches = Caches::new(self.cached.borrow().clone());
     }
@@ -246,7 +246,7 @@ impl Disk for Directory {
     }
 
     fn plant_slot(&self, place: &Binding, generation: GenId, files: &[(&str, &[u8])]) -> Result<()> {
-        let slot = DirectoryBackend::slot_path(place, generation)?;
+        let slot = DiskBackend::slot_path(place, generation)?;
         if std::fs::symlink_metadata(&slot).is_err() {
             Self::make_entry(&slot, files);
         }
@@ -254,7 +254,7 @@ impl Disk for Directory {
     }
 
     fn plant_prune(&self, place: &Binding, files: &[(&str, &[u8])]) -> Result<()> {
-        let prune = DirectoryBackend::prune_path(place)?;
+        let prune = DiskBackend::prune_path(place)?;
         let count = std::fs::read_dir(&prune).unwrap().count();
         Self::make_entry(&prune.join(format!("planted-{count}")), files);
         Ok(())
@@ -278,7 +278,7 @@ impl Disk for Directory {
     }
 
     fn replace_slot(&self, place: &Binding, generation: GenId, files: &[(&str, &[u8])]) -> Result<()> {
-        let slot = DirectoryBackend::slot_path(place, generation)?;
+        let slot = DiskBackend::slot_path(place, generation)?;
         self.take_away(&slot);
         Self::make_entry(&slot, files);
         Ok(())

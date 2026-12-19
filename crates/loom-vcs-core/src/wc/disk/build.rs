@@ -10,7 +10,7 @@ use super::identity::Identity;
 use super::ignores::Caches;
 use super::sys::{self, Dir, Kind, Stat};
 use super::walk::{Class, Listed, Rules, Tracked, walk};
-use super::{Copy, DirectoryBackend, area};
+use super::{Copy, DiskBackend, area};
 use crate::lanes::history::{File, FileKind, Trees};
 use crate::lanes::ids::{GenId, TreeId};
 use crate::lanes::lane::{Binding, Gen};
@@ -19,7 +19,7 @@ use crate::{Error, Result};
 /// The mode of a directory a build makes.
 const DIR_MODE: libc::mode_t = 0o755;
 
-impl DirectoryBackend {
+impl DiskBackend {
     pub(super) fn build_generation(
         &mut self,
         trees: &mut dyn Trees,
