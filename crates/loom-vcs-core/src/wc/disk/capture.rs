@@ -8,13 +8,13 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::sync::Arc;
 
-use super::DiskBackend;
 use super::binding::Entry;
 use super::ignores::{Caches, NoIgnores};
 use super::read::{Read, read_entry};
 use super::stats::{Record, Seen};
 use super::sys::{Dir, Kind};
 use super::walk::{Class, Listed, Rules, Tracked, walk};
+use super::{DiskBackend, points};
 use crate::lanes::backend::Capture;
 use crate::lanes::history::{File, Trees};
 use crate::lanes::ids::TreeId;
@@ -58,6 +58,7 @@ impl DiskBackend {
                 found.stats.insert(listed.path.clone(), Seen::of(&listed.stat));
                 return Ok(());
             }
+            points::at(points::CAPTURE_FILE);
             read_one(trees, since, dir, name, listed, &mut found)
         })?;
         if mode == Capture::Whole {

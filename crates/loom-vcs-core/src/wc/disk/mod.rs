@@ -14,7 +14,7 @@
 //! - `walk`, `read`, `capture`: reading a generation into trees; `stats`: what the last read saw, so the next reads
 //!   only what changed; `build`: making one.
 //! - `prune`: saving a retired generation and removing only what was saved; `holders`: the processes seen holding one.
-//! - `probe`: what the volume can do, tried once.
+//! - `probe`: what the volume can do, tried once; `points`: where inside a step a crash test stops or acts.
 
 mod area;
 mod backend;
@@ -24,6 +24,7 @@ mod capture;
 mod holders;
 mod identity;
 pub mod ignores;
+pub mod points;
 mod probe;
 mod prune;
 mod read;

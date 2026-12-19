@@ -38,5 +38,11 @@ name = "loom-vcs-crash-child"
 path = "src/bin/crash_child.rs"
 required-features = ["test-fault"]
 
+[[bin]]
+# The child process the crash tests of copies on disk kill or pause at a named point; built only with `test-fault`.
+name = "loom-vcs-lane-child"
+path = "src/bin/lane_child/main.rs"
+required-features = ["test-fault"]
+
 [lints]
 workspace = true

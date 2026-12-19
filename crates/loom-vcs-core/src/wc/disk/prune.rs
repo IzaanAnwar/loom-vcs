@@ -18,7 +18,7 @@ use super::identity::Identity;
 use super::ignores::{Caches, NoIgnores};
 use super::sys::{self, Dir, Kind, Stat, Time};
 use super::walk::{Class, Rules, Tracked, join, walk_all};
-use super::{DiskBackend, GRANULE};
+use super::{DiskBackend, GRANULE, points};
 use crate::lanes::backend::{Bytes, Capture, CaptureSet, Holders, Measure, Moved, PruneCapture, RootRemoval, Size};
 use crate::lanes::decide::prune::{self, Captured, Held, Left, Location, Met};
 use crate::lanes::history::{File, FileKind, Trees};
@@ -58,6 +58,7 @@ impl DiskBackend {
                 _ => return Err(Error::io(format!("move slot {}", retired.slot))(e)),
             },
         }
+        points::at(points::PRUNE_MOVED);
         let moved = Identity::of(copy.area.id, &copy.area.prune, &fresh)?;
         if moved == Some(identity) {
             return Ok(Moved::Moved);
@@ -208,6 +209,7 @@ impl DiskBackend {
             Err(e) if sys::is_missing(&e) => return Ok(RootRemoval::Gone),
             Err(e) => return Err(Error::io(format!("remove {at}"))(e)),
         }
+        points::at(points::PRUNE_ROOT);
         let io = |e| Error::io("flush the prune area")(e);
         copy.area.prune.sync().map_err(io)?;
         sys::fence(&copy.area.prune).map_err(io)?;
@@ -337,8 +339,10 @@ impl Removal<'_> {
                 if self.left.len() > before {
                     continue;
                 }
+                points::at(points::PRUNE_RMDIR);
                 dir.rmdir_at(&name)
             } else {
+                points::at(points::PRUNE_UNLINK);
                 dir.unlink_at(&name)
             };
             match removed {

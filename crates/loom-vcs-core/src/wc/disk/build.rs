@@ -10,7 +10,7 @@ use super::identity::Identity;
 use super::ignores::Caches;
 use super::sys::{self, Dir, Kind, Stat};
 use super::walk::{Class, Listed, Rules, Tracked, walk};
-use super::{Copy, DiskBackend, area};
+use super::{Copy, DiskBackend, area, points};
 use crate::lanes::history::{File, FileKind, Trees};
 use crate::lanes::ids::{GenId, TreeId};
 use crate::lanes::lane::{Binding, Gen};
@@ -35,6 +35,7 @@ impl DiskBackend {
         let mut writer = Writer::new(&root);
         for (path, file) in trees.diff(&empty, target)? {
             if let Some(file) = file {
+                points::at(points::BUILD_FILE);
                 writer.write(&path, &file)?;
             }
         }
@@ -46,6 +47,7 @@ impl DiskBackend {
             carry(&from_root, &mut writer, &seen, &tracked, &self.settings)?;
         }
         drop(writer);
+        points::at(points::BUILD_WRITTEN);
         flush(&root, &self.settings.caches)?;
         copy.area.slots.sync().map_err(Error::io("flush the slots"))?;
         sys::fence(&copy.area.slots).map_err(Error::io("flush the drive"))?;
@@ -56,6 +58,7 @@ impl DiskBackend {
 /// Logs the number, makes the empty slot, and logs its identity. `None` when the slot's path is taken.
 fn make_slot(copy: &Copy, generation: GenId) -> Result<Option<(Dir, Identity)>> {
     copy.area.log(generation, None)?;
+    points::at(points::BUILD_LOGGED);
     let name = area::name_of(generation);
     let io = |e| Error::io(format!("make slot {generation}"))(e);
     if !copy.area.slots.mkdir_at(&name, DIR_MODE).map_err(io)? {
@@ -63,6 +66,7 @@ fn make_slot(copy: &Copy, generation: GenId) -> Result<Option<(Dir, Identity)>> 
     }
     let identity = Identity::of(copy.area.id, &copy.area.slots, &name)?
         .ok_or_else(|| Error::NotFound(format!("slot {generation} vanished")))?;
+    points::at(points::BUILD_SLOT);
     copy.area.log(generation, Some(&identity))?;
     let root = copy.area.slots.open_at(&name).map_err(io)?;
     if root.stat().map_err(io)?.ino != identity.ino {

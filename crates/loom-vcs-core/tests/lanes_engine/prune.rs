@@ -733,6 +733,51 @@ fn a_record_that_vanishes_under_the_prune_lock_is_refused<D: Disk>() {
     assert!(matches!(&err, Error::Refused(why) if why.contains("vanished")), "{err}");
 }
 
+/// The walk checks a file's ctime, then unlinks it. A write that lands between the two is lost with that file, the one
+/// loss a prune can cause, so it is bounded to the file being unlinked: every other file written at that moment
+/// changes its ctime, is left, and the next run saves the new bytes.
+#[cfg(all(unix, feature = "test-fault"))]
+#[test]
+fn a_write_between_the_check_and_the_unlink_loses_only_that_file() {
+    use loom_vcs_core::wc::disk::points;
+
+    let (mut store, copy, old) = retired_one::<crate::on_disk::Directory>();
+    let written = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let act = {
+        let (outside, old, written) = (store.outside.clone(), old.clone(), written.clone());
+        move || {
+            let mut written = written.borrow_mut();
+            if written.is_empty() {
+                let at = outside.generation(&old);
+                for entry in std::fs::read_dir(&at).unwrap() {
+                    let name = entry.unwrap().file_name().into_string().unwrap();
+                    std::fs::write(at.join(&name), "gap").unwrap();
+                    written.push(name);
+                }
+            }
+        }
+    };
+    let report = points::acting_at(points::PRUNE_UNLINK, act, || run(&mut store, copy, false)).generations.remove(0);
+    let written = written.borrow().clone();
+    assert!(!written.is_empty(), "the walk reached an unlink");
+    let at = store.outside.generation(&old);
+
+    let lost: Vec<&String> = written.iter().filter(|name| !at.join(name).exists()).collect();
+    assert_eq!(lost.len(), 1, "only the file being unlinked is lost: {lost:?}");
+    let mut left = left_paths(&report.disposition);
+    left.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut kept: Vec<String> = written.iter().filter(|name| at.join(name).exists()).cloned().collect();
+    kept.sort();
+    let named: Vec<(String, Left)> = kept.iter().map(|name| (name.clone(), Left::ChangedAfterCapture)).collect();
+    assert_eq!(left, named, "every other file written in the gap is left and named");
+
+    assert_eq!(one(&mut store, copy).disposition, Disposition::Freed);
+    for name in kept {
+        let saved = store.change_file(&name);
+        assert!(saved.as_deref().is_some_and(|text| text.contains("gap")), "the next run saved {name}: {saved:?}");
+    }
+}
+
 on_both_backends!(
     a_generation_is_saved_then_freed_and_its_size_reported,
     a_deletion_made_before_the_prune_is_recorded,

@@ -47,7 +47,8 @@ impl Directory {
         DiskBackend::path_of(place).unwrap()
     }
 
-    fn generation(&self, generation: &Binding) -> PathBuf {
+    /// Where a generation is now: at its copy's name, in its area, or wherever a test moved it.
+    pub fn generation(&self, generation: &Binding) -> PathBuf {
         if let Some((_, path)) = self.moved.borrow().iter().find(|(moved, _)| moved == generation) {
             return path.clone();
         }
