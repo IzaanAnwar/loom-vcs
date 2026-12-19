@@ -12,7 +12,8 @@ use loom_vcs_core::host::github::GitHub;
 use loom_vcs_core::lanes::ids::CommitId;
 use loom_vcs_core::network::Network;
 use loom_vcs_core::publish::{
-    Change, Contents, EnginePush, GitContents, Options, Protected, Published, Publisher, Stack, from_letters, publish,
+    Change, Contents, EnginePush, FileChange, GitContents, Options, Protected, Published, Publisher, Stack,
+    from_letters, publish,
 };
 use loom_vcs_core::records::MemoryRecords;
 use loom_vcs_core::rule::{Failure, Rule};
@@ -219,13 +220,13 @@ fn the_store_s_commits_read_as_their_own_patch_description_and_tree() {
     let change = w.change(&w.main, &[("src/lib.rs", Some("mine\n")), ("tools/x.rs", Some("x\n"))], "Edit\n\nWhy.");
     let id = commit(&change.commit_id);
 
-    let diff = contents.own_diff(&id).unwrap();
-    let files: Vec<(&str, Option<&[u8]>, Option<&[u8]>)> =
-        diff.iter().map(|f| (f.path.as_str(), f.before.as_deref(), f.after.as_deref())).collect();
-    assert_eq!(
-        files,
-        [("src/lib.rs", Some(&b"lib\n"[..]), Some(&b"mine\n"[..])), ("tools/x.rs", None, Some(&b"x\n"[..]))]
-    );
+    let file = |path: &str, before: Option<&str>, after: &str| FileChange {
+        path: path.into(),
+        before: before.map(|text| text.as_bytes().to_vec()),
+        after: Some(after.as_bytes().to_vec()),
+    };
+    let changed = [file("src/lib.rs", Some("lib\n"), "mine\n"), file("tools/x.rs", None, "x\n")];
+    assert_eq!(contents.own_diff(&id).unwrap(), changed);
     assert_eq!(contents.description(&id).unwrap().trim_end(), "Edit\n\nWhy.");
     assert_eq!(hex(&contents.parent(&id).unwrap()), w.main);
     assert!(contents.has_dir(&id, "tools").unwrap() && contents.has_dir(&id, "").unwrap());

@@ -576,7 +576,7 @@ fn a_protected_branch_is_never_pushed() {
     let trunk = w.trunk.clone();
     let changes = w.stack_on(&trunk, &[1]);
     let name = first_name(&id(1), "Change 1");
-    w.protected = Protected::new("main", &[name.clone()]);
+    w.protected = Protected::new("main", std::slice::from_ref(&name));
     let failure = refusal(w.publish(&w.stack(&changes), &Options::default()));
     assert_eq!(failure.rule, Rule::Protected);
     assert!(failure.message.contains(&name) && w.pushed().is_empty());

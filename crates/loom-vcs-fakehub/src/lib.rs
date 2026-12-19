@@ -19,6 +19,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use loom_vcs_fixtures::http::{Request, basic_login, http_backend, read_request};
 use serde_json::{Value, json};
@@ -27,6 +28,9 @@ const BOT_NAME: &str = "GitHub";
 const BOT_EMAIL: &str = "noreply@github.com";
 /// Where the REST API lives on the origin, as on GitHub Enterprise Server.
 const API_PREFIX: &str = "/api/v3";
+/// How long either side of a connection may stay silent. A client or a fake stuck longer fails the test with what it
+/// waited on, never hangs it.
+const IDLE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MergeMethod {
@@ -277,7 +281,9 @@ impl FakeGitHub {
     /// Sends one API request (`path` under the API prefix) and returns the status and JSON body (an HTTP client for
     /// tests). It carries the token the API requires, if any.
     pub fn request(&self, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
-        let mut stream = TcpStream::connect(self.addr).expect("connecting to the fake GitHub");
+        let mut stream = TcpStream::connect_timeout(&self.addr, IDLE).expect("connecting to the fake GitHub");
+        stream.set_read_timeout(Some(IDLE)).expect("bounding the wait for the fake GitHub's answer");
+        stream.set_write_timeout(Some(IDLE)).expect("bounding the wait to send to the fake GitHub");
         let payload = body.map(Value::to_string).unwrap_or_default();
         let token = self.lock().api_token.clone();
         let authorization = token.map(|token| format!("Authorization: Bearer {token}\r\n")).unwrap_or_default();
@@ -289,7 +295,7 @@ impl FakeGitHub {
         )
         .expect("sending the request");
         let mut response = String::new();
-        stream.read_to_string(&mut response).expect("reading the response");
+        stream.read_to_string(&mut response).expect("reading the fake GitHub's answer within the idle limit");
         let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
         let status = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         (status, serde_json::from_str(body).unwrap_or(Value::Null))
@@ -813,6 +819,8 @@ fn git_path(path: &str) -> Option<(String, &str)> {
 }
 
 fn serve(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(IDLE))?;
+    stream.set_write_timeout(Some(IDLE))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let request = read_request(&mut reader)?;
     let surface = if request.path.starts_with(&format!("{API_PREFIX}/")) { Surface::Api } else { Surface::Git };

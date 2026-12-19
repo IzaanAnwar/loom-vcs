@@ -173,9 +173,14 @@ impl Canned {
         let kept = lines.clone();
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
+                let idle = Some(std::time::Duration::from_secs(10));
+                stream.set_read_timeout(idle).unwrap();
+                stream.set_write_timeout(idle).unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut first = String::new();
-                reader.read_line(&mut first).unwrap();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
                 let mut header = String::new();
                 while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
                     header.clear();

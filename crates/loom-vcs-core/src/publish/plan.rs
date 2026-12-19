@@ -94,12 +94,13 @@ fn settle(
     contents: &dyn Contents,
 ) -> Result<(), Failure> {
     let sent = |at: usize| known[at].record.as_ref().map(|record| &record.sent);
+    // Ends when a pass sends nothing more: each pass only ever turns a change from unsent to sent.
+    let unsent = |send: &[Option<Reason>]| send.iter().filter(|reason| reason.is_none()).count();
     loop {
-        let mut added = false;
+        let before = unsent(send);
         for at in (1..changes.len()).rev() {
             if send[at].is_some() && send[at - 1].is_none() && sent(at - 1) != Some(&changes[at - 1].commit) {
                 send[at - 1] = Some(Reason::BelowSent);
-                added = true;
             }
         }
         for at in 1..changes.len() {
@@ -114,10 +115,9 @@ fn settle(
             };
             if &contents.parent(head)? != below {
                 send[at] = Some(Reason::ParentSent);
-                added = true;
             }
         }
-        if !added {
+        if unsent(send) == before {
             return Ok(());
         }
     }

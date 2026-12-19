@@ -318,7 +318,7 @@ fn pull_from(value: &Value) -> Result<PullRequest, Failure> {
 
 /// A commit id written as hex, as hosts and git print it.
 pub(crate) fn commit_from_hex(hex: &str) -> Option<CommitId> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return None;
     }
     let bytes: Option<Vec<u8>> =
@@ -346,7 +346,7 @@ impl Host for GitHub {
         let list = self.call("GET", &format!("pulls?state=all&head={head}&per_page=100"), None)?;
         let list = list.as_array().ok_or_else(|| Failure::new(Rule::Bug, "the review API's list is not a list"))?;
         let mut pulls = list.iter().map(pull_from).collect::<Result<Vec<_>, _>>()?;
-        pulls.sort_by(|a, b| b.number.cmp(&a.number));
+        pulls.sort_by_key(|pull| std::cmp::Reverse(pull.number.0));
         Ok(pulls)
     }
 
