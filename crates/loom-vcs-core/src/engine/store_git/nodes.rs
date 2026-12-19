@@ -34,6 +34,16 @@ impl DiskNodes {
         Self { dir: root.join(RECORDS_DIR), pending: HashMap::new() }
     }
 
+    /// Makes the directories nodes go under, with the store, so their names are as durable as the store's: a write
+    /// flushes only the shards it puts nodes in, and the directory that lists them.
+    pub(crate) fn init(root: &Path) -> Result<()> {
+        let dir = root.join(RECORDS_DIR);
+        for sub in ["nodes", "incoming"] {
+            std::fs::create_dir_all(dir.join(sub)).map_err(Error::io(dir.display()))?;
+        }
+        Ok(())
+    }
+
     fn path(&self, id: &NodeId) -> PathBuf {
         let name = hex(&id.0);
         self.dir.join("nodes").join(&name[..2]).join(&name[2..])

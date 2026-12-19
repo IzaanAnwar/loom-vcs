@@ -369,6 +369,22 @@ fn a_crash_at_any_point_of_a_records_write_leaves_one_head_whose_records_read() 
     each(points, |(point, cut)| records_crash(point, *cut));
 }
 
+/// The store's first records write, by a process cut once it published: its records read after any power cut.
+#[test]
+fn the_first_records_write_reads_after_a_power_cut_once_published() {
+    let once = Env::new(BackendKind::Git);
+    write_records(once.reopen(), 1);
+    let published = records_state(once.reopen());
+    each(UNFLUSHED, |&&left| {
+        let env = Env::new(BackendKind::Git);
+        let wc = env.wc_path("w");
+        crash_child(BackendKind::Git, env.store.root(), &wc, "nodes.ordered#2", Cut::Power(left), &["records", "2"]);
+        let what = format!("{left:?}");
+        assert_eq!(records_state(env.reopen()), published, "{what}");
+        assert_consistent(&env.reopen(), &what);
+    });
+}
+
 #[test]
 fn a_crash_between_sweep_steps_keeps_every_named_node() {
     each(CUTS, |cut| sweep_crash(**cut));
