@@ -101,7 +101,7 @@ fn timestamp_step(dir: &Dir) -> io::Result<i128> {
 }
 
 fn unsupported(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP))
+    e.raw_os_error().is_some_and(|n| [libc::ENOTSUP, libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP].contains(&n))
 }
 
 /// Removes the probe's own files: only names it made, never anything else.

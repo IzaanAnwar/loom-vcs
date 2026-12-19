@@ -116,7 +116,9 @@ fn carry_cache(from: &Dir, writer: &mut Writer, listed: &Listed) -> Result<()> {
     let (to_dir, to_name) = writer.parent(&listed.path)?;
     match from_dir.clone_dir_to(&name, to_dir, &to_name) {
         Ok(()) => Ok(()),
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EXDEV | libc::EOPNOTSUPP)) => Ok(()),
+        Err(e) if e.raw_os_error().is_some_and(|n| [libc::ENOTSUP, libc::EXDEV, libc::EOPNOTSUPP].contains(&n)) => {
+            Ok(())
+        }
         Err(e) => Err(io(e)),
     }
 }

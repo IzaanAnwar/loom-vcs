@@ -234,10 +234,9 @@ mod unix {
 
     /// The errors of a volume or kernel that cannot take a rung, as opposed to a file that cannot be copied.
     pub(super) fn is_refusal(e: &io::Error) -> bool {
-        matches!(
-            e.raw_os_error(),
-            Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL | libc::ENOSYS | libc::ENOTTY)
-        )
+        e.raw_os_error().is_some_and(|n| {
+            [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EXDEV, libc::EINVAL, libc::ENOSYS, libc::ENOTTY].contains(&n)
+        })
     }
 
     /// Opens the source once, never through a link, and only if it is a regular file: every rung then copies what that

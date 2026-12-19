@@ -12,10 +12,11 @@ macro_rules! on_both_backends {
                 super::$test::<loom_vcs_core::lanes::memory::Outside>()
             })+
         }
+        #[cfg(unix)]
         mod directory {
             $(#[test]
             fn $test() {
-                super::$test::<crate::disk::Directory>()
+                super::$test::<crate::on_disk::Directory>()
             })+
         }
     };
@@ -29,6 +30,9 @@ mod contention;
 mod disk;
 #[path = "lanes_engine/fixture.rs"]
 mod fixture;
+#[cfg(unix)]
+#[path = "lanes_engine/directory.rs"]
+mod on_disk;
 #[path = "lanes_engine/prune.rs"]
 mod prune;
 #[path = "lanes_engine/recovery.rs"]
@@ -246,11 +250,11 @@ fn a_save_takes_the_publisher_lock_after_three_lost_compares_so_busy_writers_can
 
 /// On a volume that refuses to clone, an update carries each ignored file down the ladder to a copy, whole and with its
 /// time, so a tool sees the file it made.
-#[cfg(feature = "test-fault")]
+#[cfg(all(unix, feature = "test-fault"))]
 #[test]
 fn a_volume_that_refuses_to_clone_carries_every_file_whole_by_copying() {
     use loom_vcs_core::wc::clone::{file_ladder, refusing};
-    let mut store = Store::<disk::Directory>::with(&[("a.txt", "1")]);
+    let mut store = Store::<on_disk::Directory>::with(&[("a.txt", "1")]);
     store.ignore("target/");
     let copy = store.create("main");
     let big = "x".repeat(300_000);

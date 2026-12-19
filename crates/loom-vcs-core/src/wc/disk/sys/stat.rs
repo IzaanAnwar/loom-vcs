@@ -41,6 +41,8 @@ impl Time {
     }
 }
 
+// libc's field types differ between macOS and Linux, so a conversion one needs is a no-op on the other.
+#[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
 impl From<&libc::stat> for Stat {
     fn from(st: &libc::stat) -> Self {
         let kind = match st.st_mode & libc::S_IFMT {
