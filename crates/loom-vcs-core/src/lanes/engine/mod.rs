@@ -35,8 +35,39 @@ pub struct Report {
     pub obstruction: Option<Obstruction>,
     /// Entries loom did not make, found in the copy's area: kept, captured into backups and recorded.
     pub foreign: Vec<Binding>,
-    /// Writes into the retired generation during the publish were found and published by one more update.
-    pub chained: bool,
+    /// What became of writes that landed in a retired generation during the publish.
+    pub chain: Chain,
+    /// Where the copy stands against its change at the operation's last look; `None` once it is archived or not made
+    /// yet.
+    pub behind: Option<Behind>,
+}
+
+/// Writes that land in the generation an update retires, during its publish, are carried into the change and
+/// published by one more update, at most once per operation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Chain {
+    /// None landed.
+    #[default]
+    None,
+    /// They are published.
+    Published,
+    /// The update that would publish them stopped.
+    Stopped(Obstruction),
+    /// More landed during that update too: they are in the change, and the copy is behind it.
+    LimitReached,
+}
+
+/// Where a copy stands against its change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Behind {
+    /// The copy holds the change's tree.
+    Current,
+    /// The change moved on to `tree`; an update brings the copy there.
+    Behind { tree: TreeId },
+    /// The change has no visible commit: no update helps, the copy keeps its tree.
+    ChangeGone,
+    /// The change has several visible commits: no update helps until a person picks one.
+    ChangeDivergent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

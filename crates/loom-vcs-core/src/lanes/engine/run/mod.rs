@@ -8,11 +8,11 @@ pub(super) use self::publishing::abandoned;
 
 use super::area;
 use super::transact::{self, Change};
-use super::{Op, Report, lane_at, wanted_tree};
+use super::{Behind, Chain, Op, Report, lane_at, wanted_tree};
 use crate::lanes::backend::{CopyBackend, CopyLock};
 use crate::lanes::decide::recovery::{self, Recovery};
 use crate::lanes::decide::{Obstruction, publish};
-use crate::lanes::history::{History, PublisherLock};
+use crate::lanes::history::{ChangeTree, History, PublisherLock};
 use crate::lanes::ids::{CopyId, GenId, TreeId};
 use crate::lanes::lane::{Gen, Lane, LaneState, PendingKind};
 use crate::{Error, Result};
@@ -111,7 +111,7 @@ impl<'a> Run<'a> {
                 self.at = at;
                 Ok(None)
             }
-            None => Ok(Some(std::mem::take(&mut self.report))),
+            None => self.report().map(Some),
         }
     }
 
@@ -126,6 +126,31 @@ impl<'a> Run<'a> {
 
     fn lane(&self) -> Result<Lane> {
         lane_at(self.history, self.copy)
+    }
+
+    /// The report, with where the copy stands at one final look at the head.
+    fn report(&mut self) -> Result<Report> {
+        let mut report = std::mem::take(&mut self.report);
+        if report.chain == Chain::Published
+            && let Some(obstruction) = report.obstruction
+        {
+            report.chain = Chain::Stopped(obstruction);
+        }
+        let head = self.history.head()?;
+        let lane = head
+            .lanes
+            .lane(self.history.nodes(), self.copy)?
+            .ok_or_else(|| Error::NotFound(format!("copy {}", self.copy)))?;
+        report.behind = match (&lane.state, &lane.live) {
+            (LaneState::Active, Some(live)) => Some(match self.history.change_tree(&head, &lane.change)? {
+                ChangeTree::One(tree) if tree == live.seen => Behind::Current,
+                ChangeTree::One(tree) => Behind::Behind { tree },
+                ChangeTree::Gone => Behind::ChangeGone,
+                ChangeTree::Divergent => Behind::ChangeDivergent,
+            }),
+            _ => None,
+        };
+        Ok(report)
     }
 
     /// Saves an edit of this copy's lane, as one operation.

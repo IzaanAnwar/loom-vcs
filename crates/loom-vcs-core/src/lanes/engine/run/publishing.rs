@@ -6,6 +6,7 @@ use crate::lanes::backend::Capture;
 use crate::lanes::decide::Obstruction;
 use crate::lanes::decide::prune::State as PruneState;
 use crate::lanes::decide::publish::{BUILD_ATTEMPTS, LOST_BEFORE_LOCK};
+use crate::lanes::engine::Chain;
 use crate::lanes::engine::{retired, transact, wanted_tree};
 use crate::lanes::history::ChangeTree;
 use crate::lanes::ids::GenId;
@@ -161,10 +162,14 @@ impl Run<'_> {
         let place = self.lane()?.place;
         let written = self.backend.written(&place)?;
         let carried = retired::capture_written(self.history, self.backend, self.copy, &written)?;
-        if !carried || self.report.chained || self.report.obstruction.is_some() {
+        if !carried || self.report.obstruction.is_some() {
             return Ok(self.done());
         }
-        self.report.chained = true;
+        if self.report.chain == Chain::Published {
+            self.report.chain = Chain::LimitReached;
+            return Ok(self.done());
+        }
+        self.report.chain = Chain::Published;
         self.kind = PendingKind::Update;
         Ok(Some(Step::Ready))
     }
