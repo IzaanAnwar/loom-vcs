@@ -33,8 +33,15 @@ present only when `ok` is true. When `ok` is false, `error` replaces it:
 `crates/loom-vcs/schemas/` holds the JSON Schema of the envelope and of each command's `data`, and the tests check every
 object the binary prints against them.
 
-**`next`** is a list of argument vectors to run as given, never a sentence to parse. Each starts with `loom-vcs` and a
-command this build has, or is `["cd", <folder>]`. The tests check every `next` any test prints.
+**`next`** is a list of argument vectors to run as given, never a sentence to parse. Each is one of:
+
+- `loom-vcs` and a command this build has;
+- `["cd", <folder>]`;
+- a host's login setup, from a closed list: `["gh", "auth", "setup-git"]` for GitHub, and for any other host git's
+  credential helper for the platform, `["git", "config", "--global", "credential.helper", <helper>]` with `osxkeychain`
+  on macOS, `manager` on Windows and `cache` elsewhere.
+
+The tests check every `next` any test prints. A process that must be restarted is named in a message, never in `next`.
 
 ## Exit codes
 

@@ -5,6 +5,8 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::host::HostKind;
+
 /// Lists a closed set of names once: the enum, `ALL` and `name` come from the same lines, so none can miss one.
 macro_rules! closed_list {
     ($(#[$meta:meta])* pub enum $list:ident { $($(#[$vmeta:meta])* $variant:ident = $name:literal,)+ }) => {
@@ -160,6 +162,8 @@ pub enum Next {
     LoomVcs(Vec<String>),
     /// Change the shell's directory: commands from a retired folder must run from the copy.
     Cd(PathBuf),
+    /// Set up the person's login for a host, with the host's own tool or git's credential helper.
+    HostLogin(HostKind),
 }
 
 impl Next {
@@ -171,6 +175,7 @@ impl Next {
         match self {
             Next::LoomVcs(args) => std::iter::once("loom-vcs".to_owned()).chain(args.iter().cloned()).collect(),
             Next::Cd(dir) => vec!["cd".to_owned(), dir.display().to_string()],
+            Next::HostLogin(host) => host.login_setup(),
         }
     }
 }
@@ -228,5 +233,7 @@ mod tests {
     fn a_next_command_is_an_argument_vector() {
         assert_eq!(Next::loom_vcs(&["copy", "new"]).argv(), ["loom-vcs", "copy", "new"]);
         assert_eq!(Next::Cd(PathBuf::from("/c")).argv(), ["cd", "/c"]);
+        assert_eq!(Next::HostLogin(HostKind::GitHub).argv(), ["gh", "auth", "setup-git"]);
+        assert_eq!(Next::HostLogin(HostKind::Generic).argv()[..4], ["git", "config", "--global", "credential.helper"]);
     }
 }

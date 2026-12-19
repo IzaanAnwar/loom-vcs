@@ -10,6 +10,7 @@ use clap::{Arg, ArgMatches};
 use common::{NOW, check_envelope};
 use loom_vcs::commands::{Command, Context, Outcome};
 use loom_vcs::{Env, Printed, run};
+use loom_vcs_core::host::HostKind;
 use loom_vcs_core::lanes::ids::GenId;
 use loom_vcs_core::locate::{Locate, Located};
 use loom_vcs_core::rule::{Failure, Next, Rule, Warning, WarningKind};
@@ -26,6 +27,9 @@ fn refuse(_: &Context, args: &ArgMatches) -> Result<Outcome, Failure> {
     let mut failure = Failure::new(rule, "refused for the test");
     if rule == Rule::Busy {
         failure.retry_after = Some(Duration::from_millis(1500));
+    }
+    if rule == Rule::ApiLogin {
+        failure.next.push(Next::HostLogin(HostKind::GitHub));
     }
     Err(failure)
 }
@@ -127,6 +131,7 @@ fn every_rule_exits_with_the_code_contract_md_gives_it() {
         assert_eq!(json["ok"], false);
     }
     assert_eq!(json(&["refuse", "busy"]).1["error"]["retry_after_ms"], 1500);
+    assert_eq!(json(&["refuse", "api-login"]).1["error"]["next"], serde_json::json!([["gh", "auth", "setup-git"]]));
 }
 
 #[test]
@@ -188,4 +193,10 @@ fn warnings_and_next_steps_reach_both_a_script_and_a_person() {
     assert!(ran.printed.stderr.contains("next: loom-vcs describe -m 'two words'"), "{}", ran.printed.stderr);
     let quiet = run_with(OneCopy { retired: false }, &["warns", "-q"]);
     assert!(quiet.printed.stdout.is_empty());
+}
+
+#[test]
+#[should_panic(expected = "nor a host's login setup")]
+fn a_next_step_outside_the_closed_list_fails_the_suite() {
+    common::check_next(&["gh".to_owned(), "auth".to_owned(), "login".to_owned()]);
 }

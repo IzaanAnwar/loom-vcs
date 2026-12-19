@@ -8,7 +8,38 @@ pub mod github;
 
 use std::fmt;
 
-use crate::rule::Failure;
+use crate::rule::{Failure, closed_list};
+
+closed_list! {
+    /// The kinds of host whose login loom-vcs can tell a person how to set up. git uses the same login for pushes,
+    /// so setting it up once serves both.
+    pub enum HostKind {
+        GitHub = "github",
+        /// Any other git host: git's own credential helper for this platform.
+        Generic = "generic",
+    }
+}
+
+impl HostKind {
+    /// The command that sets up the person's login for git and the host's API.
+    pub fn login_setup(self) -> Vec<String> {
+        let argv: &[&str] = match self {
+            HostKind::GitHub => &["gh", "auth", "setup-git"],
+            HostKind::Generic => &["git", "config", "--global", "credential.helper", CREDENTIAL_HELPER],
+        };
+        argv.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+}
+
+/// The helper that keeps a login in the platform's own secret store, where there is one; elsewhere, in memory only,
+/// never in a plain file.
+const CREDENTIAL_HELPER: &str = if cfg!(target_os = "macos") {
+    "osxkeychain"
+} else if cfg!(windows) {
+    "manager"
+} else {
+    "cache"
+};
 
 /// A pull request's number on its host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
