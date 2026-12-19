@@ -42,4 +42,7 @@ pub enum Obstruction {
     ChangeDivergent,
     /// The copy's change has no visible commit: it was abandoned.
     ChangeGone,
+    /// The copy's change is no longer ours to rewrite: it is on trunk or someone else's branch. Saves are kept in
+    /// backups until a person moves the copy to a change of its own.
+    ChangeImmutable,
 }

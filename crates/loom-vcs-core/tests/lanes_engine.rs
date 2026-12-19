@@ -208,6 +208,28 @@ fn a_copy_whose_change_was_abandoned_can_still_be_archived<H: TestHistory>() {
     assert_eq!(store.lane(copy).state, LaneState::Archived);
 }
 
+/// A change on trunk is no longer ours to rewrite: the copy stops, its edits are kept whole in a backup, and the change
+/// keeps its commit.
+fn a_save_into_a_change_that_landed_is_kept_whole_in_a_backup<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let head = store.history.head().unwrap();
+    let ChangeTree::One(landed) = store.history.change_tree(&head, &store.change).unwrap() else { panic!("no tree") };
+    let change = store.change.clone();
+    store.history.set_change(&change, ChangeTree::Immutable(landed.clone()));
+    store.write(copy, "mine.txt", "edit");
+
+    let report = store.lanes().update(copy).unwrap();
+    assert_eq!(report.obstruction, Some(Obstruction::ChangeImmutable));
+    let head = store.history.head().unwrap();
+    assert_eq!(store.history.change_tree(&head, &change).unwrap(), ChangeTree::Immutable(landed));
+    let trees = store.history.trees();
+    let kept = |tree| trees.file(tree, "mine.txt").unwrap().is_some();
+    assert!(report.backups.iter().any(|b| b.why == Why::Immutable && kept(&b.tree)), "{report:?}");
+    assert!(store.history.backups().iter().any(kept), "the history keeps the backup");
+    assert_eq!(store.read(copy, "mine.txt").as_deref(), Some("edit"), "the copy is left as it is");
+}
+
 fn a_save_takes_the_publisher_lock_after_three_lost_compares_so_busy_writers_cannot_starve_it<H: TestHistory>() {
     for (others, longest) in [(2, 2), (50, 3)] {
         let mut store = Store::<H>::with(&[("a.txt", "1")]);
@@ -231,7 +253,9 @@ crate::on_both_histories!(
     a_chained_update_that_stops_is_reported,
     a_stopped_copy_reports_how_far_behind_its_change_it_is,
     archiving_frees_the_name_for_a_new_copy_and_names_are_unique_by_their_folded_form,
-    a_divergent_change_stops_the_copy_and_its_edits_are_kept_whole,
     a_copy_whose_change_was_abandoned_can_still_be_archived,
+    a_save_into_a_change_that_landed_is_kept_whole_in_a_backup,
     a_save_takes_the_publisher_lock_after_three_lost_compares_so_busy_writers_cannot_starve_it,
 );
+
+crate::on_memory_history!(a_divergent_change_stops_the_copy_and_its_edits_are_kept_whole);

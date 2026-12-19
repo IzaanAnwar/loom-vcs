@@ -179,6 +179,24 @@ impl Durability {
         }
     }
 
+    /// Where the list of keep refs ends now: `forget_refs_since` drops what a refused write adds after it.
+    pub(crate) fn refs_mark(&self) -> usize {
+        lock(&self.written).refs.len()
+    }
+
+    /// Drops the keep refs listed since `mark`, for a write that was never published: each would keep forever a commit
+    /// nothing names. What is not listed is never placed, and the next process sets `incoming` aside. The name goes
+    /// from `listed` too, so the same commit written again later lists its ref again and git's garbage collection
+    /// never takes it.
+    pub(crate) fn forget_refs_since(&self, mark: usize) {
+        let mut written = lock(&self.written);
+        let mark = mark.min(written.refs.len());
+        let dropped = written.refs.split_off(mark);
+        for path in dropped {
+            written.listed.remove(&path);
+        }
+    }
+
     /// Makes sure of the names of every object in the store, for history this process relies on and did not write.
     pub(crate) fn flush_object_names(&self) -> Result<()> {
         let objects = self.git_dir.join("objects");

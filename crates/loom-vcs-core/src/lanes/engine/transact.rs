@@ -26,7 +26,7 @@ pub(super) struct Change<'a> {
 pub(super) enum Saved {
     /// Merged into the change's one commit.
     Carried,
-    /// The change is gone, so the capture is kept whole in a backup.
+    /// The change is gone or immutable, so the capture is kept whole in a backup.
     BackedUp,
     /// The change is divergent: the capture is kept whole in a backup, and its base stays at the last tree that was
     /// not divergent, so the edits are carried once a person picks a commit (3.2). Until then the generation is kept.
@@ -62,6 +62,7 @@ impl Change<'_> {
             None => (Saved::BackedUp, Err(Why::NeverPublished)),
             Some((change, ChangeTree::One(_))) => (Saved::Carried, Ok(change)),
             Some((_, ChangeTree::Gone)) => (Saved::BackedUp, Err(Why::ChangeGone)),
+            Some((_, ChangeTree::Immutable(_))) => (Saved::BackedUp, Err(Why::Immutable)),
             Some((_, ChangeTree::Divergent)) => (Saved::Frozen, Err(Why::ChangeDivergent)),
         };
         if base != captured {

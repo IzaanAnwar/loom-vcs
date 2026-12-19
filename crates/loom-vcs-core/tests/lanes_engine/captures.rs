@@ -170,11 +170,14 @@ fn a_write_after_the_epoch_was_sampled_is_carried_and_not_lost<H: TestHistory>()
 }
 
 crate::on_both_histories!(
-    an_edit_made_during_divergence_reaches_the_change_once_it_is_resolved,
     a_late_write_into_a_retired_generation_reaches_the_change_at_the_next_update,
     an_archive_carries_late_writes_into_retired_generations,
-    a_generation_is_kept_while_its_change_is_divergent_and_freed_once_it_resolves,
-    a_late_write_a_divergent_change_could_not_take_is_captured_again_once_it_resolves,
     a_capture_saved_but_not_acknowledged_is_read_again_and_saved_once,
     a_write_after_the_epoch_was_sampled_is_carried_and_not_lost,
+);
+
+crate::on_memory_history!(
+    an_edit_made_during_divergence_reaches_the_change_once_it_is_resolved,
+    a_generation_is_kept_while_its_change_is_divergent_and_freed_once_it_resolves,
+    a_late_write_a_divergent_change_could_not_take_is_captured_again_once_it_resolves,
 );

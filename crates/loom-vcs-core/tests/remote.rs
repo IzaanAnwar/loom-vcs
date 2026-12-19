@@ -475,8 +475,9 @@ fn a_branch_a_teammate_put_back_to_an_earlier_commit_of_this_store_stays_there()
 
 #[test]
 fn a_teammates_commit_stays_theirs_when_this_store_makes_the_very_same_one() {
-    // Two stores with one clock, one person and one set of ids.
-    let (s, other) = (setup(), Env::new(BackendKind::Git));
+    // Two stores with one clock and one person. Their change ids differ, as every store's do: one change never has
+    // a version in each.
+    let (s, other) = (setup(), Env::with_seed(BackendKind::Git, 8));
     let p = prov("a");
     let store = &s.env.store;
     let main = s.teammate.out(&["rev-parse", "main"]);
@@ -538,38 +539,6 @@ fn a_change_nobody_has_on_disk_as_it_is_now_is_not_pushed() {
         push().unwrap();
         assert_ne!(remote_head(&s.remote, "work"), before, "sealed {sealed}");
     }
-}
-
-#[test]
-fn a_rewrite_made_elsewhere_stays_theirs_when_this_store_makes_the_very_same_one() {
-    // Two stores with one clock, one person and one set of ids, which both rebase the same commit.
-    let (s, other) = (setup(), Env::new(BackendKind::Git));
-    let p = prov("a");
-    let store = &s.env.store;
-    let onto = s.teammate.commit(&[("o.txt", "o\n")], "onto");
-    s.teammate.git(&["checkout", "--quiet", "-b", "work", "HEAD~1"]);
-    let old = s.teammate.commit(&[("w.txt", "w\n")], "work");
-    for (store, branches) in [(&other.store, &["main", "work", "work"][..]), (store, &["main", "work"])] {
-        for branch in branches {
-            store.import_git_ref(&s.teammate.path, &format!("refs/heads/{branch}"), branch, &p).unwrap();
-        }
-    }
-    let rebase = |store: &loom_vcs_core::engine::Repo| {
-        store.rebase(&Rev::Commit(&old), &Rev::Commit(&onto), &p).unwrap()[0].commit_id.clone()
-    };
-    let theirs = rebase(&other.store);
-    let bundle = other.dir.path().join("theirs.bundle");
-    other.store.bundle_export(&Rev::Commit(&theirs), &[], &bundle).unwrap();
-    store.bundle_import(&bundle, &p).unwrap();
-    let ours = rebase(store);
-    let written = |id: &str| bridge(&s).out(&["show", "--no-patch", "--format=%T %P %an %ae %at %cn %ce %B", id]);
-    assert_eq!(written(&ours), written(&theirs), "the same rewrite");
-    assert_ne!(ours, theirs);
-
-    let push = |commit: &str| store.push("origin", &url(&s.remote), "work", &Rev::Commit(commit), &[], &p);
-    push(&theirs).unwrap();
-    assert!(push(&ours).unwrap_err().to_string().contains(&theirs));
-    assert_eq!(remote_head(&s.remote, "work"), Some(theirs));
 }
 
 #[test]

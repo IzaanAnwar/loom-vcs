@@ -18,6 +18,7 @@ use loom_vcs_core::lanes::lane::{Binding, Lane, Retired};
 use loom_vcs_core::lanes::memory::{MemoryBackend, MemoryHistory, Outside};
 use loom_vcs_core::lanes::trie::NodeStore;
 use loom_vcs_core::network::Network;
+use loom_vcs_fixtures::git;
 
 /// What the tests do to a history besides running the engine on it: other writers moving changes and winning
 /// compares, and reading the backups kept.
@@ -78,7 +79,7 @@ pub struct JjTestHistory {
     losing: u32,
     longest_losing: u32,
     publisher_locked: Rc<Cell<bool>>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 fn options(seed: Option<u64>) -> StoreOptions {
@@ -99,10 +100,27 @@ fn change_id(letters: &str) -> ChangeId {
     ChangeId::new(&bytes).unwrap()
 }
 
+/// A change id in jj's letter form.
+fn letters(change: &ChangeId) -> String {
+    let letter = |nibble: u8| char::from(b'z' - nibble);
+    change.as_bytes().iter().flat_map(|byte| [letter(byte >> 4), letter(byte & 0xf)]).collect()
+}
+
 impl JjTestHistory {
     /// Another writer moves `change` to `state`, through the other handle.
     fn other_sets(&mut self, change: &ChangeId, state: ChangeTree) {
-        let ChangeTree::One(tree) = state else { panic!("the other writer sets trees only: {state:?}") };
+        match state {
+            ChangeTree::One(tree) => self.other_carries(change, tree),
+            ChangeTree::Immutable(tree) => {
+                self.other_carries(change, tree);
+                self.land(change);
+            }
+            ChangeTree::Gone => self.other.repo().abandon(&Rev::Change(&letters(change)), &Default::default()).unwrap(),
+            ChangeTree::Divergent => panic!("a store never lets a change of ours have two visible commits"),
+        }
+    }
+
+    fn other_carries(&mut self, change: &ChangeId, tree: TreeId) {
         loop {
             let head = self.other.head().unwrap();
             let ChangeTree::One(base) = self.other.change_tree(&head, change).unwrap() else { panic!("no tree") };
@@ -112,6 +130,18 @@ impl JjTestHistory {
                 return;
             }
         }
+    }
+
+    /// Someone else puts the change's commit on trunk, and a fetch shows it there: no save may rewrite it now.
+    fn land(&mut self, change: &ChangeId) {
+        let repo = self.other.repo();
+        let commit = repo.show(&Rev::Change(&letters(change))).unwrap().commit_id;
+        let trunk = self.dir.path().join("trunk.git");
+        let host = git::Repo::init_bare(&trunk);
+        repo.authorize_local_remote(&trunk).unwrap();
+        let bridge = git::Repo::open(&repo.git_dir(), &host);
+        bridge.git(&["push", "--quiet", "--force", trunk.to_str().unwrap(), &format!("{commit}:refs/heads/main")]);
+        repo.fetch("origin", trunk.to_str().unwrap(), &Default::default()).unwrap();
     }
 
     fn lose(&mut self) -> Published {
@@ -128,14 +158,14 @@ impl TestHistory for JjTestHistory {
         let repo = Repo::init(&root, BackendKind::Git, &options(Some(7))).unwrap();
         let other = Repo::open(&root, &options(None)).unwrap();
         Self {
-            history: JjHistory::new(repo),
-            other: JjHistory::new(other),
+            history: JjHistory::new(repo, Default::default()),
+            other: JjHistory::new(other, Default::default()),
             interference: 0,
             races: vec![],
             losing: 0,
             longest_losing: 0,
             publisher_locked: Rc::default(),
-            _dir: dir,
+            dir,
         }
     }
 
@@ -163,7 +193,7 @@ impl TestHistory for JjTestHistory {
     }
 
     fn backups(&self) -> Vec<TreeId> {
-        panic!("the store keeps no backups yet")
+        self.history.backups().unwrap()
     }
 }
 
@@ -262,6 +292,22 @@ macro_rules! on_both_histories {
     };
 }
 
+/// Runs each named generic test on the memory history alone: what it tests, a change with several visible commits,
+/// a store never lets happen to a change of ours (I1).
+#[macro_export]
+macro_rules! on_memory_history {
+    ($($name:ident),* $(,)?) => {
+        mod memory_only {
+            $(
+                #[test]
+                fn $name() {
+                    super::$name::<loom_vcs_core::lanes::memory::MemoryHistory>()
+                }
+            )*
+        }
+    };
+}
+
 pub struct Store<H: TestHistory> {
     pub history: H,
     pub backend: MemoryBackend,
@@ -275,9 +321,9 @@ pub type MemoryStore = Store<MemoryHistory>;
 impl<H: TestHistory> Store<H> {
     /// A store whose change holds `files`.
     pub fn with(files: &[(&str, &str)]) -> Self {
-        let backend = MemoryBackend::new();
-        let outside = backend.outside();
         let mut history = H::open();
+        let backend = MemoryBackend::over(history.trees_mut()).unwrap();
+        let outside = backend.outside();
         let change = history.new_change();
         let mut store = Self { history, backend, outside, change };
         store.move_change(files);

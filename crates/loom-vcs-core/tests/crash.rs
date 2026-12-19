@@ -133,6 +133,17 @@ fn run_killed(kind: BackendKind, store: &Path, wc: &Path, point: &str, action: &
     );
 }
 
+/// The child run to its end.
+fn run_child(store: &Path, wc: &Path, action: &[&str]) {
+    let name = wc.file_name().unwrap().to_str().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_loom-vcs-crash-child"))
+        .args([kind_arg(BackendKind::Git), &store.display().to_string(), name, &wc.display().to_string()])
+        .args(action)
+        .output()
+        .expect("running the child");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// The child killed at `point`; for a power cut, then everything under `cut_root` it had not made durable undone.
 fn crash_child_in(cut_root: &Path, kind: BackendKind, store: &Path, wc: &Path, point: &str, cut: Cut, action: &[&str]) {
     let before = tree_under(cut_root);
@@ -252,6 +263,36 @@ fn rebase_crash(point: &str, cut: Cut) {
     assert_consistent(&store, &what);
 }
 
+/// A carry cut anywhere leaves the change and the change above it one visible commit each, the one above on the
+/// change's, with the saved file or without it; the save then runs again to the same end.
+fn carry_crash(point: &str, cut: Cut) {
+    let env = Env::new(BackendKind::Git);
+    let p = prov("a");
+    let root = env.store.root_commit_id();
+    let change = env.store.write_change(&Rev::Commit(&root), &[("f.txt", Some(b"f\n"))], "change", &p).unwrap();
+    let above = env.store.write_change(&Rev::Commit(&change.commit_id), &[("a.txt", Some(b"a\n"))], "above", &p);
+    let above = above.unwrap();
+    let wc = env.wc_path("w");
+    let carry = ["carry", change.change_id.as_str(), "saved.txt", "s\n"];
+
+    crash_child(BackendKind::Git, env.store.root(), &wc, point, cut, &carry);
+
+    let what = format!("{point} {cut:?}");
+    let store = env.reopen();
+    assert_consistent(&store, &what);
+    let stacked = |store: &Repo| {
+        let [now] = &store.change_commits(&change.change_id).unwrap()[..] else { panic!("{what}: one commit") };
+        let [top] = &store.change_commits(&above.change_id).unwrap()[..] else { panic!("{what}: one above") };
+        assert_eq!(store.show(&Rev::Commit(top)).unwrap().parent_commit_ids, vec![now.clone()], "{what}");
+    };
+    stacked(&store);
+    run_child(store.root(), &wc, &carry);
+    stacked(&store);
+    assert_eq!(store.read_file(&Rev::Change(&change.change_id), "saved.txt").unwrap().unwrap(), b"s\n", "{what}");
+    assert_eq!(store.read_file(&Rev::Change(&above.change_id), "saved.txt").unwrap().unwrap(), b"s\n", "{what}");
+    assert_consistent(&store, &what);
+}
+
 fn import_crash(point: &str, cut: Cut) {
     let env = Env::new(BackendKind::Git);
     let source = loom_vcs_fixtures::git::Repo::init(&env.dir.path().join("clone"));
@@ -304,7 +345,7 @@ fn fold_crash(point: &str, cut: Cut) {
 
 /// The store's version, and the number the records hand out next.
 fn records_state(store: Repo) -> (u64, u64) {
-    let history = JjHistory::new(store);
+    let history = JjHistory::new(store, Default::default());
     let head = history.head().unwrap();
     let version = u64::from_be_bytes(head.op.as_bytes()[..8].try_into().unwrap());
     let mut lanes = head.lanes;
@@ -313,7 +354,7 @@ fn records_state(store: Repo) -> (u64, u64) {
 
 /// Records-only writes in this process, each handing out one more number.
 fn write_records(store: Repo, writes: u32) {
-    let mut history = JjHistory::new(store);
+    let mut history = JjHistory::new(store, Default::default());
     for _ in 0..writes {
         loop {
             let head = history.head().unwrap();
@@ -460,6 +501,13 @@ fn a_file_an_update_took_away_stays_away_once_a_later_save_is_durable() {
         store.update("w", &wc, &p).unwrap();
         assert_eq!(file(&wc, "gone.txt"), None, "{left:?}");
         assert_eq!(store.read_file(&Rev::WorkingCopy("w"), "gone.txt").unwrap(), None, "{left:?}");
+    });
+}
+
+#[test]
+fn a_crash_at_any_point_of_a_carry_leaves_each_change_one_commit_and_the_save_can_be_redone() {
+    each(TRANSACTION_POINTS.iter().flat_map(|point| CUTS.iter().map(move |cut| (*point, *cut))), |(point, cut)| {
+        carry_crash(point, *cut)
     });
 }
 
@@ -673,10 +721,10 @@ fn a_bundle_import_keeps_commits_a_killed_writer_had_already_written() {
         let env = Env::new(BackendKind::Git);
         let root = env.store.root();
         let wc = env.wc_path("w");
-        env.store.add_working_copy("w", &wc, None, &prov("a")).unwrap();
         let before = tree_under(root);
         let journal = root.with_extension("flush-journal");
-        run_killed(BackendKind::Git, root, &wc, "head.rename.before", &["write-snapshot", "a.txt", "a\n"], &journal);
+        let write = ["write", &env.store.root_commit_id(), "a.txt", "a\n"];
+        run_killed(BackendKind::Git, root, &wc, "head.rename.before", &write, &journal);
 
         let bridge = env.store.git_dir();
         let git = |args: &[&str]| {
@@ -1351,9 +1399,8 @@ fn a_commit_a_teammate_puts_on_the_branch_during_the_push_of_the_same_one_is_the
     let (status, said) = push.end();
     assert!(status.success(), "it is there: {said}");
     let store = r.env.reopen();
-    let next = store.describe("w", "work v2", &p).unwrap();
-    let pushed = store.push("origin", &r.url(), "work", &Rev::Commit(&next.commit_id), &[], &p);
-    assert!(pushed.unwrap_err().to_string().contains("someone else put there"));
+    let err = store.describe("w", "work v2", &p).unwrap_err();
+    assert!(matches!(err, loom_vcs_core::Error::Immutable(_)), "on a branch someone else put it on: {err}");
     assert_eq!(r.remote_branch("work"), Some(change.commit_id));
 }
 

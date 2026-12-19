@@ -102,7 +102,7 @@ store_test!(provenance_is_on_every_operation_and_queryable_per_agent, |kind| {
     assert!(ops.iter().filter(|o| o.is_snapshot).all(|o| o.attributes.contains_key("loom-vcs.via")));
 });
 
-store_test!(stack_rebase_records_conflicts_resolve_clears_and_undo_reaches_every_state, |kind| {
+store_test!(stack_rebase_records_conflicts_resolve_clears_and_a_restore_never_shows_a_replaced_version, |kind| {
     let env = Env::new(kind);
     let p = prov("a");
     let trunk0 = env
@@ -152,22 +152,15 @@ store_test!(stack_rebase_records_conflicts_resolve_clears_and_undo_reaches_every
     assert!(env.store.show(&Rev::Change(&c3.change_id)).unwrap().conflicted_paths.is_empty());
     let after_resolve = env.store.oplog(1).unwrap()[0].id.clone();
 
-    // Every earlier state comes back, and so does every later one.
-    env.store.restore(&before_rebase, &p).unwrap();
-    let c1_back = env.store.show(&Rev::Change(&c1.change_id)).unwrap();
-    assert_eq!(c1_back.parent_commit_ids, vec![trunk0.commit_id.clone()]);
-    assert!(c1_back.conflicted_paths.is_empty());
-    env.store.update("w", &wc, &p).unwrap();
-    assert_eq!(file(&wc, "f.txt").unwrap(), "one\n");
-
-    env.store.restore(&after_rebase, &p).unwrap();
-    assert_eq!(env.store.show(&Rev::Change(&c1.change_id)).unwrap().conflicted_paths, vec!["f.txt"]);
-
-    env.store.restore(&after_resolve, &p).unwrap();
-    assert!(env.store.show(&Rev::Change(&c1.change_id)).unwrap().conflicted_paths.is_empty());
-    env.store.update("w", &wc, &p).unwrap();
-    assert_eq!(file(&wc, "f.txt").unwrap(), "one\n");
-    assert_eq!(file(&wc, "g.txt").unwrap(), "two\n");
+    // A restore that would show a replaced version of a change again publishes nothing.
+    let before = env.store.oplog(1).unwrap()[0].id.clone();
+    for at in [&before_rebase, &after_rebase] {
+        let err = env.store.restore(at, &p).unwrap_err();
+        assert!(matches!(err, loom_vcs_core::Error::Superseded(_)), "{err}");
+    }
+    assert_eq!(env.store.oplog(1).unwrap()[0].id, before);
+    assert_eq!(after_resolve, before);
+    assert_eq!(env.store.show(&Rev::Change(&c1.change_id)).unwrap().parent_commit_ids, vec![trunk1.commit_id]);
 });
 
 store_test!(unsaved_edits_survive_their_change_moving_underneath, |kind| {
@@ -198,7 +191,7 @@ store_test!(unsaved_edits_survive_their_change_moving_underneath, |kind| {
     assert_eq!(env.store.read_file(&rev, "t.txt").unwrap().unwrap(), b"t1\n");
 });
 
-store_test!(a_bundle_keeps_change_ids_and_a_change_edited_on_both_sides_is_divergent, |kind| {
+store_test!(a_bundle_keeps_change_ids_and_a_change_another_store_wrote_is_not_rewritten_here, |kind| {
     let a = Env::with_seed(kind, 1);
     let b = Env::with_seed(kind, 2);
     let p = prov("a");
@@ -215,16 +208,17 @@ store_test!(a_bundle_keeps_change_ids_and_a_change_edited_on_both_sides_is_diver
     assert_eq!(on_b.commit_id, change.commit_id, "same commit id on both stores");
     assert_eq!(b.store.read_file(&Rev::Change(&change.change_id), "x.txt").unwrap().unwrap(), b"from a\n");
 
-    // Both sides now edit the same change.
+    // The change is a's: b refuses to rewrite it, and takes a's next version as a's.
     let wb = b.wc_path("w");
     b.store.edit_working_copy("w", &wb, &Rev::Change(&change.change_id), &p).unwrap();
-    b.store.describe("w", "edited on b", &p).unwrap();
+    let err = b.store.describe("w", "edited on b", &p).unwrap_err();
+    assert!(matches!(err, loom_vcs_core::Error::Immutable(_)), "{err}");
     let edited_on_a = a.store.describe("w", "edited on a", &p).unwrap();
     let bundle2 = a.dir.path().join("two.bundle");
     a.store.bundle_export(&Rev::Commit(&edited_on_a.commit_id), &[], &bundle2).unwrap();
     b.store.bundle_import(&bundle2, &p).unwrap();
     let commits = b.store.change_commits(&change.change_id).unwrap();
-    assert_eq!(commits.len(), 2, "two versions of one change, neither overwritten: {commits:?}");
+    assert!(commits.contains(&edited_on_a.commit_id), "{commits:?}");
 });
 
 store_test!(an_edit_reverted_and_redone_within_one_second_is_saved_every_time, |kind| {
@@ -365,37 +359,6 @@ fn a_change_cannot_be_rebased_onto_itself_or_its_descendant() {
         assert!(matches!(err, loom_vcs_core::Error::Refused(_)), "{err}");
     }
     assert_eq!(env.store.show(&Rev::Change(&base.change_id)).unwrap(), base, "nothing moved");
-}
-
-#[test]
-fn rebasing_one_version_of_a_divergent_change_returns_the_commit_it_wrote() {
-    let a = Env::with_seed(loom_vcs_core::engine::BackendKind::Git, 1);
-    let b = Env::with_seed(loom_vcs_core::engine::BackendKind::Git, 2);
-    let p = prov("a");
-    let wa = a.wc_path("w");
-    a.store.add_working_copy("w", &wa, None, &p).unwrap();
-    write(&wa, "x.txt", "x\n");
-    a.store.snapshot("w", &wa, &p).unwrap();
-    let change = a.store.describe("w", "shared", &p).unwrap();
-    let bundle = a.dir.path().join("one.bundle");
-    a.store.bundle_export(&Rev::Change(&change.change_id), &[], &bundle).unwrap();
-    b.store.bundle_import(&bundle, &p).unwrap();
-    let wb = b.wc_path("w");
-    b.store.edit_working_copy("w", &wb, &Rev::Change(&change.change_id), &p).unwrap();
-    let on_b = b.store.describe("w", "edited on b", &p).unwrap();
-    let on_a = a.store.describe("w", "edited on a", &p).unwrap();
-    let bundle2 = a.dir.path().join("two.bundle");
-    a.store.bundle_export(&Rev::Commit(&on_a.commit_id), &[], &bundle2).unwrap();
-    b.store.bundle_import(&bundle2, &p).unwrap();
-    assert_eq!(b.store.change_commits(&change.change_id).unwrap().len(), 2, "divergent");
-
-    let root = b.store.root_commit_id();
-    let onto = b.store.write_change(&Rev::Commit(&root), &[("t.txt", Some(b"t\n"))], "trunk", &p).unwrap();
-    let moved = b.store.rebase(&Rev::Commit(&on_b.commit_id), &Rev::Commit(&onto.commit_id), &p).unwrap();
-    assert_eq!(moved.len(), 1, "{moved:?}");
-    assert_eq!(moved[0].parent_commit_ids, vec![onto.commit_id.clone()]);
-    assert_eq!(moved[0].description, "edited on b");
-    assert!(b.store.change_commits(&change.change_id).unwrap().contains(&moved[0].commit_id));
 }
 
 #[test]

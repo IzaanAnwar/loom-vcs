@@ -19,6 +19,9 @@ pub struct Head {
 pub enum ChangeTree {
     /// One visible commit, with this tree.
     One(TreeId),
+    /// One visible commit, with this tree, that no save may rewrite: it is on trunk, a tag or someone else's branch,
+    /// or another store wrote it. A capture is kept whole in a backup instead.
+    Immutable(TreeId),
     /// Several visible commits, from a fetch of rewritten history: loom never picks one.
     Divergent,
     /// No visible commit: the change was abandoned and no rewrite gave the lane a new one.

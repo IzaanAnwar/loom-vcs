@@ -18,12 +18,14 @@
 //!   write <parent> <f> <text> write a file on a commit, as a change of its own
 //!   rebase <change> <commit>  rebase a change (and its descendants) onto a commit
 //!   records <n>               publish n records-only writes, each handing out one more number
+//!   carry <change> <f> <text> save a file into a change through the lanes history, restacking what is above it
 //!   sweep                     sweep the records' nodes
 
 use std::path::Path;
 
 use loom_vcs_core::engine::{BackendKind, Identity, JjHistory, Provenance, Repo, Rev, StoreOptions};
-use loom_vcs_core::lanes::history::{Edit, History as _, Published};
+use loom_vcs_core::lanes::history::{Carry, ChangeTree, Edit, File, History as _, Published};
+use loom_vcs_core::lanes::ids::ChangeId;
 use loom_vcs_core::network::Network;
 
 fn main() {
@@ -48,8 +50,29 @@ fn main() {
         return;
     }
     let store = Repo::open(Path::new(store), &opts).expect("opening the store");
+    let prov: Provenance = [("loom-vcs.via".to_string(), "crash-child".to_string())].into();
+    if let ("carry", [change, file, text]) = (action.as_str(), rest) {
+        let letters = jj_lib::backend::ChangeId::try_from_reverse_hex(change).expect("a change id");
+        let letters = jj_lib::object_id::ObjectId::as_bytes(&letters);
+        let change = ChangeId::new(letters).expect("a change id");
+        let mut history = JjHistory::new(store, prov);
+        loop {
+            let head = history.head().expect("reading the head");
+            let Ok(ChangeTree::One(base)) = history.change_tree(&head, &change) else {
+                eprintln!("the change has no one commit to save into");
+                std::process::exit(1);
+            };
+            let edits = [(file.clone(), Some(File::normal(text.as_bytes())))];
+            let captured = history.trees_mut().edit(&base, &edits).expect("writing the tree");
+            let carry = Carry { change: change.clone(), base, captured };
+            let edit = Edit { lanes: head.lanes, carries: vec![carry], backups: vec![] };
+            if let Published::Done(_) = history.publish(&head, edit).expect("publishing") {
+                return;
+            }
+        }
+    }
     if let ("records", [n]) = (action.as_str(), rest) {
-        let mut history = JjHistory::new(store);
+        let mut history = JjHistory::new(store, Default::default());
         for _ in 0..n.parse::<u32>().expect("a count") {
             loop {
                 let head = history.head().expect("reading the head");
@@ -63,7 +86,6 @@ fn main() {
         }
         return;
     }
-    let prov: Provenance = [("loom-vcs.via".to_string(), "crash-child".to_string())].into();
     let wc_path = Path::new(wc_path);
     let result = match (action.as_str(), rest) {
         ("snapshot", []) => store.snapshot(wc, wc_path, &prov).map(|_| ()),
