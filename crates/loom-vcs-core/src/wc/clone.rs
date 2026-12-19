@@ -821,7 +821,8 @@ mod tests {
     }
 
     /// A file made through each later rung of the ladder, with the rungs before it refused as a volume that cannot clone
-    /// refuses them: the copy is whole, with the mode it had.
+    /// refuses them: the copy is whole, with the mode it had. The test's own volume may refuse a rung too (ext4 has no
+    /// FICLONE), so a rung is only known to be used when every rung before it is refused.
     #[cfg(all(unix, feature = "test-fault"))]
     #[test]
     fn a_refused_rung_moves_the_file_down_the_ladder_and_the_copy_is_whole() {
@@ -831,12 +832,12 @@ mod tests {
         std::fs::write(dir.path().join("a"), vec![5u8; 300_000]).unwrap();
         std::fs::set_permissions(dir.path().join("a"), std::fs::Permissions::from_mode(0o751)).unwrap();
         let ladder = file_ladder();
-        for (n, expected) in ladder.iter().enumerate() {
+        for n in 0..ladder.len() {
             let to = std::ffi::CString::new(format!("copy-{n}")).unwrap();
             let used =
                 refusing(&ladder[..n], || clone_file_at(At::new(&root, c"a"), At::new(&root, &to), 0o751, ladder))
                     .unwrap();
-            assert_eq!(used, *expected, "with {:?} refused", &ladder[..n]);
+            assert!(ladder[n..].contains(&used), "with {:?} refused, {} was used", &ladder[..n], used.name());
             let made = dir.path().join(to.to_str().unwrap());
             assert_eq!(std::fs::read(&made).unwrap(), vec![5u8; 300_000], "{} copied it whole", used.name());
             assert_eq!(std::fs::metadata(&made).unwrap().permissions().mode() & 0o7777, 0o751);
