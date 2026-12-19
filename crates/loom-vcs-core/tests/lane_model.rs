@@ -249,6 +249,7 @@ fn each_prune_guard_removed_gives_a_counterexample() {
         (PruneWeakening::NoContainment, Names, "contained"),
         (PruneWeakening::NoMoveCheck, Names, "foreign put back"),
         (PruneWeakening::NoMoveBack, Names, "foreign put back"),
+        (PruneWeakening::IgnoredNotBackedUp, Writes, "nothing lost"),
         (PruneWeakening::NoMoveFence, Names, "record outlives generation"),
         (PruneWeakening::NoRootFence, Names, "record outlives generation"),
         (PruneWeakening::WholeAfterRemovalBegan, Writes, "no false deletion"),
@@ -278,6 +279,9 @@ fn the_engine_follows_the_prune_model_on_each_example() {
         (Writes, "changed after capture left"),
         (Writes, "lane capture during walk"),
         (Writes, "captured meanwhile"),
+        (Writes, "ignored backed up"),
+        (Writes, "cache removed"),
+        (Writes, "held kept"),
         (Cut, "resumed after removal began"),
         (Unreadable, "unreadable left"),
     ];
@@ -301,6 +305,8 @@ fn the_engine_parts_from_a_prune_counterexample_where_the_guard_acts() {
         (PruneWeakening::NoCtimeCheck, Writes, "nothing lost", PruneStep::Remove, "files"),
         (PruneWeakening::NoCaptureSet, Names, "nothing lost", PruneStep::Remove, "step"),
         (PruneWeakening::NoMoveCheck, Names, "foreign put back", PruneStep::Move, "step"),
+        (PruneWeakening::NoMoveBack, Names, "foreign put back", PruneStep::Move, "foreign"),
+        (PruneWeakening::IgnoredNotBackedUp, Writes, "nothing lost", PruneStep::Commit, "backups"),
         (PruneWeakening::LaneCaptureIgnoresState, Writes, "no false deletion", PruneStep::Remove, "change"),
     ];
     let mut parted_elsewhere = vec![];

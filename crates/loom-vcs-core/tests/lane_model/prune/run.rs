@@ -8,7 +8,9 @@ use loom_vcs_core::lanes::decide::prune::{
 use loom_vcs_core::lanes::engine::PruneStep;
 
 use super::fs::{Bytes, Kind, Name, Obj};
-use super::{CaptureSet, FRESH, Outcome, PRUNE, PruneModel, ROOT, SLOT, SLOTS, Saved, Seen, State, Weakening};
+use super::{
+    CaptureSet, Class, FRESH, Outcome, PRUNE, PruneModel, ROOT, SLOT, SLOTS, Saved, Seen, State, Weakening, class,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Run {
@@ -256,7 +258,7 @@ impl PruneModel {
                     s.seen.insert(Seen::CapturedMeanwhile);
                     return end(s, Outcome::Kept);
                 }
-                commit_capture(s, run);
+                commit_capture(s, run, weak);
                 Some(Step::List { delete: true })
             }
             Step::DeleteNext => self.delete_next(s, run),
@@ -299,7 +301,12 @@ impl PruneModel {
             },
             Step::RemoveRoot { name } => {
                 match s.fs.at(PRUNE, name) {
-                    Some(now) if s.fs.is_empty_dir(now) => _ = s.fs.unlink(PRUNE, name),
+                    Some(now) if s.fs.is_empty_dir(now) => {
+                        if now != ROOT {
+                            s.seen.insert(Seen::ResidueRootSwap);
+                        }
+                        s.fs.unlink(PRUNE, name);
+                    }
                     Some(_) => {
                         s.seen.insert(Seen::Left(Left::NotEmpty.into()));
                         return end(s, Outcome::Partial { lasting: false });
@@ -364,6 +371,10 @@ impl PruneModel {
                 other => other,
             };
         }
+        if matches!(row, Next::Move(_) | Next::Capture(_)) && s.held {
+            s.seen.insert(Seen::HeldKept);
+            return end(s, Outcome::Kept);
+        }
         match row {
             Next::Move(mode) => {
                 run.mode = mode;
@@ -401,6 +412,12 @@ impl PruneModel {
             Kind::Dir { .. } => {
                 run.met.insert(name);
                 Step::CaptureOpenDir { dir, name, seen: obj }
+            }
+            Kind::File { ctime, .. } if class(name) == Class::Cache => {
+                run.met.insert(name);
+                let captured = Captured::Saved { ctime: i128::from(ctime) };
+                run.capture.insert(obj, Saved { captured, bytes: None, name });
+                Step::CaptureNext
             }
             Kind::File { .. } => {
                 run.met.insert(name);
@@ -490,7 +507,7 @@ fn leave(s: &mut State, run: &mut Run, why: Left) {
 }
 
 /// Saves the capture and records that removal began. Only a whole capture reads an absent file as deleted.
-fn commit_capture(s: &mut State, run: &Run) {
+fn commit_capture(s: &mut State, run: &Run, weakening: Weakening) {
     let mut changed = false;
     if run.mode == Capture::Whole {
         let deleted: Vec<Name> = s.tree.iter().copied().filter(|p| !run.met.contains(p)).collect();
@@ -502,7 +519,15 @@ fn commit_capture(s: &mut State, run: &Run) {
     }
     let save = s.last_capture + 1;
     for (obj, saved) in &run.capture {
-        if let (Captured::Saved { .. }, Some(bytes)) = (saved.captured, saved.bytes) {
+        if let (Captured::Saved { .. }, Some(bytes)) = (saved.captured, saved.bytes)
+            && class(saved.name) == Class::Ignored
+        {
+            if weakening != Weakening::IgnoredNotBackedUp {
+                s.backups.push(bytes);
+                s.stored.insert((*obj, bytes));
+                s.seen.insert(Seen::IgnoredBackedUp);
+            }
+        } else if let (Captured::Saved { .. }, Some(bytes)) = (saved.captured, saved.bytes) {
             if let Some(&(now, by)) = s.change.get(&saved.name) {
                 s.undone |= by > run.since && now != bytes;
             }
@@ -535,6 +560,8 @@ fn unlink(s: &mut State, run: &mut Run, dir: Obj, name: Name, seen: Obj, ctime: 
         s.seen.insert(Seen::ResidueSwap);
     } else if now_ctime != ctime {
         s.seen.insert(Seen::ResidueWrite);
+    } else if class(name) == Class::Cache {
+        s.seen.insert(Seen::CacheRemoved);
     } else if !s.stored.contains(&(now, bytes)) {
         s.lost = true;
     }

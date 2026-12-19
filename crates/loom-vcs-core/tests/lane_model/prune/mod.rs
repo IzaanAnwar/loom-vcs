@@ -1,12 +1,21 @@
 //! The model of a prune, one system call per step, against processes that write, swap, plant, mount and move
 //! entries between any two of them, kills, power cuts, and lane operations that run while the walks do.
 //!
-//! The generation is a root with a file `a` and a directory `d` holding a file `c`. A file outside it can be swapped
-//! in. Each file is read in two chunks, and timestamps tick coarsely: many events share one tick.
+//! The generation is a root with a file `a` and a directory `d` holding a file `c`; in the Writes scenario also an
+//! ignored file `i`, which a prune saves to a backup, and a declared cache entry `k`, which it removes unread. A file
+//! outside it can be swapped in, and an empty directory outside can be swapped with the root in the prune area. Each
+//! file is read in two chunks, and timestamps tick coarsely: many events share one tick. A process can take hold of
+//! the generation, which keeps it from a run that has not yet moved or read it.
+//!
+//! One run goes at a time: that is the prune lock, which the backend's lock gives. Lane operations act at every step,
+//! even where the engine holds the copy lock and they would wait, so the properties hold without that lock; the
+//! replay mode keeps them out of it, as the engine does.
 //!
 //! Properties:
-//! - `nothing lost`: loom removes a file only if the bytes it holds were saved, or it is the stated residue: a file
-//!   that was swapped in or written to between loom's last check of its name and the unlink.
+//! - `nothing lost`: loom removes a file only if the bytes it holds were saved, to the change or to a backup, or it is
+//!   a declared cache, or it is the stated residue: a file that was swapped in or written to between loom's last check
+//!   of its name and the unlink. An empty directory swapped with the root between its check and its removal is
+//!   removed in its place, which loses a name and no bytes.
 //! - `contained`: nothing on another mount is removed.
 //! - `no false deletion`: no capture, by a prune or by a lane operation running beside it, records as deleted a file
 //!   loom removed.
@@ -69,6 +78,11 @@ pub const NAME_MF: Name = 7;
 pub const NAME_X: Name = 8;
 pub const NAME_G: Name = 9;
 pub const NAME_H: Name = 10;
+/// An ignored file that is not a cache, and a declared cache entry, at the top of the generation.
+pub const NAME_I: Name = 11;
+pub const NAME_K: Name = 12;
+/// An empty directory outside, which a swap exchanges with the root in the prune area.
+pub const NAME_E: Name = 13;
 /// The first fresh name in the prune area; each run that moves the generation takes the next.
 pub const FRESH: Name = 16;
 
@@ -79,11 +93,30 @@ const FOREIGN: Bytes = (9, 9);
 const WRITTEN: u8 = 20;
 const PLANT: u8 = 40;
 
+/// Where a file's bytes go when a capture saves it, by its path, as ignore rules decide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// Tracked, or untracked and not ignored: into the change.
+    Change,
+    /// Ignored and not a cache: into a backup.
+    Ignored,
+    /// A declared cache: removed unread.
+    Cache,
+}
+
+pub fn class(name: Name) -> Class {
+    match name {
+        NAME_I => Class::Ignored,
+        NAME_K => Class::Cache,
+        _ => Class::Change,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Scenario {
     /// Swaps, plants, a mount, a move out and a hard link.
     Names,
-    /// Writes, ticks of the clock and lane operations.
+    /// Writes, ticks of the clock, a holder and lane operations.
     Writes,
     /// One power cut, and one write, plant or swap.
     Cut,
@@ -111,6 +144,8 @@ pub enum Weakening {
     NoMoveCheck,
     /// A run that moved something foreign out of the slot leaves it in the prune area and only reports it.
     NoMoveBack,
+    /// A prune saves an ignored file that is not a cache nowhere, as if it were one.
+    IgnoredNotBackedUp,
     /// The slots and the prune area are not flushed after the move.
     NoMoveFence,
     /// The prune area is not flushed after the root is removed.
@@ -143,6 +178,8 @@ pub enum Spot {
     A,
     D,
     C,
+    /// The root's entry in the prune area, exchanged with the empty directory outside.
+    Root,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -151,7 +188,9 @@ pub enum Action {
     Step,
     LaneStep,
     Kill,
-    Cut { kept_on_disk: u8 },
+    Cut {
+        kept_on_disk: u8,
+    },
     Tick,
     Swap(Spot),
     Plant,
@@ -160,6 +199,8 @@ pub enum Action {
     MoveOut,
     HardLink,
     Write(Name),
+    /// A process takes hold of the generation: a descriptor, a working directory.
+    Acquire,
     LaneCapture,
 }
 
@@ -180,6 +221,12 @@ pub enum Outcome {
 pub enum Seen {
     ResidueSwap,
     ResidueWrite,
+    /// An empty directory swapped with the root after its check was removed in its place.
+    ResidueRootSwap,
+    IgnoredBackedUp,
+    CacheRemoved,
+    /// A run found the generation held before moving or reading it, and kept it.
+    HeldKept,
     Left(LeftKind),
     MovedBack,
     StrandedReported,
@@ -231,8 +278,12 @@ pub struct State {
     clock: u8,
     /// The durable record: `None` once cleared.
     record: Option<Recorded>,
-    /// Every (file, bytes) a saved capture holds.
+    /// Every (file, bytes) a saved capture holds, in the change or a backup.
     stored: BTreeSet<(Obj, Bytes)>,
+    /// The bytes of the ignored file each backup holds, oldest first.
+    backups: Vec<Bytes>,
+    /// Whether a process holds the generation.
+    held: bool,
     /// The paths the change holds.
     tree: BTreeSet<Name>,
     /// The bytes the change holds at each path, and the save that wrote them.
@@ -296,6 +347,19 @@ impl PruneModel {
         {
             fs.link(dir, name, obj);
         }
+        match self.scenario {
+            Scenario::Writes => {
+                for name in [NAME_I, NAME_K] {
+                    let obj = fs.make(file(UNSAVED));
+                    fs.link(ROOT, name, obj);
+                }
+            }
+            Scenario::Names => {
+                let empty = fs.make(Kind::Dir { mount: false });
+                fs.link(OUT, NAME_E, empty);
+            }
+            Scenario::Cut | Scenario::Unreadable => {}
+        }
         for dir in [SLOTS, PRUNE, OUT, ROOT, D] {
             fs.fsync(dir);
         }
@@ -305,6 +369,8 @@ impl PruneModel {
             clock: 1,
             record: Some(Recorded::Retired),
             stored: [(A, SAVED), (C, SAVED)].into_iter().collect(),
+            backups: vec![],
+            held: false,
             tree: [NAME_A, NAME_C].into_iter().collect(),
             change: [(NAME_A, (SAVED, 0)), (NAME_C, (SAVED, 0))].into_iter().collect(),
             last_capture: 0,
@@ -332,11 +398,11 @@ impl PruneModel {
         let from = actions.len();
         match self.scenario {
             Scenario::Names => {
-                actions.extend([Spot::Slot, Spot::A, Spot::D, Spot::C].map(Action::Swap));
+                actions.extend([Spot::Slot, Spot::A, Spot::D, Spot::C, Spot::Root].map(Action::Swap));
                 actions.extend([Action::Plant, Action::PlantInPrune, Action::Mount, Action::MoveOut, Action::HardLink]);
             }
             Scenario::Writes => {
-                actions.extend([Action::Write(NAME_A), Action::Write(NAME_C)]);
+                actions.extend([Action::Write(NAME_A), Action::Write(NAME_C), Action::Write(NAME_I), Action::Acquire]);
                 if s.record.is_some() && s.lane.is_none() {
                     actions.push(Action::LaneCapture);
                 }
@@ -452,6 +518,7 @@ impl PruneModel {
         match self.scenario {
             Scenario::Names => vec![
                 witness!("swap in the gap", Seen::ResidueSwap),
+                witness!("root swap in the gap", Seen::ResidueRootSwap),
                 witness!("not empty left", Seen::Left(L::NotEmpty)),
                 witness!("stranded reported", Seen::StrandedReported),
                 witness!("stranded by a kill listed", Seen::StrandedByKillListed),
@@ -464,6 +531,9 @@ impl PruneModel {
             ],
             Scenario::Writes => vec![
                 witness!("write in the gap", Seen::ResidueWrite),
+                witness!("ignored backed up", Seen::IgnoredBackedUp),
+                witness!("cache removed", Seen::CacheRemoved),
+                witness!("held kept", Seen::HeldKept),
                 witness!("unstable left", Seen::Left(L::Unstable)),
                 witness!("racy left", Seen::Left(L::Racy)),
                 witness!("changed after capture left", Seen::Left(L::ChangedAfterCapture)),

@@ -3,8 +3,8 @@
 
 use super::fs::{Bytes, Kind, Name, Obj};
 use super::{
-    Action, NAME_A, NAME_C, NAME_D, NAME_G, NAME_H, NAME_M, NAME_MF, NAME_P, NAME_X, OUT, PLANT, PLANTED, PRUNE,
-    PruneModel, ROOT, SLOT, SLOTS, Seen, Spot, State, WRITTEN, Weakening,
+    Action, Class, NAME_A, NAME_C, NAME_D, NAME_E, NAME_G, NAME_H, NAME_I, NAME_M, NAME_MF, NAME_P, NAME_X, OUT, PLANT,
+    PLANTED, PRUNE, PruneModel, ROOT, SLOT, SLOTS, Seen, Spot, State, WRITTEN, Weakening, class,
 };
 use loom_vcs_core::lanes::decide::prune::State as Recorded;
 
@@ -16,8 +16,12 @@ pub fn act(s: &mut State, event: Action, model: &PruneModel) -> bool {
     match event {
         Action::Swap(spot) => {
             let Some(place) = spot_place(s, spot) else { return false };
-            s.fs.exchange(place, (OUT, NAME_X))
+            let outside = if spot == Spot::Root { (OUT, NAME_E) } else { (OUT, NAME_X) };
+            s.fs.exchange(place, outside)
         }
+        Action::Acquire => !std::mem::replace(&mut s.held, true),
+        // A directory that was removed takes no new entry, even from a process whose working directory it was.
+        Action::Plant | Action::Mount if root_removed(s) => false,
         Action::Plant => {
             let plant = s.fs.make(Kind::File { bytes: (PLANT, PLANT), ctime: s.clock, readable: true });
             s.fs.link(ROOT, NAME_P, plant)
@@ -68,12 +72,17 @@ pub fn act(s: &mut State, event: Action, model: &PruneModel) -> bool {
     }
 }
 
+fn root_removed(s: &State) -> bool {
+    [SLOTS, PRUNE, OUT].into_iter().all(|dir| s.fs.name_of(dir, ROOT).is_none())
+}
+
 fn spot_place(s: &State, spot: Spot) -> Option<(Obj, u8)> {
     Some(match spot {
         Spot::Slot => (SLOTS, SLOT),
         Spot::A => (ROOT, NAME_A),
         Spot::D => (ROOT, NAME_D),
         Spot::C => (s.fs.at(ROOT, NAME_D)?, NAME_C),
+        Spot::Root => (PRUNE, s.fs.name_of(PRUNE, ROOT)?),
     })
 }
 
@@ -82,6 +91,7 @@ fn by_path(s: &State, name: u8) -> Option<Obj> {
     let file = match name {
         NAME_A => s.fs.at(ROOT, NAME_A)?,
         NAME_C => s.fs.at(s.fs.at(ROOT, NAME_D)?, NAME_C)?,
+        NAME_I => s.fs.at(ROOT, NAME_I)?,
         _ => return None,
     };
     matches!(s.fs.kind(file), Kind::File { .. }).then_some(file)
@@ -154,7 +164,7 @@ pub fn save_in_change(s: &mut State, name: Name, bytes: Bytes, save: u8) -> bool
     true
 }
 
-/// Every readable file under the root, on the root's mount.
+/// Every readable file under the root, on the root's mount, that goes into the change.
 fn read_all(s: &State) -> (Vec<u8>, Vec<(Obj, Name, Bytes)>) {
     let (mut met, mut read) = (vec![], vec![]);
     let mut dirs = vec![ROOT];
@@ -164,6 +174,7 @@ fn read_all(s: &State) -> (Vec<u8>, Vec<(Obj, Name, Bytes)>) {
             match s.fs.kind(obj) {
                 Kind::Dir { mount: false } => dirs.push(obj),
                 Kind::Dir { mount: true } => {}
+                Kind::File { .. } if class(name) != Class::Change => {}
                 Kind::File { bytes, readable, .. } => {
                     met.push(name);
                     if readable {

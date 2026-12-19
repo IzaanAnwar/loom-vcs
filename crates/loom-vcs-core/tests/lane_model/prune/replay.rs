@@ -4,13 +4,13 @@
 //! The model takes one system call per step, the engine one backend call per step, so the two meet where an engine
 //! step begins, and at the backend's read and root hooks. The engine runs its step when the model leaves the system
 //! calls that step stands for. Where they meet, both must hold the same record state, the generation in the same
-//! place, the same files in it with the same bytes, the same bytes in the change, and a new last capture exactly when
-//! the other has one; a run that ends must end the same way.
+//! place, the same files in it with the same bytes, the same bytes in the change and in the backups of the ignored
+//! file, and a new last capture exactly when the other has one; a run that ends must end the same way.
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 
-use loom_vcs_core::lanes::backend::CopyBackend;
+use loom_vcs_core::lanes::backend::{CopyBackend, HeldBy};
 use loom_vcs_core::lanes::decide::area::AreaEntry;
 use loom_vcs_core::lanes::engine::{Disposition, PausedPrune, PruneOptions, PruneStep, Pruning};
 use loom_vcs_core::lanes::history::History;
@@ -19,17 +19,29 @@ use loom_vcs_core::lanes::lane::Binding;
 use loom_vcs_core::lanes::memory::{Act, During};
 
 use super::fs::{Bytes, Kind, Name};
-use super::{Action, Meet, NAME_A, NAME_C, NAME_D, NAME_P, Outcome, PRUNE, ROOT, SLOT, SLOTS, Scenario, Spot, State};
+use super::{
+    Action, Meet, NAME_A, NAME_C, NAME_D, NAME_I, NAME_K, NAME_P, Outcome, PRUNE, ROOT, SLOT, SLOTS, Scenario, Spot,
+    State,
+};
 use crate::divergence::{Divergence, agree};
 use crate::fixture::Store;
 
-/// The model's files by the memory backend's paths.
-const FILES: [(Name, &str); 3] = [(NAME_A, "a"), (NAME_C, "d/c"), (NAME_P, "p")];
+/// The model's files by the memory backend's paths: the two it saved, the plant, the ignored file and the cache entry.
+const FILES: [(Name, &str); 5] = [(NAME_A, "a"), (NAME_C, "d/c"), (NAME_P, "p"), (NAME_I, "i"), (NAME_K, "k")];
 const THEIRS: &[u8] = b"theirs";
 
-/// Replays `path` from its first state. A harness fault, a path the replay cannot follow, panics; a difference
-/// between the engine and the model is the `Divergence`.
+/// Replays `path` from its first state. A harness fault, a path the replay cannot follow, panics with the path's
+/// steps; a difference between the engine and the model is the `Divergence`.
 pub fn replay(scenario: Scenario, path: &[(State, Option<Action>)]) -> Result<(), Divergence<PruneStep>> {
+    let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay_path(scenario, path)));
+    replayed.unwrap_or_else(|cause| {
+        let cause =
+            cause.downcast_ref::<String>().cloned().or_else(|| cause.downcast_ref::<&str>().map(|s| s.to_string()));
+        panic!("{scenario:?}: {cause:?}\n{}", describe(path))
+    })
+}
+
+fn replay_path(scenario: Scenario, path: &[(State, Option<Action>)]) -> Result<(), Divergence<PruneStep>> {
     let mut replay = Replay::new(scenario);
     replay.check(&path[0].0)?;
     for (n, pair) in path.windows(2).enumerate() {
@@ -73,12 +85,15 @@ impl Replay {
     fn new(scenario: Scenario) -> Self {
         let saved = bytes((0, 0));
         let mut store = Store::with(&[("a", &saved), ("d/c", &saved)]);
+        store.backend.ignore("i");
+        store.backend.cache("k");
         let copy = store.create("copy");
         let old = store.lane(copy).live.expect("a live generation").binding;
         store.move_change(&[("a", &saved), ("d/c", &saved), ("x", "moved")]);
         assert!(store.lanes().update(copy).unwrap().published);
         let unsaved = bytes((1, 1));
-        for (_, path) in &FILES[..2] {
+        let written = if scenario == Scenario::Writes { ["a", "d/c", "i", "k"].as_slice() } else { &["a", "d/c"] };
+        for path in written {
             store.outside.write(&old, path, Some(unsaved.as_bytes())).unwrap();
         }
         if scenario == Scenario::Unreadable {
@@ -179,6 +194,10 @@ impl Replay {
                 self.store.lanes().update(self.copy).unwrap();
                 return;
             }
+            Action::Acquire => {
+                outside.hold(&self.binding, HeldBy::Descriptor).unwrap();
+                return;
+            }
             other => panic!("{other:?} is not in the replay mode"),
         };
         match meet {
@@ -197,6 +216,8 @@ impl Replay {
         self.agree("record", model.record, record.as_ref().map(|r| r.prune))?;
         let location = self.engine_location();
         self.agree("location", model_location(model), location)?;
+        let foreign = self.engine_foreign();
+        self.agree("foreign", model_foreign(model), foreign)?;
         self.agree("files", model_files(model), self.engine_files())?;
         let change = |path: &str| self.store.change_file(path);
         let model_change: BTreeMap<&str, String> =
@@ -204,6 +225,8 @@ impl Replay {
         let engine_change: BTreeMap<&str, String> =
             FILES.iter().filter_map(|(_, path)| change(path).map(|b| (*path, b))).collect();
         self.agree("change", model_change, engine_change)?;
+        let model_backups: Vec<String> = model.backups.iter().map(|b| bytes(*b)).collect();
+        self.agree("backups", model_backups, self.engine_backups())?;
         let Some(record) = record else { return Ok(()) };
         let engine = record.last_capture;
         match self.captures.get(&model.last_capture) {
@@ -240,6 +263,23 @@ impl Replay {
         location
     }
 
+    /// Whether something else is in the generation's slot, and how many entries the prune area holds besides it.
+    fn engine_foreign(&mut self) -> (bool, usize) {
+        let items = self.store.backend.area(&self.place).unwrap();
+        let theirs: Vec<AreaEntry> =
+            items.into_iter().filter(|item| item.binding != self.binding).map(|item| item.entry).collect();
+        let slot =
+            theirs.iter().any(|entry| matches!(entry, AreaEntry::Slot { generation, .. } if *generation == self.slot));
+        (slot, theirs.iter().filter(|entry| **entry == AreaEntry::Prune).count())
+    }
+
+    /// The ignored file in each backup, oldest first.
+    fn engine_backups(&self) -> Vec<String> {
+        let trees = self.store.history.trees();
+        let ignored = self.store.history.backups().iter().filter_map(|tree| trees.file(tree, "i").unwrap());
+        ignored.map(|file| String::from_utf8(file.bytes.to_vec()).expect("text")).collect()
+    }
+
     fn engine_files(&self) -> BTreeMap<&'static str, String> {
         let trees = self.store.history.trees();
         FILES
@@ -261,6 +301,11 @@ fn bytes((first, second): Bytes) -> String {
     format!("{first}.{second}")
 }
 
+fn model_foreign(s: &State) -> (bool, usize) {
+    let slot = s.fs.at(SLOTS, SLOT).is_some_and(|obj| obj != ROOT);
+    (slot, s.fs.list(PRUNE).into_iter().filter(|name| s.fs.at(PRUNE, *name) != Some(ROOT)).count())
+}
+
 fn model_location(s: &State) -> &'static str {
     if s.fs.at(SLOTS, SLOT) == Some(ROOT) {
         "slot"
@@ -278,7 +323,8 @@ fn model_files(s: &State) -> BTreeMap<&'static str, String> {
         _ => None,
     };
     let c = s.fs.at(ROOT, NAME_D).and_then(|d| s.fs.at(d, NAME_C));
-    [at("a", s.fs.at(ROOT, NAME_A)), at("d/c", c), at("p", s.fs.at(ROOT, NAME_P))].into_iter().flatten().collect()
+    let top = FILES.into_iter().filter(|(name, _)| *name != NAME_C).map(|(name, path)| at(path, s.fs.at(ROOT, name)));
+    top.chain([at("d/c", c)]).flatten().collect()
 }
 
 fn kind(outcome: Outcome) -> &'static str {
