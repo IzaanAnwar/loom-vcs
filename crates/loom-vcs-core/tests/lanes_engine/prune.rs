@@ -2,16 +2,16 @@
 //! changed since is removed, every run resumes from what it finds, and a close never prunes a copy it did not mean.
 
 use loom_vcs_core::Error;
-use loom_vcs_core::lanes::backend::{CopyBackend, HeldBy, Measure, PruneCapture};
+use loom_vcs_core::lanes::backend::{Capture, CopyBackend, HeldBy, Measure, PruneCapture};
 use loom_vcs_core::lanes::decide::Obstruction;
 use loom_vcs_core::lanes::decide::area::AreaEntry;
-use loom_vcs_core::lanes::decide::prune::{Capture, Left, Location, State as PruneState};
+use loom_vcs_core::lanes::decide::prune::{Left, Location, State as PruneState};
 use loom_vcs_core::lanes::engine::{
     ArchiveOutcome, CloseTarget, Disposition, GenerationReport, Kept, Op, PausedPrune, PruneOptions, PruneReport,
     PruneStep, Pruning, Step, Why, close, close_target, costs, prune,
 };
 use loom_vcs_core::lanes::history::{Edit, File, History, Published};
-use loom_vcs_core::lanes::ids::{CopyId, GenId};
+use loom_vcs_core::lanes::ids::{CopyId, GenId, TreeId};
 use loom_vcs_core::lanes::lane::{Binding, Pending, PendingKind, Retired};
 use loom_vcs_core::lanes::lane_store::LaneRoot;
 use loom_vcs_core::lanes::memory::{Act, During, Outside};
@@ -374,18 +374,19 @@ fn a_carried_ignored_file_is_backed_up_before_its_generation_is_freed<D: Disk>()
 }
 
 /// A sound read is not enough to remove a file: the walk leaves every file whose bytes what the commit saved does not
-/// hold, as when the backup misses an ignored file the read admitted, or the saved tree holds other bytes at its path.
-#[test]
-fn a_file_the_committed_trees_do_not_hold_is_left_in_place() {
-    type Tamper = fn(&mut Store, PruneCapture) -> PruneCapture;
-    let no_backup: Tamper = |_, honest| PruneCapture { ignored: None, ..honest };
-    let other_bytes: Tamper = |store, honest| {
+/// hold, as when the backup misses an ignored file the read admitted, or the saved tree misses the file or holds other
+/// bytes at its path.
+fn a_file_the_committed_trees_do_not_hold_is_left_in_place<D: Disk>() {
+    type Tamper<D> = fn(&mut Store<D>, &TreeId, PruneCapture) -> PruneCapture;
+    let no_backup: Tamper<D> = |_, _, honest| PruneCapture { ignored: None, ..honest };
+    let missing: Tamper<D> = |_, since, honest| PruneCapture { tree: since.clone(), ..honest };
+    let other_bytes: Tamper<D> = |store, _, honest| {
         let edit = [("late.txt".to_string(), Some(File::normal(&b"other"[..])))];
         PruneCapture { tree: store.history.trees_mut().edit(&honest.tree, &edit).unwrap(), ..honest }
     };
-    for (tamper, path) in [(no_backup, "notes/n.txt"), (other_bytes, "late.txt")] {
-        let (mut store, copy, old) = retired_one::<Outside>();
-        store.backend.ignore("notes/");
+    for (tamper, path) in [(no_backup, "notes/n.txt"), (missing, "late.txt"), (other_bytes, "late.txt")] {
+        let (mut store, copy, old) = retired_one::<D>();
+        store.ignore("notes/");
         store.outside.write(&old, "notes/n.txt", Some(b"mine")).unwrap();
         let retired = store.retired(copy).remove(0);
         let since = &retired.last_capture;
@@ -394,7 +395,7 @@ fn a_file_the_committed_trees_do_not_hold_is_left_in_place() {
             .capture_for_prune(store.history.trees_mut(), &retired.generation, since, Capture::Whole)
             .unwrap();
         assert!(honest.set.left.is_empty(), "every read was admitted: {honest:?}");
-        let committed = tamper(&mut store, honest);
+        let committed = tamper(&mut store, since, honest);
 
         let left = store.backend.remove_captured(store.history.trees(), &retired.generation, &committed).unwrap();
         assert_eq!(left, vec![(path.to_string(), Left::NotSaved)], "only {path} is not held");
@@ -731,6 +732,7 @@ on_both_backends!(
     a_carried_file_that_cannot_be_read_is_left,
     a_carried_ignored_file_is_backed_up_before_its_generation_is_freed,
     a_file_both_sides_moved_is_kept_whole_in_the_conflict_before_its_generation_is_freed,
+    a_file_the_committed_trees_do_not_hold_is_left_in_place,
     an_ignored_file_written_after_removal_began_is_backed_up_before_it_is_removed,
     a_name_two_closed_copies_had_resolves_to_neither,
     a_prune_dropped_between_any_two_steps_is_finished_by_the_next_run,

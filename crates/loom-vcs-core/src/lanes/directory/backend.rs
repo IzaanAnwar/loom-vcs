@@ -6,7 +6,7 @@ use super::identity::Identity;
 use super::settled;
 use super::sys;
 use crate::lanes::backend::{
-    AreaItem, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, Holders, Moved, PruneCapture, RootRemoval, Size,
+    AreaItem, Capture, CopyBackend, CopyLock, Epoch, Holders, Moved, PruneCapture, RootRemoval, Size,
 };
 use crate::lanes::decide::Found;
 use crate::lanes::decide::prune::{Left, Location};
@@ -80,10 +80,6 @@ impl CopyBackend for DirectoryBackend {
         self.capture_generation(trees, generation, since, mode)
     }
 
-    fn archive_ignored(&mut self, trees: &mut dyn Trees, generation: &Gen) -> Result<Option<TreeId>> {
-        self.archive_generation(trees, generation)
-    }
-
     /// A directory cannot tell which generations were written since a capture without a walk, so it lists every
     /// generation loom built that is still in its area, each at the same epoch: a capture of one that holds nothing
     /// new changes nothing.
@@ -155,8 +151,13 @@ impl CopyBackend for DirectoryBackend {
         self.capture_retired(trees, generation, since, mode)
     }
 
-    fn remove_captured(&mut self, generation: &Gen, set: &CaptureSet) -> Result<Vec<(String, Left)>> {
-        self.remove_saved(generation, set)
+    fn remove_captured(
+        &mut self,
+        trees: &dyn Trees,
+        generation: &Gen,
+        committed: &PruneCapture,
+    ) -> Result<Vec<(String, Left)>> {
+        self.remove_saved(trees, generation, committed)
     }
 
     fn remove_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval> {

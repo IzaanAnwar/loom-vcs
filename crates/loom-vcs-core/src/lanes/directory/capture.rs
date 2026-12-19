@@ -70,24 +70,6 @@ impl DirectoryBackend {
         Ok((trees.edit(since, &found.edits)?, listing))
     }
 
-    pub(super) fn archive_generation(&mut self, trees: &mut dyn Trees, generation: &Gen) -> Result<Option<TreeId>> {
-        let Some((_, root)) = self.open_generation(&generation.binding)? else { return Ok(None) };
-        let tracked = Tracked::of(trees, &generation.seen)?;
-        let rules = Rules { ignores: self.settings.ignores.clone(), caches: &self.settings.caches, tracked: &tracked };
-        let empty = trees.empty_tree()?;
-        let mut found = Found::default();
-        walk(&root, &rules, &mut |dir, name, listed| {
-            if listed.class != Class::Ignored || self.settings.caches.contains(&listed.path) {
-                return Ok(());
-            }
-            read_one(trees, &empty, dir, name, listed, &mut found)
-        })?;
-        if found.edits.is_empty() {
-            return Ok(None);
-        }
-        trees.edit(&empty, &found.edits).map(Some)
-    }
-
     /// Reads everything an entry holds, whatever the ignore rules say, into a tree of its own. An entry that is no
     /// longer where it was found gives the empty tree: what moved it took it along.
     pub(super) fn capture_foreign(&mut self, trees: &mut dyn Trees, entry: &Binding) -> Result<TreeId> {

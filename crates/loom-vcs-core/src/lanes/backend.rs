@@ -6,13 +6,13 @@
 //! never decides: it reports evidence, and lane code decides with the functions in `decide`, the same ones the model
 //! checker runs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::decide::Found;
 use super::decide::area::AreaEntry;
-use super::decide::prune::{Captured, Left, Location};
+use super::decide::prune::{Captured, Held, Left, Location};
 use super::decide::recovery::Evidence;
-use super::history::Trees;
+use super::history::{ContentId, Trees};
 use super::ids::{CopyId, GenId, TreeId};
 use super::lane::{Binding, Gen, Pending, Retired};
 use crate::Result;
@@ -176,10 +176,29 @@ pub struct PruneCapture {
     pub set: CaptureSet,
 }
 
+impl PruneCapture {
+    /// What keeps an entry's bytes once the walk removes it, once this capture is committed: the change's tree or the
+    /// backup, holding at `path` the content the read saw, or else the cache it is under.
+    pub fn held(&self, trees: &dyn Trees, key: &[u8], path: &str) -> Result<Held> {
+        if let Some(read) = self.set.read.get(key) {
+            for tree in std::iter::once(&self.tree).chain(&self.ignored) {
+                if trees.file(tree, path)?.is_some_and(|file| file.content_id() == *read) {
+                    return Ok(Held::Saved);
+                }
+            }
+        }
+        Ok(if self.set.caches.contains(key) { Held::Cache } else { Held::Nowhere })
+    }
+}
+
 /// What a prune's capture covered: each identity, saved or left, keyed by the backend's bytes for it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CaptureSet {
     pub entries: BTreeMap<Box<[u8]>, Captured>,
+    /// The content each file the read saved held as it was read, by the same keys.
+    pub read: BTreeMap<Box<[u8]>, ContentId>,
+    /// The saved entries under a declared cache: listed, never read.
+    pub caches: BTreeSet<Box<[u8]>>,
     /// What the capture left, by path, with why: never removed by this run.
     pub left: Vec<(String, Left)>,
 }

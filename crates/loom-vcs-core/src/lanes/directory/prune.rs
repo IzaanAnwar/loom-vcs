@@ -20,7 +20,7 @@ use super::ignores::{Caches, NoIgnores};
 use super::sys::{self, Dir, Kind, Stat, Time};
 use super::walk::{Class, Rules, Tracked, join, walk_all};
 use crate::lanes::backend::{Bytes, Capture, CaptureSet, Holders, Measure, Moved, PruneCapture, RootRemoval, Size};
-use crate::lanes::decide::prune::{self, Captured, Left, Location, Met};
+use crate::lanes::decide::prune::{self, Captured, Held, Left, Location, Met};
 use crate::lanes::history::{File, FileKind, Trees};
 use crate::lanes::ids::TreeId;
 use crate::lanes::lane::{Binding, Gen, Retired};
@@ -136,18 +136,26 @@ impl DirectoryBackend {
                 Kind::File if !in_cache => {
                     let (captured, file) = read_admitted(dir, name, &listed.stat, now);
                     if let (Captured::Saved { .. }, Some(file)) = (captured, file) {
+                        set.read.insert(key.clone(), file.content_id());
                         save(file)?;
                     }
                     captured
                 }
                 Kind::Symlink if !in_cache => match dir.read_link_at(name) {
                     Ok(target) => {
-                        save(File { kind: FileKind::Symlink, bytes: target.into() })?;
+                        let file = File { kind: FileKind::Symlink, bytes: target.into() };
+                        set.read.insert(key.clone(), file.content_id());
+                        save(file)?;
                         Captured::Saved { ctime: listed.stat.ctime.nanos() }
                     }
                     Err(_) => Captured::Left(Left::Unreadable),
                 },
-                _ => Captured::Saved { ctime: listed.stat.ctime.nanos() },
+                _ => {
+                    if in_cache && listed.stat.kind != Kind::Dir {
+                        set.caches.insert(key.clone());
+                    }
+                    Captured::Saved { ctime: listed.stat.ctime.nanos() }
+                }
             };
             if let Captured::Left(why) = captured {
                 set.left.push((listed.path.clone(), why));
@@ -172,13 +180,18 @@ impl DirectoryBackend {
         Ok(PruneCapture { tree: trees.edit(since, &edits)?, ignored, set })
     }
 
-    pub(super) fn remove_saved(&mut self, generation: &Gen, set: &CaptureSet) -> Result<Vec<(String, Left)>> {
+    pub(super) fn remove_saved(
+        &mut self,
+        trees: &dyn Trees,
+        generation: &Gen,
+        committed: &PruneCapture,
+    ) -> Result<Vec<(String, Left)>> {
         let Some((_, root)) = self.open_generation(&generation.binding)? else { return Ok(vec![]) };
         sys::raise_descriptor_limit();
         let dev = root.stat().map_err(Error::io("stat a generation's root"))?.dev;
-        let mut left = vec![];
-        remove_under(&root, "", dev, set, &mut left)?;
-        Ok(left)
+        let mut walk = Removal { dev, trees, committed, left: vec![] };
+        walk.under(&root, "")?;
+        Ok(walk.left)
     }
 
     pub(super) fn remove_retired_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval> {
@@ -258,68 +271,85 @@ fn read_admitted(dir: &Dir, name: &CStr, listed: &Stat, now: i128) -> (Captured,
     attempt().unwrap_or((Captured::Left(Left::Unreadable), None))
 }
 
-/// Removes, bottom up, what the set saved and has not changed since, never through a link or into another mount.
-fn remove_under(dir: &Dir, rel: &str, dev: u64, set: &CaptureSet, left: &mut Vec<(String, Left)>) -> Result<()> {
-    let names = match dir.names() {
-        Ok(names) => names,
-        Err(e) => {
-            left.push((rel.to_string(), left_by(&e)));
-            return Ok(());
-        }
-    };
-    for name in names {
-        let path = join(rel, &name);
-        let stat = match dir.stat_at(&name) {
-            Ok(Some(stat)) => stat,
-            Ok(None) => continue,
+/// One delete walk: the generation's device, and the committed capture whose set and trees decide what goes.
+struct Removal<'a> {
+    dev: u64,
+    trees: &'a dyn Trees,
+    committed: &'a PruneCapture,
+    left: Vec<(String, Left)>,
+}
+
+impl Removal<'_> {
+    /// Removes, bottom up, what the set saved and has not changed since, and of files only those whose content the
+    /// committed trees hold, never through a link or into another mount.
+    fn under(&mut self, dir: &Dir, rel: &str) -> Result<()> {
+        let names = match dir.names() {
+            Ok(names) => names,
             Err(e) => {
-                left.push((path, left_by(&e)));
-                continue;
+                self.left.push((rel.to_string(), left_by(&e)));
+                return Ok(());
             }
         };
-        let captured = match dir.birth_at(&name) {
-            Ok(Some(birth)) => set.entries.get(&key(stat.ino, birth)).copied(),
-            Ok(None) => None,
-            Err(e) if sys::is_missing(&e) => continue,
-            Err(e) => {
-                left.push((path, left_by(&e)));
-                continue;
-            }
-        };
-        let met = Met { directory: stat.kind == Kind::Dir, same_mount: stat.dev == dev, ctime: stat.ctime.nanos() };
-        if let Err(why) = prune::may_remove(met, captured) {
-            left.push((path, why));
-            continue;
-        }
-        let removed = if stat.kind == Kind::Dir {
-            let child = match dir.open_at(&name) {
-                Ok(child) => child,
-                Err(e) if sys::is_missing(&e) => continue,
+        for name in names {
+            let path = join(rel, &name);
+            let stat = match dir.stat_at(&name) {
+                Ok(Some(stat)) => stat,
+                Ok(None) => continue,
                 Err(e) => {
-                    left.push((path, left_by(&e)));
+                    self.left.push((path, left_by(&e)));
                     continue;
                 }
             };
-            if child.stat().map_err(Error::io(&path))?.ino != stat.ino {
-                left.push((path, Left::SwappedBeforeOpen));
+            let key = match dir.birth_at(&name) {
+                Ok(Some(birth)) => Some(key(stat.ino, birth)),
+                Ok(None) => None,
+                Err(e) if sys::is_missing(&e) => continue,
+                Err(e) => {
+                    self.left.push((path, left_by(&e)));
+                    continue;
+                }
+            };
+            let captured = key.as_ref().and_then(|key| self.committed.set.entries.get(key).copied());
+            let held = match &key {
+                Some(key) => self.committed.held(self.trees, key, &path)?,
+                None => Held::Nowhere,
+            };
+            let directory = stat.kind == Kind::Dir;
+            let met = Met { directory, same_mount: stat.dev == self.dev, ctime: stat.ctime.nanos() };
+            if let Err(why) = prune::may_remove(met, captured, held) {
+                self.left.push((path, why));
                 continue;
             }
-            let before = left.len();
-            remove_under(&child, &path, dev, set, left)?;
-            if left.len() > before {
-                continue;
+            let removed = if directory {
+                let child = match dir.open_at(&name) {
+                    Ok(child) => child,
+                    Err(e) if sys::is_missing(&e) => continue,
+                    Err(e) => {
+                        self.left.push((path, left_by(&e)));
+                        continue;
+                    }
+                };
+                if child.stat().map_err(Error::io(&path))?.ino != stat.ino {
+                    self.left.push((path, Left::SwappedBeforeOpen));
+                    continue;
+                }
+                let before = self.left.len();
+                self.under(&child, &path)?;
+                if self.left.len() > before {
+                    continue;
+                }
+                dir.rmdir_at(&name)
+            } else {
+                dir.unlink_at(&name)
+            };
+            match removed {
+                Ok(()) => {}
+                Err(e) if sys::is_missing(&e) => {}
+                Err(e) => self.left.push((path, left_by(&e))),
             }
-            dir.rmdir_at(&name)
-        } else {
-            dir.unlink_at(&name)
-        };
-        match removed {
-            Ok(()) => {}
-            Err(e) if sys::is_missing(&e) => {}
-            Err(e) => left.push((path, left_by(&e))),
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Why a removal left an entry, from the error it met.
