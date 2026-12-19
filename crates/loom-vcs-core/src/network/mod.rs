@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+pub(crate) use self::login::{ApiToken, find_api_token};
 use self::login::{Login, Question};
 pub(crate) use self::url::Endpoint;
 use crate::error::Result;
@@ -64,6 +65,28 @@ impl Network {
 
     fn var(&self, name: &str) -> Option<&OsStr> {
         self.vars.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_os_str())
+    }
+
+    /// The proxy an https request to `host` goes through, as curl reads it from the environment: none when
+    /// `no_proxy` names the host, one of its parent domains, or `*`.
+    pub(crate) fn https_proxy(&self, host: &str) -> Option<String> {
+        let last_set = |names: &[&str]| names.iter().rev().find_map(|name| self.var(name)?.to_str());
+        let bypass = last_set(&["NO_PROXY", "no_proxy"]).unwrap_or_default();
+        let name = match host.rsplit_once(':') {
+            Some((name, port))
+                if port.bytes().all(|b| b.is_ascii_digit()) && (!name.contains(':') || name.ends_with(']')) =>
+            {
+                name
+            }
+            _ => host,
+        };
+        let name = name.to_ascii_lowercase();
+        let bypassed =
+            bypass.split(',').map(|entry| entry.trim().trim_start_matches('.').to_ascii_lowercase()).any(|entry| {
+                entry == "*" || (!entry.is_empty() && (name == entry || name.ends_with(&format!(".{entry}"))))
+            });
+        let proxy = last_set(&["HTTPS_PROXY", "https_proxy"]).or_else(|| last_set(&["ALL_PROXY", "all_proxy"]));
+        proxy.filter(|proxy| !bypassed && !proxy.is_empty()).map(str::to_string)
     }
 
     fn vars(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {

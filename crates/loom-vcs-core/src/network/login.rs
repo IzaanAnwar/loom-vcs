@@ -92,6 +92,42 @@ impl Login {
     }
 }
 
+/// The person's token for a git host's review API: the password of the login their credential helper keeps for the
+/// host's web origin. It is only ever put in the `Authorization` header of a request to that host's API, so unlike a
+/// [`Login`] it has no form git reads.
+pub(crate) struct ApiToken(Secret);
+
+impl ApiToken {
+    /// The value of the `Authorization` header that carries it.
+    pub(crate) fn bearer(&self) -> Secret {
+        let mut header = b"Bearer ".to_vec();
+        header.extend_from_slice(self.0.expose());
+        Secret(header)
+    }
+
+    /// `text` with the token taken out.
+    pub(crate) fn redact(&self, text: &str) -> String {
+        match std::str::from_utf8(self.0.expose()) {
+            Ok(token) if !token.is_empty() => text.replace(token, "<login>"),
+            _ => text.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ApiToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApiToken(..)")
+    }
+}
+
+/// The person's API token for the host whose web origin is `https://<host>`, asked of their credential helpers as for
+/// a browser login, whatever transport git uses for the remote: a remote reached over ssh still has its token kept
+/// under the host's https origin, which is where `gh auth setup-git` and Git Credential Manager keep it.
+pub(crate) fn find_api_token(network: &Network, git_dir: &Path, host: &str) -> Result<Option<ApiToken>> {
+    let question = Question { protocol: "https", host, path: None, username: None };
+    Ok(find(network, git_dir, &question)?.map(|login| ApiToken(login.password)))
+}
+
 /// What a login is asked for: a protocol, a host (with its port, if any), and the path or the user name when known.
 pub(crate) struct Question<'a> {
     pub(crate) protocol: &'a str,
