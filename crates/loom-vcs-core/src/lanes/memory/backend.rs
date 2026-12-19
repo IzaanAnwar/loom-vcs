@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::world::{AreaPath, During, Entry, Generation, State, binding, number_of};
+use super::world::{Area, AreaPath, During, Entry, Generation, State, binding, number_of};
 use crate::lanes::backend::{
     AreaItem, Bytes, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, Holders, Measure, Moved, RootRemoval, Size,
 };
@@ -50,6 +50,7 @@ impl CopyBackend for State {
         let identity = self.new_identity();
         let area = self.area_of_mut(place)?;
         area.log.insert(generation, identity);
+        area.built.insert(identity, generation);
         area.slots.insert(generation, Entry::Generation(identity));
         self.generations.insert(identity, Generation::new(target.clone(), carried));
         Ok(Some(binding(identity)))
@@ -102,22 +103,27 @@ impl CopyBackend for State {
         self.read_into(trees, &generation.binding, since, mode)
     }
 
+    /// Only generations written since their last saved capture are looked at; the build log, not the entry, says
+    /// which number each was built under.
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>> {
         let area = self.area_of(place)?;
-        let entries = area.name.iter().chain(area.slots.values()).chain(area.prune.values());
-        let present: BTreeSet<u64> = entries.map(|entry| entry.identity()).collect();
-        // The build log, not the entry, says which number a generation was built under.
-        let built = area.log.iter().filter(|(_, identity)| present.contains(identity));
-        Ok(built
-            .filter_map(|(id, identity)| self.generations.get(identity).map(|generation| (*id, generation)))
+        self.visits.set(self.visits.get() + self.dirty.len() as u64);
+        Ok(self
+            .dirty
+            .iter()
+            .filter_map(|identity| Some((*area.built.get(identity)?, self.generations.get(identity)?)))
             .filter(|(_, generation)| generation.epoch > generation.captured)
             .map(|(id, generation)| (id, generation.epoch))
             .collect())
     }
 
     fn captured(&mut self, generation: &Gen, epoch: Epoch) -> Result<()> {
+        let identity = number_of(&generation.binding)?;
         let generation = self.generation_mut(&generation.binding)?;
         generation.captured = generation.captured.max(epoch);
+        if generation.captured >= generation.epoch {
+            self.dirty.remove(&identity);
+        }
         Ok(())
     }
 
@@ -146,46 +152,58 @@ impl CopyBackend for State {
 
     fn area(&mut self, place: &Binding) -> Result<Vec<AreaItem>> {
         let area = self.area_of(place)?;
-        let mut items = vec![];
-        for (generation, entry) in &area.slots {
-            let logged = match (area.log.get(generation), entry) {
-                (None, _) => Logged::No,
-                (Some(identity), Entry::Generation(at)) if identity == at => Logged::SameIdentity,
-                (Some(_), _) => Logged::OtherIdentity,
-            };
-            items.push(AreaItem {
-                entry: AreaEntry::Slot { generation: *generation, logged },
-                binding: entry.binding(),
-            });
-        }
-        for entry in area.prune.values() {
-            items.push(AreaItem { entry: AreaEntry::Prune, binding: entry.binding() });
-        }
-        Ok(items)
+        self.visits.set(self.visits.get() + (area.slots.len() + area.prune.len()) as u64);
+        let slots = area.slots.iter().map(|(generation, entry)| slot_item(area, *generation, *entry));
+        let prune = area.prune.values().map(|entry| AreaItem { entry: AreaEntry::Prune, binding: entry.binding() });
+        Ok(slots.chain(prune).collect())
     }
 
+    /// Only the paths whose entry changed since a sweep judged them are looked at.
     fn unsettled(&mut self, place: &Binding) -> Result<Vec<AreaItem>> {
-        let items = self.area(place)?;
-        let paths: Vec<Option<AreaPath>> = items.iter().map(|item| self.path_of(place, item)).collect::<Result<_>>()?;
-        let current: BTreeMap<AreaPath, u64> = paths
-            .iter()
-            .zip(&items)
-            .filter_map(|(path, item)| Some(((*path)?, number_of(&item.binding).ok()?)))
-            .collect();
-        let settled = &mut self.area_of_mut(place)?.settled;
-        settled.retain(|path, identity| current.get(path) == Some(identity));
-        Ok(items
-            .into_iter()
-            .zip(paths)
-            .filter(|(_, path)| path.is_none_or(|path| !settled.contains_key(&path)))
-            .map(|(item, _)| item)
-            .collect())
+        let area = self.area_of_mut(place)?;
+        let (slots, names) = (area.slots.changed(), area.prune.changed());
+        let mut items = vec![];
+        for generation in &slots {
+            let path = AreaPath::Slot(*generation);
+            match area.slots.get(generation).copied() {
+                Some(entry) if area.settled.get(&path) != Some(&entry.identity()) => {
+                    items.push(slot_item(area, *generation, entry));
+                }
+                found => {
+                    if found.is_none() {
+                        area.settled.remove(&path);
+                    }
+                    area.slots.judged(generation);
+                }
+            }
+        }
+        for name in &names {
+            let path = AreaPath::Prune(*name);
+            match area.prune.get(name).copied() {
+                Some(entry) if area.settled.get(&path) != Some(&entry.identity()) => {
+                    items.push(AreaItem { entry: AreaEntry::Prune, binding: entry.binding() });
+                }
+                found => {
+                    if found.is_none() {
+                        area.settled.remove(&path);
+                    }
+                    area.prune.judged(name);
+                }
+            }
+        }
+        self.visits.set(self.visits.get() + (slots.len() + names.len()) as u64);
+        Ok(items)
     }
 
     fn settle(&mut self, place: &Binding, item: &AreaItem) -> Result<()> {
         let identity = number_of(&item.binding)?;
         if let Some(path) = self.path_of(place, item)? {
-            self.area_of_mut(place)?.settled.insert(path, identity);
+            let area = self.area_of_mut(place)?;
+            area.settled.insert(path, identity);
+            match path {
+                AreaPath::Slot(generation) => area.slots.judged(&generation),
+                AreaPath::Prune(name) => area.prune.judged(&name),
+            }
         }
         Ok(())
     }
@@ -438,4 +456,14 @@ fn found(entry: Option<Entry>, next: Option<&Gen>, prior: Option<&Gen>) -> Resul
         Some(Entry::Generation(identity)) if is(prior, identity)? => Found::Prior,
         Some(_) => Found::Foreign,
     })
+}
+
+/// A slot's entry as a sweep sees it, with what the build log says of it.
+fn slot_item(area: &Area, generation: GenId, entry: Entry) -> AreaItem {
+    let logged = match (area.log.get(&generation), entry) {
+        (None, _) => Logged::No,
+        (Some(identity), Entry::Generation(at)) if *identity == at => Logged::SameIdentity,
+        (Some(_), _) => Logged::OtherIdentity,
+    };
+    AreaItem { entry: AreaEntry::Slot { generation, logged }, binding: entry.binding() }
 }

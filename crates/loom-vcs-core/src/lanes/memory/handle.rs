@@ -40,6 +40,11 @@ impl MemoryBackend {
     pub fn outside(&self) -> Outside {
         Outside { state: self.state.clone() }
     }
+
+    /// Entries and generations looked at so far to list areas, what changed in them, and what was written.
+    pub fn visits(&self) -> u64 {
+        self.state.borrow().visits.get()
+    }
 }
 
 /// Other processes and readers. They act between any two of loom's steps.

@@ -1,7 +1,7 @@
 //! The memory backend's state, and what the outside world can do to it (see `Outside`): write into a generation through its name or
 //! through a held directory, take a copy's name, plant an entry in loom's area, move a generation away, and hold one.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -37,13 +37,92 @@ impl Entry {
 #[derive(Default)]
 pub(super) struct Area {
     pub name: Option<Entry>,
-    pub slots: BTreeMap<GenId, Entry>,
+    pub slots: Paths<GenId>,
     /// The prune area, by the fresh name each move takes.
-    pub prune: BTreeMap<u64, Entry>,
+    pub prune: Paths<u64>,
     /// The build log: each build's number and the identity it was made with.
     pub log: BTreeMap<GenId, u64>,
+    /// The build log by identity.
+    pub built: BTreeMap<u64, GenId>,
     /// What a sweep judged at each path, by identity.
     pub settled: BTreeMap<AreaPath, u64>,
+}
+
+/// Entries by path, with the paths whose entry was made, replaced or removed and not judged since: what a sweep reads,
+/// so it costs what changed, as a directory backend's events make it.
+pub(super) struct Paths<K> {
+    entries: BTreeMap<K, Entry>,
+    changed: BTreeSet<K>,
+}
+
+impl<K> Default for Paths<K> {
+    fn default() -> Self {
+        Self { entries: BTreeMap::new(), changed: BTreeSet::new() }
+    }
+}
+
+impl<K: Ord + Copy> Paths<K> {
+    pub fn get(&self, key: &K) -> Option<&Entry> {
+        self.entries.get(key)
+    }
+
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub fn insert(&mut self, key: K, entry: Entry) -> Option<Entry> {
+        self.changed.insert(key);
+        self.entries.insert(key, entry)
+    }
+
+    pub fn insert_if_vacant(&mut self, key: K, entry: Entry) {
+        if !self.contains_key(&key) {
+            self.insert(key, entry);
+        }
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<Entry> {
+        let removed = self.entries.remove(key);
+        if removed.is_some() {
+            self.changed.insert(*key);
+        }
+        removed
+    }
+
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut Entry> {
+        if self.contains_key(key) {
+            self.changed.insert(*key);
+        }
+        self.entries.get_mut(key)
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&Entry) -> bool) {
+        let gone: Vec<K> = self.entries.iter().filter(|(_, entry)| !keep(entry)).map(|(key, _)| *key).collect();
+        for key in gone {
+            self.remove(&key);
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &Entry)> {
+        self.entries.iter()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.values()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn changed(&self) -> Vec<K> {
+        self.changed.iter().copied().collect()
+    }
+
+    /// A sweep judged the path as it is now.
+    pub fn judged(&mut self, key: &K) {
+        self.changed.remove(key);
+    }
 }
 
 /// A path in a copy's area: a slot, or a name in the prune area.
@@ -127,6 +206,11 @@ pub(super) struct State {
     /// Counts writes, for stamps.
     pub(super) writes: u64,
     pub(super) scheduled: Vec<Scheduled>,
+    /// Generations written since their last saved capture, by identity, in every area.
+    pub(super) dirty: BTreeSet<u64>,
+    /// Entries and generations the backend looked at to list an area, what changed in it, or what was written: the
+    /// work a sweep costs, counted.
+    pub(super) visits: Cell<u64>,
 }
 
 impl State {
@@ -141,6 +225,8 @@ impl State {
             prune_locked: Rc::default(),
             writes: 0,
             scheduled: vec![],
+            dirty: BTreeSet::new(),
+            visits: Cell::new(0),
         }
     }
 
@@ -189,6 +275,7 @@ impl State {
     pub fn write(&mut self, generation: &Binding, path: &str, bytes: Option<&[u8]>) -> Result<()> {
         self.writes += 1;
         let stamp = self.writes;
+        self.dirty.insert(number_of(generation)?);
         let generation = self.generation_mut(generation)?;
         generation.files.insert(path.into(), bytes.map(Into::into));
         generation.stamps.insert(path.into(), stamp);
@@ -240,7 +327,7 @@ impl State {
     /// pruned. Nothing happens if the path is taken.
     pub fn plant_slot(&mut self, place: &Binding, generation: GenId, files: &[(&str, &[u8])]) -> Result<()> {
         let identity = self.foreign_entry(files);
-        self.area_of_mut(place)?.slots.entry(generation).or_insert(Entry::Foreign(identity));
+        self.area_of_mut(place)?.slots.insert_if_vacant(generation, Entry::Foreign(identity));
         Ok(())
     }
 
@@ -259,8 +346,8 @@ impl State {
         let area = self.area_of_mut(place)?;
         let at = |entry: &Entry| *entry == Entry::Generation(identity);
         let before = area.slots.len() + area.prune.len();
-        area.slots.retain(|_, entry| !at(entry));
-        area.prune.retain(|_, entry| !at(entry));
+        area.slots.retain(|entry| !at(entry));
+        area.prune.retain(|entry| !at(entry));
         Ok(area.slots.len() + area.prune.len() < before)
     }
 

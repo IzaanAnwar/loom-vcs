@@ -2,10 +2,11 @@
 //! store holds, and a file of any size passes through a copy whole.
 //!
 //! Costs are counted, not timed: node reads, node writes, new bytes and tree edits each bound a different waste.
-//! Deduplication makes a rewritten node free in bytes, so reads and writes catch work that new bytes alone hide.
+//! Deduplication makes a rewritten node free in bytes, so reads and writes catch work that new bytes alone hide. The
+//! backend's visits count the area entries and generations it looked at, which store counts do not see.
 
 use loom_vcs_core::lanes::history::{ChangeTree, History};
-use loom_vcs_core::lanes::ids::ChangeId;
+use loom_vcs_core::lanes::ids::{ChangeId, GenId};
 use loom_vcs_core::lanes::memory::{Costs, tree_from};
 
 use super::fixture::Store;
@@ -21,10 +22,15 @@ struct Population {
     copies: usize,
     /// Retired generations of the updated copy.
     retired: usize,
+    /// Entries another process put in the updated copy's area, recorded as foreign.
+    foreign: usize,
 }
 
-/// What one update of one copy costs in a store of `population`.
-fn cost_of_one_update(population: &Population) -> Costs {
+/// A slot number no build reaches in these tests.
+const PLANTED_FROM: u64 = 1 << 40;
+
+/// What one update of one copy costs in a store of `population`, and the backend's visits.
+fn cost_of_one_update(population: &Population) -> (Costs, u64) {
     let mut store = Store::with(&[]);
     let file = |n: usize| (format!("src/{:03}/{n}.rs", n % 997), b"fn main() {}".to_vec().into());
     let base = tree_from(store.history.nodes_mut(), (0..population.files).map(file).collect()).unwrap();
@@ -39,6 +45,10 @@ fn cost_of_one_update(population: &Population) -> Costs {
         store.lanes().reserve(&format!("copy-{n}"), &other).unwrap();
     }
     let busy = store.create("busy");
+    let place = store.lane(busy).place;
+    for n in 0..population.foreign as u64 {
+        store.outside.plant_slot(&place, GenId(PLANTED_FROM + n), &[("theirs.txt", b"theirs")]).unwrap();
+    }
     for n in 0..population.retired {
         store.write(busy, "src/000/0.rs", &format!("edit {n}"));
         store.edit_change("UPSTREAM", &format!("upstream {n}"));
@@ -48,20 +58,28 @@ fn cost_of_one_update(population: &Population) -> Costs {
 
     store.write(busy, "src/001/1.rs", "one more edit");
     store.edit_change("UPSTREAM", "last");
-    let before = store.history.costs();
+    assert_eq!(
+        store.history.head().unwrap().lanes.foreign(store.history.nodes(), busy).unwrap().len(),
+        population.foreign
+    );
+    let (before, visits) = (store.history.costs(), store.backend.visits());
     assert!(store.lanes().update(busy).unwrap().published);
-    store.history.costs().since(before)
+    (store.history.costs().since(before), store.backend.visits() - visits)
 }
 
 /// A store a thousand times larger in files, copies and changes, and a copy with a hundred times the retired
 /// generations. Every trie lookup is a hash path, which a thousand times the entries lengthens by log16(1000), about
 /// 2.5 levels; three times the small store's reads and writes leaves room for that and for nothing that grows with the
-/// store. An update captures only the retired generations written since the last one.
+/// store. An update captures only the retired generations written since the last one, and its sweep looks only at
+/// what changed in the area: the same entries with 3 or 300 retired generations, and with 0 or 1,000 foreign ones.
 #[test]
 fn an_update_costs_the_same_in_a_store_a_thousand_times_larger() {
-    let small = cost_of_one_update(&Population { files: 1_000, copies: 10, retired: 3 });
-    let large = cost_of_one_update(&Population { files: 1_000_000, copies: 10_000, retired: 300 });
+    let (small, small_visits) = cost_of_one_update(&Population { files: 1_000, copies: 10, retired: 3, foreign: 0 });
+    let large_population = Population { files: 1_000_000, copies: 10_000, retired: 300, foreign: 1_000 };
+    let (large, large_visits) = cost_of_one_update(&large_population);
     println!("one update, 1k files and 10 copies: {small:?}; 1M files and 10k copies: {large:?}");
+    println!("backend visits: {small_visits} then {large_visits}");
+    assert_eq!(large_visits, small_visits, "the backend looked at what changed, not at what the area holds");
     assert_eq!(large.tree_edits, small.tree_edits, "captures and merges do not depend on the store");
     assert!(large.node_reads <= 3 * small.node_reads, "reads: {small:?} then {large:?}");
     assert!(large.node_writes <= 3 * small.node_writes, "writes: {small:?} then {large:?}");
