@@ -1,8 +1,12 @@
 //! The model over any store: changes, working copies, snapshots, rebase, conflicts as data and the operation log.
 //! Everything outside the engine sees only the types declared here.
 
+mod diff;
+mod landing;
 mod nested;
 mod place;
+mod revs;
+mod rewrite;
 pub(crate) mod settings;
 pub(crate) mod signing;
 mod working_copy;
