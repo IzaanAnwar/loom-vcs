@@ -44,9 +44,9 @@ pub fn run_os(commands: &[&Command], argv: Vec<OsString>, env: &Env) -> Printed 
     match argv.into_iter().map(OsString::into_string).collect::<Result<Vec<_>, _>>() {
         Ok(argv) => run(commands, &argv, env),
         Err(arg) => {
-            let json = globals::strip(&lossy).1;
+            let (words, json) = globals::strip(&lossy);
             let failure = Failure::new(Rule::Usage, format!("an argument is not UTF-8: {}", arg.display()));
-            Reply { result: Err(failure), facts: Facts::default(), report: None }.print(json, false)
+            respond(commands, &words, Ran::unparsed(Err(failure)), None, json)
         }
     }
 }
@@ -315,5 +315,20 @@ mod tests {
         assert!(printed.stdout.contains(r#""rule":"usage""#), "{printed:?}");
         let printed = line(&["status", "--", "--json"]);
         assert_eq!((printed.code, printed.stdout.as_str()), (2, ""));
+    }
+
+    #[test]
+    fn a_hook_given_an_argument_that_is_not_utf8_still_exits_0() {
+        let env = Env::from_process();
+        let line = |path: &[&str]| {
+            let mut argv: Vec<OsString> = path.iter().map(OsString::from).collect();
+            argv.extend([OsString::from("--json"), OsString::from_vec(vec![0xff])]);
+            run_os(&commands::registry(), argv, &env)
+        };
+        let pre_tool = line(&["hook", "pre-tool"]);
+        assert_eq!((pre_tool.code, pre_tool.stdout.as_str()), (0, ""), "{pre_tool:?}");
+        let stop = line(&["hook", "stop"]);
+        assert_eq!(stop.code, 0, "{stop:?}");
+        assert!(stop.stdout.contains(r#""warning":"hook-failed""#), "{stop:?}");
     }
 }
