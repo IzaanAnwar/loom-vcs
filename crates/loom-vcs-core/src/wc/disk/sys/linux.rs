@@ -5,6 +5,11 @@ use std::io;
 
 use super::{Dir, Fence, Time, check};
 
+/// This boot's id: the kernel's random id for the boot.
+pub fn boot_id() -> io::Result<Vec<u8>> {
+    Ok(std::fs::read("/proc/sys/kernel/random/boot_id")?.trim_ascii().to_vec())
+}
+
 pub fn exchange(from_dir: &Dir, from: &CStr, to_dir: &Dir, to: &CStr) -> io::Result<()> {
     rename(from_dir, from, to_dir, to, libc::RENAME_EXCHANGE)
 }

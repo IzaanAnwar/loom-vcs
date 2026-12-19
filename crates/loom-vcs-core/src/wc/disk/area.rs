@@ -82,7 +82,7 @@ impl Area {
 
     /// The stat records of the copy's generations.
     pub fn records(&self) -> Records<'_> {
-        Records { dir: &self.stats }
+        Records { dir: &self.stats, boot: sys::boot_id() }
     }
 
     /// The copy lock, or `Unavailable` at once if another process holds it.

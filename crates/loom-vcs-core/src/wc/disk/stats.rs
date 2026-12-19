@@ -5,8 +5,9 @@
 //! both times are older than the record by more than the granule: a write within the same tick as the recorded times
 //! could keep them all, so such a file is read again. The times are compared with the volume's own clock, read from
 //! the record file as the capture starts it, never with the machine's. A record is trusted only against the tree it
-//! describes, so it never stands in for content it did not see. It is a cache: a record lost, torn or stale costs one
-//! full read, never a file.
+//! describes, so it never stands in for content it did not see, and only in the boot that wrote it: a power cut can
+//! leave a file's new bytes on disk with its old stat, since a data flush need not write the times. It is a cache: a
+//! record lost, torn, stale or from another boot costs one full read, never a file.
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -19,7 +20,7 @@ use crate::lanes::ids::{GenId, TreeId};
 use crate::{Error, Result};
 
 const MAGIC: &[u8; 8] = b"loomstat";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 /// What a stat shows of a file that a write, a rename over it or a change of mode moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,9 +54,11 @@ impl Record {
             && stat.mtime.max(stat.ctime).nanos() < self.taken.nanos() - GRANULE
     }
 
-    fn encode(&self) -> Vec<u8> {
+    fn encode(&self, boot: &[u8]) -> Vec<u8> {
         let mut out = MAGIC.to_vec();
         out.push(VERSION);
+        out.extend((boot.len() as u32).to_le_bytes());
+        out.extend(boot);
         let tree = self.tree.as_bytes();
         out.extend((tree.len() as u32).to_le_bytes());
         out.extend(tree);
@@ -75,8 +78,8 @@ impl Record {
         out
     }
 
-    /// The record `bytes` hold; `None` for anything torn, foreign or of another version.
-    fn decode(bytes: &[u8]) -> Option<Record> {
+    /// The record `bytes` hold and the boot that wrote it; `None` for anything torn, foreign or of another version.
+    fn decode(bytes: &[u8]) -> Option<(Vec<u8>, Record)> {
         let (body, crc) = bytes.split_at_checked(bytes.len().checked_sub(4)?)?;
         if crc32fast::hash(body).to_le_bytes() != crc {
             return None;
@@ -85,6 +88,8 @@ impl Record {
         if input.take(MAGIC.len())? != MAGIC || input.take(1)? != [VERSION] {
             return None;
         }
+        let boot_len = input.u32()? as usize;
+        let boot = input.take(boot_len)?.to_vec();
         let tree_len = input.u32()? as usize;
         let tree = TreeId::new(input.take(tree_len)?).ok()?;
         let taken = input.time()?;
@@ -97,13 +102,15 @@ impl Record {
             let seen = Seen { kind, ino: input.u64()?, size: input.u64()?, mtime: input.time()?, ctime: input.time()? };
             files.insert(path, seen);
         }
-        input.0.is_empty().then_some(Record { tree, taken, files })
+        input.0.is_empty().then_some((boot, Record { tree, taken, files }))
     }
 }
 
-/// The records of one copy's generations, one file each in its area's `stats` directory.
+/// The records of one copy's generations, one file each in its area's `stats` directory, and this boot's id. Without
+/// a boot id no record is kept or trusted.
 pub struct Records<'a> {
     pub dir: &'a Dir,
+    pub boot: Option<&'a [u8]>,
 }
 
 impl Records<'_> {
@@ -121,8 +128,9 @@ impl Records<'_> {
         Ok(Stat::from(&st).mtime)
     }
 
-    /// The generation's record, if there is one and it describes `tree`.
+    /// The generation's record, if there is one, this boot wrote it, and it describes `tree`.
     pub fn of(&self, generation: GenId, tree: &TreeId) -> Result<Option<Record>> {
+        let Some(boot) = self.boot else { return Ok(None) };
         let mut bytes = vec![];
         match self.dir.open_file_at(&name(generation)) {
             Ok(mut file) => {
@@ -131,15 +139,16 @@ impl Records<'_> {
             Err(e) if sys::is_missing(&e) => return Ok(None),
             Err(e) => return Err(Error::io(format!("open the stat record of {generation}"))(e)),
         }
-        Ok(Record::decode(&bytes).filter(|record| record.tree == *tree))
+        Ok(Record::decode(&bytes).filter(|(by, record)| by == boot && record.tree == *tree).map(|(_, record)| record))
     }
 
     /// Writes the record `start` began in place of the generation's last one. It is not flushed: a record a power cut
     /// tears fails its checksum and is not used.
     pub fn keep(&self, generation: GenId, record: &Record) -> std::io::Result<()> {
+        let Some(boot) = self.boot else { return Ok(()) };
         let next = next_name(generation);
         let mut file = self.dir.truncate_at(&next, 0o600)?;
-        file.write_all(&record.encode())?;
+        file.write_all(&record.encode(boot))?;
         sys::rename_at(self.dir, &next, &name(generation))
     }
 
@@ -247,19 +256,24 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_record_is_trusted_only_against_the_tree_it_describes() {
+    fn a_kept_record_is_trusted_only_in_the_boot_that_wrote_it_and_against_its_tree() {
         let scratch = tempfile::tempdir().unwrap();
         let dir = Dir::open(scratch.path()).unwrap();
-        let records = Records { dir: &dir };
+        let records = Records { dir: &dir, boot: Some(b"this boot") };
         let generation = GenId(4);
         let taken = records.start(generation).unwrap();
         assert!(taken.sec > 0, "the volume's clock: {taken:?}");
         let kept = Record { taken, ..record() };
         records.keep(generation, &kept).unwrap();
 
-        assert_eq!(records.of(generation, &kept.tree).unwrap(), Some(kept));
+        let tree = kept.tree.clone();
+        assert_eq!(records.of(generation, &tree).unwrap(), Some(kept));
         assert_eq!(records.of(generation, &TreeId::new(b"other").unwrap()).unwrap(), None);
         assert_eq!(records.of(GenId(5), &TreeId::new(b"t").unwrap()).unwrap(), None, "another generation's");
+        let after_a_reboot = Records { dir: &dir, boot: Some(b"next boot") };
+        assert_eq!(after_a_reboot.of(generation, &tree).unwrap(), None, "another boot's");
+        let no_boot_id = Records { dir: &dir, boot: None };
+        assert_eq!(no_boot_id.of(generation, &tree).unwrap(), None, "a boot that cannot be told apart");
         records.remove(generation).unwrap();
         assert_eq!(records.of(generation, &TreeId::new(b"t").unwrap()).unwrap(), None);
         assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0, "nothing of it is left");
@@ -268,8 +282,8 @@ mod tests {
     #[test]
     fn a_record_reads_back_and_a_torn_or_foreign_one_is_refused() {
         let record = record();
-        let bytes = record.encode();
-        assert_eq!(Record::decode(&bytes), Some(record));
+        let bytes = record.encode(b"boot");
+        assert_eq!(Record::decode(&bytes), Some((b"boot".to_vec(), record)));
         for cut in [0, 1, bytes.len() / 2, bytes.len() - 1] {
             assert_eq!(Record::decode(&bytes[..cut]), None, "cut at {cut}");
         }

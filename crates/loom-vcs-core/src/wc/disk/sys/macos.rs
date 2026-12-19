@@ -8,6 +8,26 @@ use super::{Dir, Fence, Time, check};
 /// `CLONE_NOFOLLOW` from `<sys/clonefile.h>`: a link is cloned as a link, never followed.
 const CLONE_NOFOLLOW: u32 = 0x0001;
 
+/// This boot's id: the kernel's random id for the boot session.
+pub fn boot_id() -> io::Result<Vec<u8>> {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // SAFETY: the name is a NUL-terminated string, and `buf` and `len` describe a writable buffer.
+    let got = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if got != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(buf[..len].iter().copied().take_while(|b| *b != 0).collect())
+}
+
 pub fn exchange(from_dir: &Dir, from: &CStr, to_dir: &Dir, to: &CStr) -> io::Result<()> {
     rename(from_dir, from, to_dir, to, libc::RENAME_SWAP)
 }

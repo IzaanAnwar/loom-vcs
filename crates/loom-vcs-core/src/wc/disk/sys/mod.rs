@@ -19,6 +19,12 @@ use self::macos as platform;
 pub use self::stat::{Kind, Stat, Time};
 use crate::{Error, Result};
 
+/// This boot's id, read once; `None` where the kernel does not give one.
+pub fn boot_id() -> Option<&'static [u8]> {
+    static BOOT: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    BOOT.get_or_init(|| platform::boot_id().ok().filter(|id| !id.is_empty())).as_deref()
+}
+
 /// An open directory: every path loom touches is a name inside one of these.
 #[derive(Debug)]
 pub struct Dir(OwnedFd);
