@@ -5,7 +5,7 @@ use super::checks;
 use super::plan::{Known, Step, plan};
 use super::{Change, Options, Published, Publisher, Reason, Stack};
 use crate::host::{NewPull, PrState, PullEdit, PullRequest};
-use crate::records::{BranchRecord, BranchState, PublishRecord, RecordKind, read, write};
+use crate::records::{BranchRecord, BranchState, PublishRecord, read, read_all, write};
 use crate::rule::{Failure, Rule};
 
 /// Publishes `stack` under `options`, and returns each of its changes as published.
@@ -64,11 +64,7 @@ fn know(stack: &Stack, options: &Options, publisher: &Publisher<'_>) -> Result<V
 
 /// Every branch name a change of this store was published under on the remote.
 fn branch_names(publisher: &Publisher<'_>) -> Result<Vec<String>, Failure> {
-    let records = publisher.records.list(RecordKind::Branch).map_err(store_failure)?;
-    let branches: Vec<BranchRecord> = records
-        .iter()
-        .map(|stored| crate::records::Record::from_stored(stored).map_err(store_failure))
-        .collect::<Result<_, _>>()?;
+    let branches: Vec<BranchRecord> = read_all(&*publisher.records).map_err(store_failure)?;
     Ok(branches.into_iter().filter(|b| b.remote == publisher.remote).map(|b| b.branch).collect())
 }
 

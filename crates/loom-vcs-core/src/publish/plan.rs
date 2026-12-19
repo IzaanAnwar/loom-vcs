@@ -63,7 +63,9 @@ fn own_reason(
     rebase: bool,
     contents: &dyn Contents,
 ) -> Result<Option<Reason>, Failure> {
-    let Some(record) = &known.record else { return Ok(Some(Reason::First)) };
+    let Some(record) = known.record.as_ref().filter(|record| record.pr.is_some()) else {
+        return Ok(Some(Reason::First));
+    };
     if known.renew {
         return Ok(Some(Reason::NewBranch));
     }

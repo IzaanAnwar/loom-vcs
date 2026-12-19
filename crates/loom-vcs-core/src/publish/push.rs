@@ -31,7 +31,7 @@ impl Push for EnginePush<'_> {
 /// read here are the ones its lease checks write, and a test holds them to it.
 fn refused(branch: &str, error: Error) -> Failure {
     match error {
-        Error::Refused(why) if why.contains("someone else") || why.contains("during the push") => {
+        Error::Refused(why) if ["someone else", "during the push", "does not have"].iter().any(|p| why.contains(p)) => {
             Failure::new(Rule::Lease, format!("{branch} moved on the remote since this store last sent it: {why}"))
                 .with_next(Next::loom_vcs(&["sync"]))
         }
