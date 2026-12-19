@@ -17,7 +17,7 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::{MutableRepo, ReadonlyRepo, Repo};
 use jj_lib::revset::{RevsetContainingFn, RevsetExpression};
 
-use super::{block_on, visible_commits};
+use super::block_on;
 use crate::engine::bridge::others_heads;
 use crate::engine::store_git::GitStore;
 use crate::error::{EngineContext as _, Error, Result};
@@ -106,4 +106,20 @@ pub(in crate::engine) fn check(base: &ReadonlyRepo, tx: &MutableRepo, store: &Gi
         }
     }
     Ok(())
+}
+
+/// The commits of `change` that `repo`'s view shows.
+pub(in crate::engine) fn visible_commits(repo: &dyn Repo, change: &ChangeId) -> Result<Vec<CommitId>> {
+    let targets = block_on(repo.resolve_change_id(change)).ctx("looking up a change")?;
+    Ok(targets.iter().flat_map(|t| t.visible_with_offsets().map(|(_, id)| id.clone())).collect())
+}
+
+/// The one commit `repo`'s view shows of a change lane code follows, `None` once it is abandoned. Two is a bug: the
+/// publisher never lets a change of ours have them (I1).
+pub(in crate::engine) fn only_commit(repo: &dyn Repo, change: &ChangeId) -> Result<Option<CommitId>> {
+    match visible_commits(repo, change)?.as_slice() {
+        [] => Ok(None),
+        [id] => Ok(Some(id.clone())),
+        more => Err(Error::Bug(format!("change {} has {} visible commits", change.reverse_hex(), more.len()))),
+    }
 }
