@@ -4,7 +4,7 @@ use std::ffi::CStr;
 use std::io;
 use std::os::fd::AsRawFd;
 
-use super::{Dir, Kind, Time, check};
+use super::{Dir, Fence, Kind, Time, check};
 
 pub fn exchange(from_dir: &Dir, from: &CStr, to_dir: &Dir, to: &CStr) -> io::Result<()> {
     rename(from_dir, from, to_dir, to, libc::RENAME_EXCHANGE)
@@ -47,6 +47,6 @@ pub fn birth_at(dir: &Dir, name: &CStr) -> io::Result<Option<Time>> {
 }
 
 /// A directory's `fsync` reaches permanent storage on Linux, the drive's cache included.
-pub fn fence(dir: &Dir) -> io::Result<()> {
-    dir.sync()
+pub fn fence(dir: &Dir) -> io::Result<Fence> {
+    dir.sync().map(|()| Fence::Stable)
 }

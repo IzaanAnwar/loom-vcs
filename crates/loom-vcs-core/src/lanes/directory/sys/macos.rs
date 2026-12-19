@@ -3,7 +3,7 @@
 use std::ffi::CStr;
 use std::io;
 
-use super::{Dir, Time, check};
+use super::{Dir, Fence, Time, check};
 
 /// `CLONE_NOFOLLOW` from `<sys/clonefile.h>`: a link is cloned as a link, never followed.
 const CLONE_NOFOLLOW: u32 = 0x0001;
@@ -32,11 +32,14 @@ pub fn birth_at(dir: &Dir, name: &CStr) -> io::Result<Option<Time>> {
     Ok(Some(Time { sec: st.st_birthtime, nsec: st.st_birthtime_nsec }))
 }
 
-/// Flushes `dir` and asks the drive to write its cache to permanent storage: a plain `fsync` on macOS stops at the
-/// drive's cache, where a power cut loses it. A volume that has no such request gets the plain `fsync`.
-pub fn fence(dir: &Dir) -> io::Result<()> {
+/// Flushes everything written before it to permanent storage, the drive's cache included, with `F_FULLFSYNC`. Where
+/// the volume refuses that, as some network and external volumes do, a plain `fsync` is what is left.
+pub fn fence(dir: &Dir) -> io::Result<Fence> {
     match check(unsafe { libc::fcntl(dir.fd(), libc::F_FULLFSYNC) }) {
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY)) => dir.sync(),
-        result => result,
+        Ok(()) => Ok(Fence::Stable),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY)) => {
+            dir.sync().map(|()| Fence::Buffers)
+        }
+        Err(e) => Err(e),
     }
 }

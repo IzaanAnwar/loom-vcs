@@ -16,7 +16,6 @@ use std::path::Path;
 use self::linux as platform;
 #[cfg(target_os = "macos")]
 use self::macos as platform;
-pub use self::platform::fence;
 pub use self::stat::{Kind, Stat, Time};
 use crate::{Error, Result};
 
@@ -215,6 +214,26 @@ pub fn try_lock(dir: &Dir, name: &CStr) -> io::Result<Option<std::fs::File>> {
 /// Renames `from` to `to` in one directory, replacing `to`. Only for loom's own files.
 pub fn rename_at(dir: &Dir, from: &CStr, to: &CStr) -> io::Result<()> {
     check(unsafe { libc::renameat(dir.fd(), from.as_ptr(), dir.fd(), to.as_ptr()) })
+}
+
+/// How far a fence reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fence {
+    /// Permanent storage, the drive's cache included.
+    Stable,
+    /// The system's buffers only: the volume refused the drive-cache flush, so a power cut may still lose what the
+    /// drive held.
+    Buffers,
+}
+
+/// Makes everything written before it under `dir`'s volume durable before anything after it.
+pub fn fence(dir: &Dir) -> io::Result<()> {
+    platform::fence(dir).map(drop)
+}
+
+/// Fences as `fence` does, and says how far the fence reached.
+pub fn fence_reach(dir: &Dir) -> io::Result<Fence> {
+    platform::fence(dir)
 }
 
 /// Raises the soft limit on open descriptors to the hard one: a walk holds one per level, and macOS starts at 256.

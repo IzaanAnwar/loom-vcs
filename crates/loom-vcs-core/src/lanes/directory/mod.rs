@@ -12,7 +12,8 @@
 //! - `sys`: the handle-relative system calls; `identity`, `binding`: what names a generation and a place.
 //! - `area`: the private area, its build log and its locks; `settled`: what the last sweep judged.
 //! - `walk`, `read`, `capture`: reading a generation into trees; `build`: making one.
-//! - `prune`: saving a retired generation and removing only what was saved.
+//! - `prune`: saving a retired generation and removing only what was saved; `holders`: the processes seen holding one.
+//! - `probe`: what the volume can do, tried once.
 
 mod area;
 mod backend;
@@ -22,6 +23,7 @@ mod capture;
 mod holders;
 mod identity;
 pub mod ignores;
+mod probe;
 mod prune;
 mod read;
 mod settled;
@@ -37,7 +39,9 @@ use self::area::Area;
 use self::binding::Place;
 use self::identity::{AreaId, Identity};
 use self::ignores::{Caches, IgnoreRules};
+pub use self::probe::Probe;
 use self::sys::Dir;
+pub use self::sys::Fence;
 use crate::lanes::ids::GenId;
 use crate::lanes::lane::Binding;
 use crate::{Error, Result};
