@@ -27,10 +27,10 @@ fn percentiles(mut times: Vec<Duration>) -> String {
 
 /// Where a flush went, by the part of the store it belongs to.
 fn source(store: &Path, path: &Path) -> String {
-    let rel = path.strip_prefix(store).map_or_else(|_| path.display().to_string(), |rel| rel.display().to_string());
-    let parts: Vec<&str> = rel.split('/').collect();
+    let rel = path.strip_prefix(store).unwrap_or(path);
+    let parts: Vec<&str> = rel.iter().map(|part| part.to_str().unwrap_or("?")).collect();
     match parts.as_slice() {
-        ["HEAD" | "HEAD.tmp"] | [""] => "head".into(),
+        ["HEAD" | "HEAD.tmp"] | [] => "head".into(),
         ["records", ..] => "records".into(),
         ["bridge", "objects", ..] => "objects".into(),
         ["bridge", "refs", ..] | ["bridge", "packed-refs"] => "refs".into(),
@@ -38,7 +38,6 @@ fn source(store: &Path, path: &Path) -> String {
         ["repo", "index", ..] => "index".into(),
         ["repo", "store", ..] => "extras".into(),
         [first, ..] => (*first).into(),
-        [] => "?".into(),
     }
 }
 
