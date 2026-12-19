@@ -1,0 +1,191 @@
+//! The dispatcher in process, with commands made for the test: every rule's exit code against CONTRACT.md, bugs and
+//! their reports, the retired-folder gate, and how warnings and next steps print.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use clap::{Arg, ArgMatches};
+use common::{NOW, check_envelope};
+use loom_vcs::commands::{Command, Context, Outcome};
+use loom_vcs::{Env, Printed, run};
+use loom_vcs_core::lanes::ids::GenId;
+use loom_vcs_core::locate::{Locate, Located};
+use loom_vcs_core::rule::{Failure, Next, Rule, Warning, WarningKind};
+use serde_json::Value;
+use tempfile::TempDir;
+
+fn fixed_now() -> Result<SystemTime, Failure> {
+    Ok(SystemTime::UNIX_EPOCH + Duration::from_secs(NOW))
+}
+
+fn refuse(_: &Context, args: &ArgMatches) -> Result<Outcome, Failure> {
+    let name = args.get_one::<String>("rule").expect("a rule");
+    let rule = Rule::ALL.iter().copied().find(|rule| rule.name() == name).expect("a known rule");
+    let mut failure = Failure::new(rule, "refused for the test");
+    if rule == Rule::Busy {
+        failure.retry_after = Some(Duration::from_millis(1500));
+    }
+    Err(failure)
+}
+
+fn panics(_: &Context, _: &ArgMatches) -> Result<Outcome, Failure> {
+    panic!("the test's command broke")
+}
+
+fn reports_bug(_: &Context, _: &ArgMatches) -> Result<Outcome, Failure> {
+    Err(Failure::new(Rule::Bug, "an invariant failed"))
+}
+
+fn warns(ctx: &Context, _: &ArgMatches) -> Result<Outcome, Failure> {
+    let warning = Warning {
+        kind: WarningKind::KeptHasSaves,
+        message: "the change has later saves".into(),
+        next: vec![Next::loom_vcs(&["abandon", "kztm"])],
+    };
+    Ok(Outcome {
+        human: format!("ran in {}\n", ctx.dir.display()),
+        warnings: vec![warning],
+        next: vec![Next::loom_vcs(&["describe", "-m", "two words"])],
+        ..Outcome::default()
+    })
+}
+
+const COMMANDS: &[Command] = &[
+    Command::new(&["refuse"], "", |c| c.arg(Arg::new("rule").required(true)), refuse),
+    Command::new(&["panics"], "", |c| c, panics),
+    Command::new(&["reports-bug"], "", |c| c, reports_bug),
+    Command::new(&["warns"], "", |c| c, warns),
+    Command { from_retired: true, ..Command::new(&["reads"], "", |c| c, warns) },
+];
+
+/// Locates every directory in one copy, as an older folder of it when `retired`.
+struct OneCopy {
+    retired: bool,
+}
+
+impl Locate for OneCopy {
+    fn locate(&self, _: &Path, _: Option<&str>) -> Result<Option<Located>, Failure> {
+        Ok(Some(Located {
+            store: PathBuf::from("/store"),
+            copy: "task".into(),
+            folder: PathBuf::from("/copies/task"),
+            retired: self.retired.then_some(GenId(3)),
+        }))
+    }
+}
+
+struct Run {
+    printed: Printed,
+    reports: TempDir,
+}
+
+fn run_with(locate: OneCopy, line: &[&str]) -> Run {
+    let reports = TempDir::new().expect("scratch");
+    let env = Env { locate: Box::new(locate), reports: Some(reports.path().to_owned()), now: fixed_now };
+    let commands: Vec<&Command> = COMMANDS.iter().collect();
+    let argv: Vec<String> = line.iter().map(|a| (*a).to_owned()).collect();
+    Run { printed: run(&commands, &argv, &env), reports }
+}
+
+fn json(line: &[&str]) -> (u8, Value) {
+    let ran = run_with(OneCopy { retired: false }, &[line, &["--json"]].concat());
+    assert!(ran.printed.stderr.is_empty(), "{}", ran.printed.stderr);
+    (ran.printed.code, check_envelope(&ran.printed.stdout))
+}
+
+/// CONTRACT.md's exit table: each code with the rules its row names in backticks.
+fn contract_codes() -> Vec<(u8, String)> {
+    let contract =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../CONTRACT.md")).expect("CONTRACT.md");
+    let table = contract.split("## Exit codes").nth(1).expect("an exit code section");
+    let mut codes = Vec::new();
+    for row in table.lines().take_while(|line| !line.starts_with("## ")) {
+        let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+        let Some(code) = cells.get(1).and_then(|cell| cell.parse::<u8>().ok()) else { continue };
+        let rules = cells.get(3).copied().unwrap_or_default();
+        let rules = rules.split(',').map(|rule| rule.trim().trim_matches('`')).filter(|rule| !rule.is_empty());
+        codes.extend(rules.map(|rule| (code, rule.to_owned())));
+    }
+    codes
+}
+
+#[test]
+fn every_rule_exits_with_the_code_contract_md_gives_it() {
+    let contract = contract_codes();
+    let names: Vec<&str> = contract.iter().map(|(_, rule)| rule.as_str()).collect();
+    let all: Vec<&str> = Rule::ALL.iter().map(|rule| rule.name()).collect();
+    assert_eq!(names, all, "CONTRACT.md lists every rule once, in the enum's order");
+    for (code, name) in &contract {
+        let (exit, json) = json(&["refuse", name]);
+        let rule = Rule::ALL.iter().find(|rule| rule.name() == name).expect("listed");
+        assert_eq!((exit, &json["error"]["code"]), (*code, &Value::from(*code)), "{name}");
+        assert_eq!(json["error"]["rule"], name.as_str());
+        assert_eq!(json["error"]["retry"], rule.retry(), "{name}");
+        assert_eq!(json["error"]["needs_owner"], rule.needs_owner(), "{name}");
+        assert_eq!(json["ok"], false);
+    }
+    assert_eq!(json(&["refuse", "busy"]).1["error"]["retry_after_ms"], 1500);
+}
+
+#[test]
+fn a_panic_is_exit_1_with_a_report_named_by_the_clock_and_no_backtrace_for_the_person() {
+    let ran = run_with(OneCopy { retired: false }, &["panics"]);
+    assert_eq!(ran.printed.code, 1);
+    assert!(ran.printed.stdout.is_empty());
+    assert!(!ran.printed.stderr.contains("backtrace"), "{}", ran.printed.stderr);
+    let reports: Vec<_> =
+        std::fs::read_dir(ran.reports.path()).expect("reports").map(|e| e.expect("entry").path()).collect();
+    assert_eq!(reports.len(), 1);
+    let name = reports[0].file_name().expect("a name").to_string_lossy().into_owned();
+    assert!(name.starts_with(&format!("{NOW}-")), "{name}");
+    assert!(ran.printed.stderr.contains(&reports[0].display().to_string()), "{}", ran.printed.stderr);
+    let report = std::fs::read_to_string(&reports[0]).expect("report");
+    assert!(report.contains("the test's command broke") && report.contains("command: panics"), "{report}");
+
+    let (code, json) = json(&["panics"]);
+    assert_eq!((code, &json["error"]["rule"]), (1, &Value::from("bug")));
+    assert!(Path::new(json["error"]["report"].as_str().expect("a report path")).is_absolute());
+}
+
+#[test]
+fn a_command_that_reports_a_bug_gets_a_report_too() {
+    let (code, json) = json(&["reports-bug"]);
+    assert_eq!(code, 1);
+    assert_eq!(json["error"]["message"], "an invariant failed");
+    assert!(json["error"]["report"].is_string());
+    let (_, json) = self::json(&["refuse", "usage"]);
+    assert!(json["error"]["report"].is_null(), "only bugs write reports");
+}
+
+#[test]
+fn from_a_retired_folder_only_commands_that_read_it_run_unless_told_where_the_copy_is() {
+    let retired = |line: &[&str]| {
+        let ran = run_with(OneCopy { retired: true }, &[line, &["--json"]].concat());
+        (ran.printed.code, check_envelope(&ran.printed.stdout))
+    };
+    let (code, json) = retired(&["warns"]);
+    assert_eq!((code, &json["error"]["rule"]), (4, &Value::from("cwd-retired")));
+    assert_eq!(json["error"]["next"], serde_json::json!([["cd", "/copies/task"]]));
+    for line in [&["reads"][..], &["warns", "-C", "/copies/task"], &["warns", "--copy", "task"]] {
+        assert_eq!(retired(line).0, 0, "{line:?}");
+    }
+}
+
+#[test]
+fn warnings_and_next_steps_reach_both_a_script_and_a_person() {
+    let (code, json) = json(&["warns"]);
+    assert_eq!(code, 0);
+    assert_eq!(json["copy"], "task");
+    assert_eq!(json["warnings"][0]["warning"], "kept-has-saves");
+    assert_eq!(json["warnings"][0]["next"], serde_json::json!([["loom-vcs", "abandon", "kztm"]]));
+    assert_eq!(json["next"], serde_json::json!([["loom-vcs", "describe", "-m", "two words"]]));
+
+    let ran = run_with(OneCopy { retired: false }, &["warns"]);
+    assert!(ran.printed.stdout.starts_with("ran in "));
+    assert!(ran.printed.stderr.contains("warning: the change has later saves [kept-has-saves]"));
+    assert!(ran.printed.stderr.contains("next: loom-vcs describe -m 'two words'"), "{}", ran.printed.stderr);
+    let quiet = run_with(OneCopy { retired: false }, &["warns", "-q"]);
+    assert!(quiet.printed.stdout.is_empty());
+}

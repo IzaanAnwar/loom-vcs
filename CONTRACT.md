@@ -1,20 +1,74 @@
 # loom-vcs command contract
 
-Planned contract. No command ships yet, and everything here may change until the first release.
+Planned contract. Commands land one by one, and everything here may change until the first release. From the first
+release, JSON field names are stable within a major version; new fields may be added.
 
-Every command is to print human text by default and one JSON object with `--json`. From the first release, JSON field
-names are stable within a major version; new fields may be added.
+## Output
+
+Every command prints text for a person by default. With `--json` it prints exactly one JSON object on stdout, on one
+line, and progress goes to stderr. `--json` is honoured even when the command line does not parse. There is never a
+prompt or a pager without a terminal, and no command reads stdin except the `hook` commands, which read the harness's
+JSON there.
+
+```json
+{"v":1,"ok":true,"op":null,"copy":null,"change":null,"behind":{"files":0,"trunk":0},"cwd_stale":false,
+ "swapped_mid_call":false,"conflicts":[],"backups":[],"reverted_by_stale_write":[],"holders":[],
+ "stack":[{"change":"…","base":"trunk","branch":null,"state":"unpublished","pr":null,"sent":null,"teammate_head":null}],
+ "data":{},"warnings":[{"warning":"landed","message":"…","next":[["loom-vcs","…"]]}],"next":[["loom-vcs","…"]]}
+```
+
+Every field is always present; `null` means the command does not know it. `data` holds the command's own fields and is
+present only when `ok` is true. When `ok` is false, `error` replaces it:
+
+```json
+{"code":4,"rule":"cwd-retired","message":"…","retry":false,"retry_after_ms":null,"needs_owner":false,
+ "next":[["cd","/path/to/copy"]],"report":null}
+```
+
+- `rule` is one of the closed list below; branch on it, never on `message`.
+- `retry` says the same command may succeed if run again; `retry_after_ms` says when, for `busy`.
+- `needs_owner` says only the owner, present at the machine, can take the step that clears it.
+- `report` is the path of the bug report, for `bug` only.
+
+`crates/loom-vcs/schemas/` holds the JSON Schema of the envelope and of each command's `data`, and the tests check every
+object the binary prints against them.
+
+**`next`** is a list of argument vectors to run as given, never a sentence to parse. Each starts with `loom-vcs` and a
+command this build has, or is `["cd", <folder>]`. The tests check every `next` any test prints.
 
 ## Exit codes
 
-| Code | Meaning |
-|---|---|
-| 0 | Done |
-| 2 | Usage error |
-| 3 | Conflict: the conflicted paths are printed |
-| 4 | Refused by policy: the rule and the supported path are printed |
-| 5 | Stale: the store moved underneath the command; run it again |
-| 6 | Remote refused: lease failed, protected branch or network |
-| 7 | Disk: free space is below the floor; the message names what can be closed |
+| Code | Meaning | Rules |
+|---|---|---|
+| 0 | Done; anything worth knowing is in `warnings` | |
+| 1 | A bug in loom-vcs; a report was written | `bug` |
+| 2 | The command line is wrong, or names a git command loom-vcs dropped | `usage`, `url-credentials`, `not-conflicted`, `dropped-command` |
+| 3 | Conflicts: files, a description or parent edges | `conflict`, `parent-conflict`, `markers-left` |
+| 4 | Refused by a rule; `next` names the supported path | `copy-behind`, `copy-shared`, `cwd-retired`, `followed`, `superseded`, `immutable`, `shared-branch`, `built-on-ours`, `branch-orphaned`, `pr-closed`, `protected`, `secret`, `new-path`, `no-description`, `name-taken`, `inside-git`, `git-busy`, `checks-red`, `setup-failed`, `not-owner`, `obstruction`, `store-fs` |
+| 5 | Busy: the store is locked; run again after `retry_after_ms` | `busy`, `stale` |
+| 6 | The remote refused or could not be reached | `network`, `api-login`, `lease`, `protected-remote` |
+| 7 | Free disk space is below the floor; the message names what can be closed | `disk` |
+| 8 | A commit could not be exported to git stably | `export-unstable` |
 
-No command ships yet: this records the planned contract, and commands are added here as they ship.
+`stale` is produced only once stores sync between devices. `store-fs`: the store's filesystem cannot hold its lock, so
+writes are refused.
+
+**Warnings** (exit 0): `kept-has-saves`, `landed`, `skipped-abandoned`, `built-on-ours`, `save-deferred`.
+
+**Branch states** (`stack[].state`): `unpublished`, `published`, `shared`, `replaced`, `orphaned`, `closed`, `landed`.
+
+## Rules every command keeps
+
+- **Global flags**, before or after the command: `--json`, `-C dir`, `--copy name`, `--at-op op` (reads only),
+  `--no-update`, `-q`.
+- **git commands loom-vcs dropped** exit 2 `dropped-command` with the replacement in `next`; `loom-vcs help git`
+  prints the whole map.
+- **Owner-only commands** (`gc`, `undo --any-actor`, `abandon --force`) need the owner present at the machine, through
+  the operating system's presence check. No flag skips it. Where no check is available they refuse with exit 4
+  `not-owner` and `needs_owner: true`.
+- **From a folder an update retired**, only `status` and `save` run, or any command given `-C` or `--copy`; the rest
+  refuse with exit 4 `cwd-retired` and `next: ["cd", <copy>]`.
+- **`resolve --confirm <path>`** accepts marker-like lines left in a resolved file as content. Until then `publish`
+  refuses with exit 3 `markers-left`, whose `next` is that command.
+- **Provenance is attribution, never authorization.** Who made a change is recorded from the session's binding;
+  nothing is allowed or refused because of it.

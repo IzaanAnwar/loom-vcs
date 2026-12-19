@@ -1,0 +1,218 @@
+//! From a command line to a reply: global flags, the git map, the owner gate, the retired-folder gate, the command,
+//! and the envelope's shared fields.
+
+mod bug;
+mod clock;
+mod globals;
+mod output;
+
+pub use self::globals::Globals;
+pub use self::output::Printed;
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+use clap::ArgMatches;
+use clap::error::ErrorKind;
+use loom_vcs_core::locate::Locate;
+use loom_vcs_core::rule::{Failure, Next, Rule};
+use serde_json::Value;
+
+use self::output::Reply;
+use crate::commands::{Command, Context, Outcome, OwnerOnly, find, git_map, named};
+use crate::facts::{self, Facts};
+
+/// What a run needs from the process around it.
+pub struct Env {
+    pub locate: Box<dyn Locate>,
+    /// Where bug reports go; `None` when there is nowhere to write one.
+    pub reports: Option<PathBuf>,
+    pub now: fn() -> Result<SystemTime, Failure>,
+}
+
+impl Env {
+    pub fn from_process() -> Self {
+        Self { locate: facts::locator(), reports: bug::reports_dir(), now: clock::now }
+    }
+}
+
+/// Runs the process's arguments, refusing any that is not UTF-8: no path or name loom-vcs takes is guessed at.
+pub fn run_os(commands: &[&Command], argv: Vec<OsString>, env: &Env) -> Printed {
+    let json = argv.iter().any(|arg| arg == "--json");
+    match argv.into_iter().map(OsString::into_string).collect::<Result<Vec<_>, _>>() {
+        Ok(argv) => run(commands, &argv, env),
+        Err(arg) => {
+            let failure = Failure::new(Rule::Usage, format!("an argument is not UTF-8: {}", arg.display()));
+            Reply { result: Err(failure), facts: Facts::default(), report: None }.print(json, false)
+        }
+    }
+}
+
+/// Runs one command line, without the program's name, and returns what to print.
+///
+/// `--json` anywhere before `--` asks for the JSON object, even on a line that does not parse, so a caller that asked
+/// for it always gets one.
+pub fn run(commands: &[&Command], argv: &[String], env: &Env) -> Printed {
+    let (words, json) = globals::strip(argv);
+    let (ran, panic) = match bug::catch(|| execute(commands, argv, &words, env)) {
+        Ok(ran) => (ran, None),
+        Err(panic) => {
+            let failure = Failure::new(Rule::Bug, "loom-vcs hit a bug");
+            (Ran { result: Err(failure), facts: Facts::default(), globals: None }, Some(panic))
+        }
+    };
+    let report = match &ran.result {
+        Err(failure) if failure.rule == Rule::Bug => {
+            let now = (env.now)().unwrap_or(SystemTime::UNIX_EPOCH);
+            let text = panic.as_deref().unwrap_or(&failure.message);
+            let command = named(commands, &words).map_or_else(|| "(none)".to_owned(), Command::name);
+            env.reports.as_deref().and_then(|dir| bug::report(dir, now, &command, text))
+        }
+        _ => None,
+    };
+    let quiet = ran.globals.as_ref().is_some_and(|g| g.quiet);
+    Reply { result: ran.result, facts: ran.facts, report }.print(json, quiet)
+}
+
+struct Ran {
+    result: Result<Outcome, Failure>,
+    facts: Facts,
+    /// `None` when the command line did not parse.
+    globals: Option<Globals>,
+}
+
+fn execute(commands: &[&Command], argv: &[String], words: &[String], env: &Env) -> Ran {
+    let unparsed = |result| Ran { result, facts: Facts::default(), globals: None };
+    if let Some(failure) = git_map::dropped(words) {
+        return unparsed(Err(failure));
+    }
+    let matches = match parse(commands, argv) {
+        Ok(Parsed::Command(matches)) => matches,
+        Ok(Parsed::Help(help)) => return unparsed(Ok(help_outcome(help))),
+        Err(failure) => return unparsed(Err(failure)),
+    };
+    let globals = Globals::from_matches(&matches);
+    let (command, args) = matched(commands, &matches);
+    let ctx = match owner_gate(command, words).map_or_else(|| context(command, &globals, env), Err) {
+        Ok(ctx) => ctx,
+        Err(failure) => return Ran { result: Err(failure), facts: Facts::default(), globals: Some(globals) },
+    };
+    let result = retired_gate(command, &ctx).map_or_else(|| (command.run)(&ctx, args), Err);
+    Ran { result, facts: Facts::collect(&ctx), globals: Some(globals) }
+}
+
+enum Parsed {
+    Command(ArgMatches),
+    /// `--help`, answered with the text.
+    Help(String),
+}
+
+fn parse(commands: &[&Command], argv: &[String]) -> Result<Parsed, Failure> {
+    let line = std::iter::once("loom-vcs").chain(argv.iter().map(String::as_str));
+    match tree(commands).try_get_matches_from(line) {
+        Ok(matches) => Ok(Parsed::Command(matches)),
+        Err(err) if err.kind() == ErrorKind::DisplayHelp => Ok(Parsed::Help(err.render().to_string())),
+        Err(err) => {
+            let text = err.render().to_string();
+            let message = text.lines().next().unwrap_or_default().trim_start_matches("error: ").to_owned();
+            Err(Failure::new(Rule::Usage, message))
+        }
+    }
+}
+
+fn help_outcome(help: String) -> Outcome {
+    let mut outcome = Outcome { human: help.clone(), ..Outcome::default() };
+    outcome.data.insert("help".to_owned(), Value::String(help));
+    outcome
+}
+
+/// The command tree: each command under its words, with the global flags everywhere.
+fn tree(commands: &[&Command]) -> clap::Command {
+    let root = clap::Command::new("loom-vcs")
+        .about("Version control for people and agents working at once")
+        .args(globals::args())
+        .disable_help_subcommand(true)
+        .disable_version_flag(true)
+        .subcommand_required(true);
+    branch(commands, &[], root)
+}
+
+fn branch(commands: &[&Command], prefix: &[&'static str], mut node: clap::Command) -> clap::Command {
+    let mut names: Vec<&'static str> = Vec::new();
+    for command in commands {
+        if command.path.len() > prefix.len() && command.path.starts_with(prefix) {
+            let name = command.path[prefix.len()];
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    for name in names {
+        let path = [prefix, &[name]].concat();
+        let child = match find(commands, &path) {
+            Some(command) => (command.args)(clap::Command::new(name).about(command.about)),
+            None => {
+                let below = commands.iter().filter(|c| c.path.starts_with(&path)).map(|c| c.path[path.len()]);
+                clap::Command::new(name).about(below.collect::<Vec<_>>().join(", ")).subcommand_required(true)
+            }
+        };
+        node = node.subcommand(branch(commands, &path, child));
+    }
+    node
+}
+
+/// The command the parsed line names, and its own arguments.
+fn matched<'a>(commands: &[&'a Command], matches: &'a ArgMatches) -> (&'a Command, &'a ArgMatches) {
+    let mut path = Vec::new();
+    let mut args = matches;
+    while let Some((name, sub)) = args.subcommand() {
+        path.push(name);
+        args = sub;
+    }
+    (find(commands, &path).expect("the tree holds only registered commands"), args)
+}
+
+/// Owner-only commands need the owner present at this machine. This build has no presence check, so they refuse;
+/// there is no flag that skips the check.
+fn owner_gate(command: &Command, words: &[String]) -> Option<Failure> {
+    let needed = match command.owner_only {
+        OwnerOnly::Never => return None,
+        OwnerOnly::Always => format!("`{}`", command.name()),
+        OwnerOnly::WithFlag(flag) => {
+            let given = words.iter().take_while(|w| *w != "--").any(|w| w == flag);
+            if !given {
+                return None;
+            }
+            format!("`{} {flag}`", command.name())
+        }
+    };
+    Some(Failure::new(
+        Rule::NotOwner,
+        format!("{needed} needs the owner present at this machine, and this build cannot check that"),
+    ))
+}
+
+fn context(command: &Command, globals: &Globals, env: &Env) -> Result<Context, Failure> {
+    let cwd = std::env::current_dir()
+        .map_err(|err| Failure::new(Rule::Usage, format!("the current directory cannot be read: {err}")));
+    let dir = match &globals.dir {
+        Some(dir) if dir.is_absolute() => dir.clone(),
+        Some(dir) => cwd?.join(dir),
+        None => cwd?,
+    };
+    let located = env.locate.locate(&dir, globals.copy.as_deref())?;
+    Ok(Context { command: command.name(), globals: globals.clone(), dir, located, now: (env.now)()? })
+}
+
+/// A folder an update retired holds the copy's old files. Running there would act on what the person no longer
+/// sees, so only commands that read or capture it run, or any command told where the copy is.
+fn retired_gate(command: &Command, ctx: &Context) -> Option<Failure> {
+    let located = ctx.located.as_ref().filter(|located| located.retired.is_some())?;
+    if command.from_retired || ctx.globals.dir.is_some() || ctx.globals.copy.is_some() {
+        return None;
+    }
+    let message =
+        format!("this folder is an older folder of copy `{}`, retired by an update; run from the copy", located.copy);
+    Some(Failure::new(Rule::CwdRetired, message).with_next(Next::Cd(located.folder.clone())))
+}

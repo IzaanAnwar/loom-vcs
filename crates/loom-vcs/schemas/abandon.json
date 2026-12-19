@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "abandon.json",
+  "title": "data of abandon",
+  "$comment": "Not built yet: the command always refuses, so no data is valid.",
+  "not": {}
+}

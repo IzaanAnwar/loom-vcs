@@ -1,0 +1,394 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "envelope.json",
+  "title": "The object every loom-vcs command prints with --json",
+  "type": "object",
+  "required": [
+    "v",
+    "ok",
+    "op",
+    "copy",
+    "change",
+    "behind",
+    "cwd_stale",
+    "swapped_mid_call",
+    "conflicts",
+    "backups",
+    "reverted_by_stale_write",
+    "holders",
+    "stack",
+    "warnings",
+    "next"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "op": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "copy": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "change": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "behind": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "files",
+            "trunk"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "files": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "trunk": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      ]
+    },
+    "cwd_stale": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "swapped_mid_call": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "conflicts": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "backups": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "reverted_by_stale_write": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "holders": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "pid",
+              "command",
+              "folder"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "pid": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "command": {
+                "type": "string"
+              },
+              "folder": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "stack": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "change",
+              "base",
+              "branch",
+              "state",
+              "pr",
+              "sent",
+              "teammate_head"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "change": {
+                "type": "string"
+              },
+              "base": {
+                "type": "string"
+              },
+              "branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "state": {
+                "enum": [
+                  "unpublished",
+                  "published",
+                  "shared",
+                  "replaced",
+                  "orphaned",
+                  "closed",
+                  "landed"
+                ]
+              },
+              "pr": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "sent": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "teammate_head": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "data": {
+      "type": "object",
+      "description": "The command's own fields; each command's schema describes them"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "warning",
+          "message",
+          "next"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "warning": {
+            "enum": [
+              "kept-has-saves",
+              "landed",
+              "skipped-abandoned",
+              "built-on-ours",
+              "save-deferred"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "next": {
+            "$ref": "#/$defs/next"
+          }
+        }
+      }
+    },
+    "next": {
+      "$ref": "#/$defs/next"
+    },
+    "error": {
+      "$ref": "#/$defs/error"
+    }
+  },
+  "if": {
+    "properties": {
+      "ok": {
+        "const": true
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "data"
+    ],
+    "not": {
+      "required": [
+        "error"
+      ]
+    }
+  },
+  "else": {
+    "required": [
+      "error"
+    ],
+    "not": {
+      "required": [
+        "data"
+      ]
+    }
+  },
+  "$defs": {
+    "argv": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1
+    },
+    "next": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/argv"
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "code",
+        "rule",
+        "message",
+        "retry",
+        "retry_after_ms",
+        "needs_owner",
+        "next",
+        "report"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        },
+        "rule": {
+          "enum": [
+            "bug",
+            "usage",
+            "url-credentials",
+            "not-conflicted",
+            "dropped-command",
+            "conflict",
+            "parent-conflict",
+            "markers-left",
+            "copy-behind",
+            "copy-shared",
+            "cwd-retired",
+            "followed",
+            "superseded",
+            "immutable",
+            "shared-branch",
+            "built-on-ours",
+            "branch-orphaned",
+            "pr-closed",
+            "protected",
+            "secret",
+            "new-path",
+            "no-description",
+            "name-taken",
+            "inside-git",
+            "git-busy",
+            "checks-red",
+            "setup-failed",
+            "not-owner",
+            "obstruction",
+            "store-fs",
+            "busy",
+            "stale",
+            "network",
+            "api-login",
+            "lease",
+            "protected-remote",
+            "disk",
+            "export-unstable"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "retry": {
+          "type": "boolean"
+        },
+        "retry_after_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "needs_owner": {
+          "type": "boolean"
+        },
+        "next": {
+          "$ref": "#/$defs/next"
+        },
+        "report": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

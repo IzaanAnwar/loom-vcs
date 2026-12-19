@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "help.git.json",
+  "title": "data of help git",
+  "type": "object",
+  "required": [
+    "commands"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "commands": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "git",
+          "instead",
+          "why"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "git": {
+            "type": "string"
+          },
+          "instead": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}
