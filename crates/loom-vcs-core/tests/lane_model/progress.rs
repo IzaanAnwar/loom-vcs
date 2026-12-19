@@ -6,10 +6,8 @@
 //!
 //! Property `bounded retries`: no save loses more than three compares in a row (L1 for transactions).
 
+use loom_vcs_core::lanes::decide::publish::LOST_BEFORE_LOCK;
 use stateright::{Model, Property};
-
-/// Compares a save may lose before it takes the publisher lock.
-pub const LOST_BEFORE_LOCK: u8 = 3;
 const SAVERS: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -23,7 +21,7 @@ pub struct State {
     head: u8,
     lock: Option<usize>,
     at: [At; SAVERS],
-    lost: [u8; SAVERS],
+    lost: [u32; SAVERS],
     saves_left: [u8; SAVERS],
 }
 

@@ -96,6 +96,10 @@ pub struct Process {
     pub kind: PendingKind,
     pub at: Step,
     pub building: Num,
+    /// Slots tried for the generation being built.
+    pub build_attempts: usize,
+    /// Builds made again because the change moved before the publish was recorded.
+    pub rebuilds: u32,
     pub finish_with: Option<Obstruction>,
 }
 
@@ -107,12 +111,17 @@ pub struct World {
     pub process: Option<Process>,
     pub queue: Vec<Op>,
     pub next_number: Num,
-    /// The generation the writer's shell sits in.
-    pub held: Option<Num>,
     pub writes_left: u8,
     pub faults_left: u8,
     pub takes_left: u8,
     pub plants_left: u8,
+    /// Saves another copy of the change may still make.
+    pub moves_left: u8,
+    /// The change's tree at the point the last operation committed to: where it recorded a publish, or found nothing
+    /// to publish. A copy moves only when asked, so a settled lane may be behind by moves made after that point.
+    pub asked: Option<u8>,
+    /// Whether a generation holding bytes loom never captured was removed: the oracle's account.
+    pub bytes_lost: bool,
     pub chained: bool,
     pub foreign_home: BTreeMap<Num, Place>,
     pub foreign_removed: bool,
@@ -120,20 +129,42 @@ pub struct World {
 }
 
 impl World {
-    /// The slots the lane names: each retired generation's, and the one a pending publish builds in or archives into.
-    pub fn named_slots(&self, with_pending_build: bool) -> BTreeSet<Num> {
-        let mut slots: BTreeSet<Num> = self.lane.retired.values().map(|r| r.slot).collect();
+    /// The generations the lane names at each slot: each retired generation at its slot, and a pending publish's
+    /// generations at the slot it builds in or archives into.
+    pub fn named_at_slots(&self, with_pending_build: bool) -> BTreeMap<Num, Vec<Num>> {
+        let mut named: BTreeMap<Num, Vec<Num>> = BTreeMap::new();
+        for (g, r) in &self.lane.retired {
+            named.entry(r.slot).or_default().push(*g);
+        }
         if let Some(p) = &self.lane.pending {
-            match p.kind {
-                PendingKind::Archive => slots.extend(p.prior.map(|(g, _)| g)),
-                _ if with_pending_build => slots.extend(p.next.map(|(g, _)| g)),
-                _ => {}
+            let slot = match p.kind {
+                PendingKind::Archive => p.prior.map(|(g, _)| g),
+                _ if with_pending_build => p.next.map(|(g, _)| g),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                let gens = p.next.iter().chain(&p.prior).map(|(g, _)| *g);
+                named.entry(slot).or_default().extend(gens);
             }
         }
-        slots
+        named
     }
 
+    /// Every generation the lane names: live, pending, or retired. A process may hold any of them.
+    pub fn named_generations(&self) -> BTreeSet<Num> {
+        let lane = &self.lane;
+        let pending = lane.pending.iter().flat_map(|p| p.next.iter().chain(&p.prior));
+        lane.live.iter().chain(pending).map(|(g, _)| *g).chain(lane.retired.keys().copied()).collect()
+    }
+
+    /// Every foreign entry is where its owner put it, except one an exchange swapped off the name into a slot after
+    /// another owner took the name since: loom never moves anything over that entry, so the first stays kept in the
+    /// slot, for the sweep to report.
     pub fn foreign_at_home(&self) -> bool {
-        self.foreign_home.iter().all(|(n, home)| self.names.at(*home) == Some(Entry::Foreign(*n)))
+        self.foreign_home.iter().all(|(n, home)| {
+            let at_home = self.names.at(*home) == Some(Entry::Foreign(*n));
+            let name_retaken = *home == Place::Name && matches!(self.names.at(Place::Name), Some(Entry::Foreign(_)));
+            at_home || (name_retaken && matches!(self.names.place_of(Entry::Foreign(*n)), Some(Place::Slot(_))))
+        })
     }
 }

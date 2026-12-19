@@ -21,8 +21,8 @@ pub enum Place {
     Name,
     Slot(Num),
     Reclaim(Num),
-    /// Wherever a foreign process moved something to.
-    Away,
+    /// Wherever a foreign process moved something to, one place per move.
+    Away(Num),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
