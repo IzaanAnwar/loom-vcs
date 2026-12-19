@@ -144,8 +144,12 @@ pub enum Weakening {
     NoMoveCheck,
     /// A run that moved something foreign out of the slot leaves it in the prune area and only reports it.
     NoMoveBack,
-    /// A prune saves an ignored file that is not a cache nowhere, as if it were one.
-    IgnoredNotBackedUp,
+    /// The backup takes only the ignored files a write stamped, so one carried in at the build is saved nowhere: a
+    /// backup chosen by a rule of its own, beside the capture set's, can miss a file. The walk's check of what the
+    /// commit saved still leaves that file.
+    CarriedNotBackedUp,
+    /// As `CarriedNotBackedUp`, and the walk removes a saved file whatever the commit saved holds.
+    NoHeldCheck,
     /// The slots and the prune area are not flushed after the move.
     NoMoveFence,
     /// The prune area is not flushed after the root is removed.
@@ -224,6 +228,8 @@ pub enum Seen {
     /// An empty directory swapped with the root after its check was removed in its place.
     ResidueRootSwap,
     IgnoredBackedUp,
+    /// An ignored file no write stamped since the build carried it in was backed up.
+    CarriedBackedUp,
     CacheRemoved,
     /// A run found the generation held before moving or reading it, and kept it.
     HeldKept,
@@ -531,9 +537,13 @@ impl PruneModel {
                 witness!("plant saved", Seen::PlantSaved),
                 witness!("missing", Seen::Missing),
             ],
+            Scenario::Writes if self.weakening == Weakening::CarriedNotBackedUp => {
+                vec![witness!("not saved left", Seen::Left(L::NotSaved))]
+            }
             Scenario::Writes => vec![
                 witness!("write in the gap", Seen::ResidueWrite),
                 witness!("ignored backed up", Seen::IgnoredBackedUp),
+                witness!("carried backed up", Seen::CarriedBackedUp),
                 witness!("cache removed", Seen::CacheRemoved),
                 witness!("held kept", Seen::HeldKept),
                 witness!("unstable left", Seen::Left(L::Unstable)),

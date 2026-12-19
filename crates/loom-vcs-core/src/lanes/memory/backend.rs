@@ -433,7 +433,8 @@ impl State {
     }
 
     /// What keeps a written file's bytes once the walk removes it: the committed change or backup, holding exactly the
-    /// bytes it has now at its path, or else a declared cache it is under and its base does not track.
+    /// bytes it has now at its path, or else a declared cache it is under and its base does not track. Every write
+    /// moves a memory file's stamp, so while the stamp is the one the read admitted, these are the bytes it read.
     fn held(&self, trees: &dyn Trees, read: &Generation, committed: &PruneCapture, path: &str) -> Result<Held> {
         let written = as_written(trees, &read.base, path, &read.files[path])?;
         for tree in std::iter::once(&committed.tree).chain(&committed.ignored) {

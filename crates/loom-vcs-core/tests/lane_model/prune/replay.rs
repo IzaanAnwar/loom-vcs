@@ -12,7 +12,7 @@ use std::fmt::Debug;
 
 use loom_vcs_core::lanes::backend::{CopyBackend, HeldBy};
 use loom_vcs_core::lanes::decide::area::AreaEntry;
-use loom_vcs_core::lanes::engine::{Disposition, PausedPrune, PruneOptions, PruneStep, Pruning};
+use loom_vcs_core::lanes::engine::{Disposition, PausedPrune, PruneOptions, PruneStep, Pruning, prune};
 use loom_vcs_core::lanes::history::History;
 use loom_vcs_core::lanes::ids::{CopyId, GenId, TreeId};
 use loom_vcs_core::lanes::lane::Binding;
@@ -78,21 +78,32 @@ struct Replay {
     action: usize,
     /// The engine's last capture for each of the model's.
     captures: BTreeMap<u8, TreeId>,
+    /// Backups the setup made, before the model's first state.
+    setup_backups: usize,
 }
 
 impl Replay {
     /// A retired generation whose files were written since its last capture: the model's first state.
     fn new(scenario: Scenario) -> Self {
-        let saved = bytes((0, 0));
+        let (saved, unsaved) = (bytes((0, 0)), bytes((1, 1)));
         let mut store = Store::with(&[("a", &saved), ("d/c", &saved)]);
         store.backend.ignore("i");
         store.backend.cache("k");
         let copy = store.create("copy");
+        if scenario == Scenario::Writes {
+            // The model's ignored file was never written since its generation's build: it is written in the
+            // generation before, carried into the next by the update, and that first generation is pruned away.
+            store.write(copy, "i", &unsaved);
+            store.move_change(&[("a", &saved), ("d/c", &saved), ("w", "before")]);
+            assert!(store.lanes().update(copy).unwrap().published);
+            let report = prune(&mut store.history, &mut store.backend, copy, PruneOptions::default()).unwrap();
+            assert!(report.generations.iter().all(|g| g.disposition == Disposition::Freed), "{report:?}");
+        }
+        let setup_backups = store.history.backups().len();
         let old = store.lane(copy).live.expect("a live generation").binding;
         store.move_change(&[("a", &saved), ("d/c", &saved), ("x", "moved")]);
         assert!(store.lanes().update(copy).unwrap().published);
-        let unsaved = bytes((1, 1));
-        let written = if scenario == Scenario::Writes { ["a", "d/c", "i", "k"].as_slice() } else { &["a", "d/c"] };
+        let written = if scenario == Scenario::Writes { ["a", "d/c", "k"].as_slice() } else { &["a", "d/c"] };
         for path in written {
             store.outside.write(&old, path, Some(unsaved.as_bytes())).unwrap();
         }
@@ -114,6 +125,7 @@ impl Replay {
             step: None,
             action: 0,
             captures,
+            setup_backups,
         }
     }
 
@@ -276,7 +288,8 @@ impl Replay {
     /// The ignored file in each backup, oldest first.
     fn engine_backups(&self) -> Vec<String> {
         let trees = self.store.history.trees();
-        let ignored = self.store.history.backups().iter().filter_map(|tree| trees.file(tree, "i").unwrap());
+        let backups = self.store.history.backups().iter().skip(self.setup_backups);
+        let ignored = backups.filter_map(|tree| trees.file(tree, "i").unwrap());
         ignored.map(|file| String::from_utf8(file.bytes.to_vec()).expect("text")).collect()
     }
 

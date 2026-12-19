@@ -21,6 +21,9 @@ pub struct Run {
     /// The record's last capture when the run looked: the capture its read is saved onto.
     since: u8,
     capture: CaptureSet,
+    /// Every (file, bytes as read) this run's commit saved, in the change or the backup: the walk removes a file only
+    /// while its read is here, or a cache's.
+    kept: BTreeSet<(Obj, Bytes)>,
     /// Every name the capture found, saved or left: none of them is a deletion.
     met: BTreeSet<Name>,
     stack: Vec<Frame>,
@@ -129,6 +132,7 @@ impl Run {
             mode: Capture::Whole,
             since: 0,
             capture: CaptureSet::new(),
+            kept: BTreeSet::new(),
             met: BTreeSet::new(),
             stack: vec![],
             left: None,
@@ -459,6 +463,15 @@ impl PruneModel {
         let same_mount = !is_mount(s, obj) || self.weakening == Weakening::NoContainment;
         let ctime = stat(s, obj).ctime;
         let captured = run.capture.get(&obj).map(|saved| saved.captured);
+        // The bytes this run read, as a content id the commit's trees are checked for: what happened to the file
+        // after the read is the ctime check's.
+        let read = run.capture.get(&obj).and_then(|saved| saved.bytes);
+        let held = match read {
+            Some(bytes) if run.kept.contains(&(obj, bytes)) => Held::Saved,
+            _ if class(name) == Class::Cache => Held::Cache,
+            _ if self.weakening == Weakening::NoHeldCheck => Held::Saved,
+            _ => Held::Nowhere,
+        };
         let decision = match self.weakening {
             Weakening::NoCaptureSet if same_mount => Ok(()),
             Weakening::NoCtimeCheck => {
@@ -466,9 +479,9 @@ impl PruneModel {
                     Some(Captured::Saved { ctime }) => ctime,
                     _ => ctime,
                 };
-                prune::may_remove(Met { directory, same_mount, ctime }, captured, Held::Saved)
+                prune::may_remove(Met { directory, same_mount, ctime }, captured, held)
             }
-            _ => prune::may_remove(Met { directory, same_mount, ctime }, captured, Held::Saved),
+            _ => prune::may_remove(Met { directory, same_mount, ctime }, captured, held),
         };
         Some(match decision {
             Err(why) => {
@@ -507,7 +520,7 @@ fn leave(s: &mut State, run: &mut Run, why: Left) {
 }
 
 /// Saves the capture and records that removal began. Only a whole capture reads an absent file as deleted.
-fn commit_capture(s: &mut State, run: &Run, weakening: Weakening) {
+fn commit_capture(s: &mut State, run: &mut Run, weakening: Weakening) {
     let mut changed = false;
     if run.mode == Capture::Whole {
         let deleted: Vec<Name> = s.tree.iter().copied().filter(|p| !run.met.contains(p)).collect();
@@ -518,14 +531,17 @@ fn commit_capture(s: &mut State, run: &Run, weakening: Weakening) {
         }
     }
     let save = s.last_capture + 1;
+    let misses_carried = matches!(weakening, Weakening::CarriedNotBackedUp | Weakening::NoHeldCheck);
     for (obj, saved) in &run.capture {
-        if let (Captured::Saved { .. }, Some(bytes)) = (saved.captured, saved.bytes)
+        if let (Captured::Saved { ctime }, Some(bytes)) = (saved.captured, saved.bytes)
             && class(saved.name) == Class::Ignored
         {
-            if weakening != Weakening::IgnoredNotBackedUp {
+            let carried = ctime == 0;
+            if !(carried && misses_carried) {
                 s.backups.push(bytes);
                 s.stored.insert((*obj, bytes));
-                s.seen.insert(Seen::IgnoredBackedUp);
+                run.kept.insert((*obj, bytes));
+                s.seen.insert(if carried { Seen::CarriedBackedUp } else { Seen::IgnoredBackedUp });
             }
         } else if let (Captured::Saved { .. }, Some(bytes)) = (saved.captured, saved.bytes) {
             if let Some(&(now, by)) = s.change.get(&saved.name) {
@@ -533,6 +549,7 @@ fn commit_capture(s: &mut State, run: &Run, weakening: Weakening) {
             }
             changed |= super::world::save_in_change(s, saved.name, bytes, save);
             s.stored.insert((*obj, bytes));
+            run.kept.insert((*obj, bytes));
             s.tree.insert(saved.name);
             if saved.name == super::NAME_P {
                 s.seen.insert(Seen::PlantSaved);

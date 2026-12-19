@@ -250,7 +250,7 @@ fn each_prune_guard_removed_gives_a_counterexample() {
         (PruneWeakening::NoContainment, Names, "contained"),
         (PruneWeakening::NoMoveCheck, Names, "foreign put back"),
         (PruneWeakening::NoMoveBack, Names, "foreign put back"),
-        (PruneWeakening::IgnoredNotBackedUp, Writes, "nothing lost"),
+        (PruneWeakening::NoHeldCheck, Writes, "nothing lost"),
         (PruneWeakening::NoMoveFence, Names, "record outlives generation"),
         (PruneWeakening::NoRootFence, Names, "record outlives generation"),
         (PruneWeakening::WholeAfterRemovalBegan, Writes, "no false deletion"),
@@ -262,6 +262,15 @@ fn each_prune_guard_removed_gives_a_counterexample() {
         let checker = prune_until(scenario, weakening, property);
         assert!(checker.discovery(property).is_some(), "{weakening:?} in {scenario:?} kept {property:?}");
     }
+}
+
+/// The walk's check of what the commit saved is a guard of its own: under a backup that misses a carried file, that
+/// file is left as not saved and nothing is lost.
+#[test]
+fn a_file_a_backup_missed_is_left_and_nothing_is_lost() {
+    let checker = prune(PruneScenario::Writes, PruneWeakening::CarriedNotBackedUp);
+    assert!(checker.discovery("nothing lost").is_none(), "a file nothing saved holds was removed");
+    assert!(checker.discovery("not saved left").is_some(), "the walk never met a file the backup missed");
 }
 
 /// The path to each example the replay mode reaches, run again through the engine's stepped prune over the memory
@@ -281,6 +290,7 @@ fn the_engine_follows_the_prune_model_on_each_example() {
         (Writes, "lane capture during walk"),
         (Writes, "captured meanwhile"),
         (Writes, "ignored backed up"),
+        (Writes, "carried backed up"),
         (Writes, "cache removed"),
         (Writes, "held kept"),
         (Cut, "resumed after removal began"),
@@ -307,7 +317,7 @@ fn the_engine_parts_from_a_prune_counterexample_where_the_guard_acts() {
         (PruneWeakening::NoCaptureSet, Names, "nothing lost", PruneStep::Remove, "step"),
         (PruneWeakening::NoMoveCheck, Names, "foreign put back", PruneStep::Move, "step"),
         (PruneWeakening::NoMoveBack, Names, "foreign put back", PruneStep::Move, "foreign"),
-        (PruneWeakening::IgnoredNotBackedUp, Writes, "nothing lost", PruneStep::Commit, "backups"),
+        (PruneWeakening::NoHeldCheck, Writes, "nothing lost", PruneStep::Commit, "backups"),
         (PruneWeakening::LaneCaptureIgnoresState, Writes, "no false deletion", PruneStep::Remove, "change"),
     ];
     let mut parted_elsewhere = vec![];
