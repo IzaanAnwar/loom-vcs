@@ -26,8 +26,10 @@ use crate::error::{EngineContext as _, Error, Result};
 use crate::lanes::history::{File, FileKind, Trees};
 use crate::lanes::ids::TreeId;
 
-/// The first byte of a conflicted tree's id; a resolved tree's id is the git id alone.
+/// The first byte of a conflicted tree's id, followed by its conflict tree's git id; a resolved tree's id is its git id
+/// alone. The lengths differ, so a resolved tree whose git id starts with this byte is never taken for a conflict.
 const CONFLICTED: u8 = 1;
+const GIT_ID_LEN: usize = 20;
 /// The conflict tree's entry holding the number of terms.
 const ARITY: &str = "arity";
 
@@ -44,7 +46,7 @@ impl JjTrees {
     /// The merged tree an id names.
     pub(crate) fn merged(&self, id: &TreeId) -> Result<MergedTree> {
         let git_tree = git_tree_of(id)?;
-        if id.as_bytes().first() == Some(&CONFLICTED) {
+        if conflict_tree_of(id).is_some() {
             let terms = self.read_conflict_tree(&git_tree)?;
             return Ok(MergedTree::new(self.store.clone(), terms, ConflictLabels::unlabeled()));
         }
@@ -148,14 +150,19 @@ impl JjTrees {
 
 /// The git tree that keeps what `id` names reachable: the tree itself, or the conflict tree whose entries are its terms.
 pub(crate) fn git_tree_of(id: &TreeId) -> Result<jj_lib::backend::TreeId> {
+    git_tree_id(conflict_tree_of(id).unwrap_or(id.as_bytes()))
+}
+
+/// The conflict tree's git id, when `id` names a conflict.
+fn conflict_tree_of(id: &TreeId) -> Option<&[u8]> {
     match id.as_bytes() {
-        [CONFLICTED, conflict @ ..] => git_tree_id(conflict),
-        resolved => git_tree_id(resolved),
+        [CONFLICTED, conflict @ ..] if conflict.len() == GIT_ID_LEN => Some(conflict),
+        _ => None,
     }
 }
 
 fn git_tree_id(bytes: &[u8]) -> Result<jj_lib::backend::TreeId> {
-    if bytes.len() != 20 {
+    if bytes.len() != GIT_ID_LEN {
         return Err(Error::Refused(format!("a tree id of {} bytes names no git tree", bytes.len())));
     }
     Ok(jj_lib::backend::TreeId::from_bytes(bytes))

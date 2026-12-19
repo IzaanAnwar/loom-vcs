@@ -40,6 +40,19 @@ fn conflicted(trees: &mut JjTrees, sides: usize) -> (TreeId, Merge<jj_lib::backe
     (trees.intern(&tree).unwrap(), terms)
 }
 
+/// A resolved tree's git id may start with any byte, the conflict marker's among them; it still reads back as the
+/// resolved tree it is, and its git tree is found.
+#[test]
+fn a_resolved_tree_whose_git_id_starts_with_the_conflict_marker_reads_back_resolved() {
+    let (_dir, _repo, mut trees) = trees();
+    let id =
+        (0..).map(|n| with(&mut trees, &[("f", &format!("{n}\n"))])).find(|id| id.as_bytes()[0] == CONFLICTED).unwrap();
+    assert_eq!(git_tree_of(&id).unwrap().as_bytes(), id.as_bytes());
+    let merged = trees.merged(&id).unwrap();
+    assert_eq!(merged.tree_ids().as_resolved().map(|tree| tree.as_bytes()), Some(id.as_bytes()));
+    assert!(trees.file(&id, "f").unwrap().is_some());
+}
+
 #[test]
 fn a_tree_keeps_each_file_kind_and_a_diff_names_only_what_differs() {
     let (_dir, _repo, mut trees) = trees();
