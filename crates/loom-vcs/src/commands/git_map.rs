@@ -92,9 +92,9 @@ const DROPPED: &[Dropped] = &[
     },
     Dropped {
         git: "branch",
-        instead: "status",
+        instead: "status (listing), or copy new <name> [--at <rev>]",
         why: "a branch is named once, at publish; status lists each change's branch",
-        replace: |_| Replacement::steps(&[&["status"]]),
+        replace: branch,
     },
     Dropped {
         git: "rebase",
@@ -240,10 +240,14 @@ fn checkout(args: &[String]) -> Replacement {
 /// A new copy, named by the flag in `create` that git would have named a branch with, at the revision given.
 fn copy_new(args: &[String], create: &[&str]) -> Replacement {
     let name_at = args.iter().position(|a| create.contains(&a.as_str())).map(|i| i + 1);
-    let name = name_at.and_then(|i| args.get(i));
     let rest: Vec<String> =
         args.iter().enumerate().filter(|(i, _)| Some(*i) != name_at).map(|(_, a)| a.clone()).collect();
-    let at = match translated(&rest) {
+    new_copy(name_at.and_then(|i| args.get(i)), &rest)
+}
+
+/// `copy new [name] [--at rev]`, with the first revision in `args` translated.
+fn new_copy(name: Option<&String>, args: &[String]) -> Replacement {
+    let at = match translated(args) {
         Ok(revisions) => revisions.into_iter().next(),
         Err(replacement) => return replacement,
     };
@@ -251,6 +255,20 @@ fn copy_new(args: &[String], create: &[&str]) -> Replacement {
     line.extend(name.cloned());
     line.extend(at.into_iter().flat_map(|at| ["--at".to_owned(), at]));
     Replacement { next: vec![Next::LoomVcs(line)], ..Replacement::default() }
+}
+
+/// `branch` lists, or starts work under a name. loom-vcs names a branch once, at publish, and never deletes or renames
+/// one, so those forms list instead.
+fn branch(args: &[String]) -> Replacement {
+    const CHANGES: &[&str] = &["-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy"];
+    if args.iter().any(|a| CHANGES.contains(&a.as_str())) {
+        return Replacement::steps(&[&["status"]])
+            .noted("a published branch keeps its name and is never deleted; abandon drops a change, recoverably");
+    }
+    match args.split_first() {
+        Some((name, start)) if !args.iter().any(|a| a.starts_with('-')) => new_copy(Some(name), start),
+        _ => Replacement::steps(&[&["status"]]),
+    }
 }
 
 /// `merge` of trunk, or of nothing, which git takes as the upstream, catches up: `sync` restacks onto the new trunk and
@@ -416,6 +434,16 @@ mod tests {
         assert_eq!(next("switch -c fix"), [["loom-vcs", "copy", "new", "fix"]]);
         assert_eq!(next("switch main"), [["loom-vcs", "copy", "new", "--at", "trunk"]]);
         assert_eq!(next("switch"), [["loom-vcs", "copy", "new"]]);
+    }
+
+    #[test]
+    fn branch_lists_with_status_and_a_new_name_starts_a_copy() {
+        for line in ["branch", "branch -a", "branch --show-current", "branch -d old", "branch -m a b"] {
+            assert_eq!(next(line), [["loom-vcs", "status"]], "{line}");
+        }
+        assert!(dropped(&words("branch -D old")).expect("dropped").message.contains("never deleted"));
+        assert_eq!(next("branch fix"), [["loom-vcs", "copy", "new", "fix"]]);
+        assert_eq!(next("branch fix origin/main"), [["loom-vcs", "copy", "new", "fix", "--at", "trunk"]]);
     }
 
     #[test]
