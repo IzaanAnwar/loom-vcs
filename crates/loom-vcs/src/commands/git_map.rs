@@ -110,13 +110,10 @@ const DROPPED: &[Dropped] = &[
     },
     Dropped {
         git: "merge",
-        instead: "new @ <rev>...",
-        why: "a merge is a new change with several parents",
-        replace: |args| {
-            let parents = revisions(args).into_iter().cloned();
-            let next = Next::LoomVcs(["new".to_owned(), "@".to_owned()].into_iter().chain(parents).collect());
-            Replacement { next: vec![next], ..Replacement::default() }
-        },
+        instead: "sync, then update (trunk), or new @ <rev>...",
+        why: "catching up with trunk is sync, which restacks without a merge commit; any other merge is a new change \
+              with several parents",
+        replace: merge,
     },
     Dropped {
         git: "reset",
@@ -228,6 +225,23 @@ fn cherry_pick(args: &[String]) -> Replacement {
     }
 }
 
+/// `merge` of trunk, or of nothing, which git takes as the upstream, catches up: `sync` restacks onto the new trunk and
+/// `update` brings the files, with no merge commit in the pull request.
+fn merge(args: &[String]) -> Replacement {
+    let revisions = match translated(args) {
+        Ok(revisions) => revisions,
+        Err(replacement) => return replacement,
+    };
+    if revisions.iter().all(|rev| rev == "trunk") {
+        return Replacement::steps(&[&["sync"], &["update"]]);
+    }
+    let parents = revisions.into_iter();
+    Replacement {
+        next: vec![Next::LoomVcs(["new".to_owned(), "@".to_owned()].into_iter().chain(parents).collect())],
+        ..Replacement::default()
+    }
+}
+
 /// `reset` by what its flags ask for. `--hard` discards edits, which `restore` does; `--soft` and `--mixed` with a
 /// revision take a commit back, which `undo` does; unstaging has nothing to do, as there is no index.
 fn reset(args: &[String]) -> Replacement {
@@ -316,7 +330,10 @@ mod tests {
             [vec!["loom-vcs", "new", "@"], vec!["loom-vcs", "restore", "--from", "kztm", "--base", "kztm-"]]
         );
         assert_eq!(next("merge a b"), [["loom-vcs", "new", "@", "a", "b"]]);
-        assert_eq!(next("merge -m both -s ours a"), [["loom-vcs", "new", "@", "a"]]);
+        assert_eq!(next("merge -m both -s ours origin/feature"), [["loom-vcs", "new", "@", "feature@origin"]]);
+        for line in ["merge", "merge main", "merge origin/main", "merge --no-ff @{u}"] {
+            assert_eq!(next(line), [["loom-vcs", "sync"], ["loom-vcs", "update"]], "{line}");
+        }
         assert_eq!(next("commit --amend -m fix"), [["loom-vcs", "describe", "-m", "fix"]]);
         assert_eq!(next("commit --amend --message=fix"), [["loom-vcs", "describe", "-m", "fix"]]);
         assert_eq!(next("commit -mfix --amend"), [["loom-vcs", "describe", "-m", "fix"]]);
