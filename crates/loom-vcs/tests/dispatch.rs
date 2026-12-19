@@ -13,7 +13,7 @@ use loom_vcs::{Env, Printed, run};
 use loom_vcs_core::host::HostKind;
 use loom_vcs_core::lanes::ids::GenId;
 use loom_vcs_core::locate::{Locate, Located};
-use loom_vcs_core::rule::{Failure, Next, Rule, Warning, WarningKind};
+use loom_vcs_core::rule::{Alternative, Failure, Next, Rule, Warning, WarningKind};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -52,6 +52,7 @@ fn warns(ctx: &Context, _: &ArgMatches) -> Result<Outcome, Failure> {
         human: format!("ran in {}\n", ctx.dir.display()),
         warnings: vec![warning],
         next: vec![Next::loom_vcs(&["describe", "-m", "two words"])],
+        options: vec![Alternative::new("keep the saves", vec![Next::loom_vcs(&["status"])])],
         ..Outcome::default()
     })
 }
@@ -186,11 +187,13 @@ fn warnings_and_next_steps_reach_both_a_script_and_a_person() {
     assert_eq!(json["warnings"][0]["warning"], "kept-has-saves");
     assert_eq!(json["warnings"][0]["next"], serde_json::json!([["loom-vcs", "abandon", "kztm"]]));
     assert_eq!(json["next"], serde_json::json!([["loom-vcs", "describe", "-m", "two words"]]));
+    assert_eq!(json["options"], serde_json::json!([{"label": "keep the saves", "steps": [["loom-vcs", "status"]]}]));
 
     let ran = run_with(OneCopy { retired: false }, &["warns"]);
     assert!(ran.printed.stdout.starts_with("ran in "));
     assert!(ran.printed.stderr.contains("warning: the change has later saves [kept-has-saves]"));
     assert!(ran.printed.stderr.contains("next: loom-vcs describe -m 'two words'"), "{}", ran.printed.stderr);
+    assert!(ran.printed.stderr.contains("option keep the saves: loom-vcs status"), "{}", ran.printed.stderr);
     let quiet = run_with(OneCopy { retired: false }, &["warns", "-q"]);
     assert!(quiet.printed.stdout.is_empty());
 }

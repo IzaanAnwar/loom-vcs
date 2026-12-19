@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use loom_vcs_core::rule::{Failure, Next, Warning};
+use loom_vcs_core::rule::{Alternative, Failure, Next, Warning};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -40,8 +40,15 @@ struct Envelope<'a> {
     data: Option<&'a Map<String, Value>>,
     warnings: Vec<WarningObject<'a>>,
     next: Vec<Vec<String>>,
+    options: Vec<OptionObject<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<ErrorObject<'a>>,
+}
+
+#[derive(Serialize)]
+struct OptionObject<'a> {
+    label: &'a str,
+    steps: Vec<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -60,11 +67,16 @@ struct ErrorObject<'a> {
     retry_after_ms: Option<u64>,
     needs_owner: bool,
     next: Vec<Vec<String>>,
+    options: Vec<OptionObject<'a>>,
     report: Option<String>,
 }
 
 fn argvs(next: &[Next]) -> Vec<Vec<String>> {
     next.iter().map(Next::argv).collect()
+}
+
+fn option_objects(options: &[Alternative]) -> Vec<OptionObject<'_>> {
+    options.iter().map(|option| OptionObject { label: &option.label, steps: argvs(&option.steps) }).collect()
 }
 
 impl Reply {
@@ -78,10 +90,15 @@ impl Reply {
     }
 
     pub fn json(&self) -> String {
-        let empty = Vec::new();
-        let (op, data, warnings, next) = match &self.result {
-            Ok(outcome) => (outcome.op.as_deref(), Some(&outcome.data), &outcome.warnings, argvs(&outcome.next)),
-            Err(_) => (None, None, &empty, Vec::new()),
+        let (op, data, warnings, next, options) = match &self.result {
+            Ok(outcome) => (
+                outcome.op.as_deref(),
+                Some(&outcome.data),
+                outcome.warnings.as_slice(),
+                argvs(&outcome.next),
+                option_objects(&outcome.options),
+            ),
+            Err(_) => (None, None, &[][..], Vec::new(), Vec::new()),
         };
         let error = self.result.as_ref().err().map(|failure| ErrorObject {
             code: failure.rule.exit_code(),
@@ -91,6 +108,7 @@ impl Reply {
             retry_after_ms: failure.retry_after.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
             needs_owner: failure.rule.needs_owner(),
             next: argvs(&failure.next),
+            options: option_objects(&failure.options),
             report: self.report.as_deref().map(|path| path.display().to_string()),
         });
         let envelope = Envelope {
@@ -101,6 +119,7 @@ impl Reply {
             data,
             warnings: warnings.iter().map(warning_object).collect(),
             next,
+            options,
             error,
         };
         serde_json::to_string(&envelope).expect("the envelope is plain data")
@@ -117,12 +136,14 @@ impl Reply {
                 }
                 if !quiet {
                     stderr += &next_lines(&outcome.next);
+                    stderr += &option_lines(&outcome.options);
                 }
                 (stdout, stderr)
             }
             Err(failure) => {
                 let mut stderr = format!("loom-vcs: {} [{}]\n", failure.message, failure.rule.name());
                 stderr += &next_lines(&failure.next);
+                stderr += &option_lines(&failure.options);
                 if let Some(report) = &self.report {
                     stderr += &format!("report: {}\n", report.display());
                 }
@@ -137,8 +158,21 @@ fn warning_object(warning: &Warning) -> WarningObject<'_> {
 }
 
 fn next_lines(next: &[Next]) -> String {
-    next.iter()
-        .map(|next| format!("next: {}\n", next.argv().iter().map(|arg| quoted(arg)).collect::<Vec<_>>().join(" ")))
+    next.iter().map(|next| format!("next: {}\n", command_line(next))).collect()
+}
+
+fn command_line(next: &Next) -> String {
+    next.argv().iter().map(|arg| quoted(arg)).collect::<Vec<_>>().join(" ")
+}
+
+/// One line per way forward: its label, then its steps joined as a shell would run them in order.
+fn option_lines(options: &[Alternative]) -> String {
+    options
+        .iter()
+        .map(|option| {
+            let steps: Vec<String> = option.steps.iter().map(command_line).collect();
+            format!("option {}: {}\n", option.label, steps.join(" && "))
+        })
         .collect()
 }
 

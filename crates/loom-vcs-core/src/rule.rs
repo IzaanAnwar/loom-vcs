@@ -155,7 +155,7 @@ pub struct Warning {
     pub next: Vec<Next>,
 }
 
-/// A command to run next, as an argument vector, so a caller runs it without quoting or parsing a sentence.
+/// A step to run next, as an argument vector, so a caller runs it without quoting or parsing a sentence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Next {
     /// `loom-vcs` with these arguments.
@@ -180,19 +180,36 @@ impl Next {
     }
 }
 
+/// One way forward among several: the reader picks one and runs its steps in order. `next` is never a choice; its
+/// steps all run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alternative {
+    pub label: String,
+    pub steps: Vec<Next>,
+}
+
+impl Alternative {
+    pub fn new(label: impl Into<String>, steps: Vec<Next>) -> Self {
+        Self { label: label.into(), steps }
+    }
+}
+
 /// A command that stopped: its rule, a message for a person, and what to run instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
     pub rule: Rule,
     pub message: String,
+    /// Steps to run, in order.
     pub next: Vec<Next>,
+    /// Ways forward to choose between, when no one set of steps is right.
+    pub options: Vec<Alternative>,
     /// When a retry may succeed: set for `busy`, from the lock holder's expected hold.
     pub retry_after: Option<Duration>,
 }
 
 impl Failure {
     pub fn new(rule: Rule, message: impl Into<String>) -> Self {
-        Self { rule, message: message.into(), next: Vec::new(), retry_after: None }
+        Self { rule, message: message.into(), next: Vec::new(), options: Vec::new(), retry_after: None }
     }
 
     pub fn with_next(mut self, next: Next) -> Self {

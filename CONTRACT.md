@@ -14,7 +14,8 @@ JSON there.
 {"v":1,"ok":true,"op":null,"copy":null,"change":null,"behind":{"files":0,"trunk":0},"cwd_stale":false,
  "swapped_mid_call":false,"conflicts":[],"backups":[],"reverted_by_stale_write":[],"holders":[],
  "stack":[{"change":"…","base":"trunk","branch":null,"state":"unpublished","pr":null,"sent":null,"teammate_head":null}],
- "data":{},"warnings":[{"warning":"landed","message":"…","next":[["loom-vcs","…"]]}],"next":[["loom-vcs","…"]]}
+ "data":{},"warnings":[{"warning":"landed","message":"…","next":[["loom-vcs","…"]]}],"next":[["loom-vcs","…"]],
+ "options":[]}
 ```
 
 Every field is always present; `null` means the command does not know it. `data` holds the command's own fields and is
@@ -22,7 +23,7 @@ present only when `ok` is true. When `ok` is false, `error` replaces it:
 
 ```json
 {"code":4,"rule":"cwd-retired","message":"…","retry":false,"retry_after_ms":null,"needs_owner":false,
- "next":[["cd","/path/to/copy"]],"report":null}
+ "next":[["cd","/path/to/copy"]],"options":[],"report":null}
 ```
 
 - `rule` is one of the closed list below; branch on it, never on `message`.
@@ -33,7 +34,10 @@ present only when `ok` is true. When `ok` is false, `error` replaces it:
 `crates/loom-vcs/schemas/` holds the JSON Schema of the envelope and of each command's `data`, and the tests check every
 object the binary prints against them.
 
-**`next`** is a list of argument vectors to run as given, never a sentence to parse. Each is one of:
+**`next`** is a list of steps to run in order, every one of them, as given: argument vectors, never a sentence to parse.
+When there is more than one way forward, `next` is empty or holds only the steps every way shares, and **`options`**
+lists the ways as `[{"label": …, "steps": [[argv…]]}]`; the reader picks one and runs its steps in order. `reset`
+without flags that settle it, and the two sides of a `parent-conflict`, are answered this way. Each step is one of:
 
 - `loom-vcs` and a command this build has;
 - `["cd", <folder>]`;

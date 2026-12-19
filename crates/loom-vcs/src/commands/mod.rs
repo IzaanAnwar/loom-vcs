@@ -31,7 +31,7 @@ use std::time::SystemTime;
 
 use clap::ArgMatches;
 use loom_vcs_core::locate::Located;
-use loom_vcs_core::rule::{Failure, Next, Rule, Warning};
+use loom_vcs_core::rule::{Alternative, Failure, Next, Rule, Warning};
 use serde_json::{Map, Value};
 
 use crate::cli::Globals;
@@ -110,7 +110,10 @@ pub struct Outcome {
     /// What a person reads instead of `data`.
     pub human: String,
     pub warnings: Vec<Warning>,
+    /// Steps to run, in order.
     pub next: Vec<Next>,
+    /// Ways forward to choose between.
+    pub options: Vec<Alternative>,
 }
 
 /// Every command of this build.

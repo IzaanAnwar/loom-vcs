@@ -88,8 +88,15 @@ impl Harness {
         let output = self.command(dir, args).stdin(Stdio::null()).output().expect("runs");
         let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
         let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
-        for line in stderr.lines().filter_map(|line| line.strip_prefix("next: ")) {
-            check_next(&line.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        for line in stderr.lines() {
+            let steps: Vec<&str> = match (line.strip_prefix("next: "), line.strip_prefix("option ")) {
+                (Some(step), _) => vec![step],
+                (_, Some(option)) => option.split_once(": ").expect("a label").1.split(" && ").collect(),
+                _ => continue,
+            };
+            for step in steps {
+                check_next(&step.split(' ').map(str::to_owned).collect::<Vec<_>>());
+            }
         }
         (output.status.code().expect("exited"), stdout, stderr)
     }
@@ -124,8 +131,11 @@ pub fn check_envelope(stdout: &str) -> Value {
     assert!(!line.contains('\n'), "one line on stdout: {stdout}");
     let json: Value = serde_json::from_str(line).unwrap_or_else(|err| panic!("one JSON object ({err}): {stdout}"));
     validate("envelope", &json, stdout);
-    let warnings = json["warnings"].as_array().into_iter().flatten().map(|w| &w["next"]);
-    for next in [&json["next"], &json["error"]["next"]].into_iter().chain(warnings) {
+    let listed = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let warnings = listed(&json["warnings"]).into_iter().map(|w| w["next"].clone());
+    let options =
+        [listed(&json["options"]), listed(&json["error"]["options"])].into_iter().flatten().map(|o| o["steps"].clone());
+    for next in [json["next"].clone(), json["error"]["next"].clone()].into_iter().chain(warnings).chain(options) {
         for argv in next.as_array().into_iter().flatten() {
             check_next(&serde_json::from_value::<Vec<String>>(argv.clone()).expect("an argument vector"));
         }

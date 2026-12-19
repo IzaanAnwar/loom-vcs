@@ -44,6 +44,11 @@ fn every_dropped_git_command_exits_2_and_names_its_replacement() {
         assert_eq!(code, 2);
         assert!(stderr.contains("next: loom-vcs "), "{git}: {stderr}");
     }
+    let reply = h.json(h.home(), &["reset", "--hard", "kztm"]);
+    assert_eq!(reply.next(), Vec::<Vec<String>>::new(), "alternatives are never steps");
+    assert_eq!(reply.json["error"]["options"].as_array().map(Vec::len), Some(2));
+    let (_, _, stderr) = h.human(h.home(), &["reset", "--hard", "kztm"]);
+    assert!(stderr.contains("option revert this session's last operation: loom-vcs undo"), "{stderr}");
     let reply = h.json(h.home(), &["cherry-pick", "kztm"]);
     assert_eq!(reply.next()[1], ["loom-vcs", "restore", "--from", "kztm", "--base", "kztm-"]);
 }

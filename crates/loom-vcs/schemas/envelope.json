@@ -18,7 +18,8 @@
     "holders",
     "stack",
     "warnings",
-    "next"
+    "next",
+    "options"
   ],
   "additionalProperties": false,
   "properties": {
@@ -258,6 +259,9 @@
     },
     "error": {
       "$ref": "#/$defs/error"
+    },
+    "options": {
+      "$ref": "#/$defs/options"
     }
   },
   "if": {
@@ -299,7 +303,8 @@
       "type": "array",
       "items": {
         "$ref": "#/$defs/argv"
-      }
+      },
+      "description": "Steps to run in order; every one is meant to run"
     },
     "error": {
       "type": "object",
@@ -311,6 +316,7 @@
         "retry_after_ms",
         "needs_owner",
         "next",
+        "options",
         "report"
       ],
       "additionalProperties": false,
@@ -382,11 +388,38 @@
         "next": {
           "$ref": "#/$defs/next"
         },
+        "options": {
+          "$ref": "#/$defs/options"
+        },
         "report": {
           "type": [
             "string",
             "null"
           ]
+        }
+      }
+    },
+    "options": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "label",
+          "steps"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "type": "string",
+            "minLength": 1
+          },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/argv"
+            }
+          }
         }
       }
     }
