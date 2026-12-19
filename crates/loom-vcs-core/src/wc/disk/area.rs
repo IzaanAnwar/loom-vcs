@@ -60,6 +60,12 @@ impl Area {
         }
         let (root, name) = split(path)?;
         let root_dir = Dir::open(root)?;
+        if root_dir.birth_at(c".").map_err(Error::io(root.display()))?.is_none() {
+            return Err(Error::Refused(format!(
+                "the volume holding {} records no birth times, and a copy's generations are known by theirs",
+                root.display()
+            )));
+        }
         let temp = sys::cstring(format!(".new-{}", random_hex()?).as_bytes())?;
         make_whole(&root_dir, &temp)?;
         match root_dir.rename_no_replace(&temp, &root_dir, &name) {
@@ -318,6 +324,14 @@ pub fn unhex(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// procfs records no birth time, so an area is refused there before anything is made.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_area_is_refused_on_a_volume_without_birth_times() {
+        let err = Area::open_or_make(Path::new("/proc/self/loom-area")).err().expect("refused");
+        assert!(matches!(&err, Error::Refused(why) if why.contains("no birth times")), "{err:?}");
+    }
 
     #[test]
     fn a_slot_is_named_by_its_plain_decimal_number_only() {
