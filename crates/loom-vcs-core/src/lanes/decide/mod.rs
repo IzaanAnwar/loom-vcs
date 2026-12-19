@@ -6,6 +6,7 @@
 
 pub mod area;
 pub mod proof;
+pub mod prune;
 pub mod publish;
 pub mod reclaim;
 pub mod recovery;

@@ -1,0 +1,440 @@
+//! A prune run, one system call or one durable commit per step, deciding with the engine's own functions.
+
+use std::collections::BTreeSet;
+
+use loom_vcs_core::lanes::decide::prune::{
+    self, Capture, Captured, Left, Location, Met, Next, Read, Stat, State as Recorded,
+};
+
+use super::fs::{Bytes, Kind, Name, Obj};
+use super::{CaptureSet, FRESH, Outcome, PRUNE, PruneModel, ROOT, SLOT, SLOTS, Saved, Seen, State, Weakening};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Run {
+    step: Step,
+    /// The prune area's name for the generation, once it was found there or moved there.
+    at: Option<Name>,
+    mode: Capture,
+    capture: CaptureSet,
+    /// Every name the capture found, saved or left: none of them is a deletion.
+    met: BTreeSet<Name>,
+    stack: Vec<Frame>,
+    /// Whether the delete walk left anything, and whether every reason lasts until a person acts.
+    left: Option<bool>,
+}
+
+/// A directory the walk is in: the names its full listing read that are still to be handled, and where it is named.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Frame {
+    dir: Obj,
+    names: Vec<Name>,
+    parent: Option<(Obj, Name)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Step {
+    Locate,
+    Move,
+    CheckMove { name: Name },
+    MoveBack { name: Name },
+    FenceSlots,
+    FencePrune,
+    List { delete: bool },
+    CaptureNext,
+    CaptureOpenDir { dir: Obj, name: Name, seen: Obj },
+    OpenFile { dir: Obj, name: Name, before: Stat<Obj> },
+    ReadFirst { name: Name, before: Stat<Obj>, fd: Obj, opened: Stat<Obj>, started: u8 },
+    ReadSecond { name: Name, before: Stat<Obj>, fd: Obj, opened: Stat<Obj>, started: u8, first: u8 },
+    StatAfter { name: Name, before: Stat<Obj>, fd: Obj, opened: Stat<Obj>, started: u8, bytes: Bytes },
+    CommitRemoving,
+    DeleteNext,
+    DeleteOpenDir { dir: Obj, name: Name, seen: Obj },
+    Unlink { dir: Obj, name: Name, seen: Obj, ctime: u8 },
+    Rmdir { dir: Obj, name: Name },
+    CommitRootRemoving,
+    CheckRoot,
+    RemoveRoot { name: Name },
+    FenceBeforeClear { slots: bool, outcome: Outcome },
+    Clear(Outcome),
+}
+
+impl Run {
+    pub fn start() -> Self {
+        Self {
+            step: Step::Locate,
+            at: None,
+            mode: Capture::Whole,
+            capture: CaptureSet::new(),
+            met: BTreeSet::new(),
+            stack: vec![],
+            left: None,
+        }
+    }
+}
+
+fn stat(s: &State, obj: Obj) -> Stat<Obj> {
+    let ctime = match s.fs.kind(obj) {
+        Kind::File { ctime, .. } => i128::from(ctime),
+        Kind::Dir { .. } => 0,
+    };
+    Stat { identity: obj, size: 2, mtime: ctime, ctime }
+}
+
+fn bytes(s: &State, obj: Obj) -> Option<Bytes> {
+    match s.fs.kind(obj) {
+        Kind::File { bytes, .. } => Some(bytes),
+        Kind::Dir { .. } => None,
+    }
+}
+
+fn is_mount(s: &State, obj: Obj) -> bool {
+    matches!(s.fs.kind(obj), Kind::Dir { mount: true })
+}
+
+/// Reasons that hold until a person acts: the next run leaves the entry again.
+fn lasting(left: Left) -> bool {
+    matches!(left, Left::Unreadable | Left::OtherMount | Left::NotEmpty)
+}
+
+impl PruneModel {
+    pub(super) fn step(&self, s: &mut State) {
+        let mut run = s.run.take().expect("running");
+        let next = self.at(s, &mut run);
+        if let Some(step) = next {
+            run.step = step;
+            s.run = Some(run);
+        }
+    }
+
+    /// Runs the current step; `None` once the run ended.
+    fn at(&self, s: &mut State, run: &mut Run) -> Option<Step> {
+        let weak = self.weakening;
+        match run.step {
+            Step::Locate => self.locate(s, run),
+            Step::Move => {
+                let name = FRESH + s.runs;
+                let moved = s.fs.at(SLOTS, SLOT);
+                if !s.fs.rename_exclusive((SLOTS, SLOT), (PRUNE, name)) {
+                    return end(s, Outcome::Kept);
+                }
+                if moved != Some(ROOT) {
+                    s.misplaced = moved;
+                }
+                Some(Step::CheckMove { name })
+            }
+            Step::CheckMove { name } => {
+                if s.fs.at(PRUNE, name) != Some(ROOT) && weak != Weakening::NoMoveCheck {
+                    return Some(Step::MoveBack { name });
+                }
+                run.at = Some(name);
+                Some(if weak == Weakening::NoMoveFence { Step::List { delete: false } } else { Step::FenceSlots })
+            }
+            Step::MoveBack { name } => {
+                let back = s.fs.rename_exclusive((PRUNE, name), (SLOTS, SLOT));
+                s.seen.insert(if back { Seen::MovedBack } else { Seen::StrandedReported });
+                s.misplaced = None;
+                end(s, Outcome::Kept)
+            }
+            Step::FenceSlots => {
+                s.fs.fsync(SLOTS);
+                Some(Step::FencePrune)
+            }
+            Step::FencePrune => {
+                s.fs.fsync(PRUNE);
+                Some(Step::List { delete: false })
+            }
+            Step::List { delete } => {
+                run.stack = vec![Frame { dir: ROOT, names: s.fs.list(ROOT), parent: None }];
+                Some(if delete { Step::DeleteNext } else { Step::CaptureNext })
+            }
+            Step::CaptureNext => Some(self.capture_next(s, run)),
+            Step::CaptureOpenDir { dir, name, seen } => {
+                if s.fs.at(dir, name) == Some(seen) {
+                    run.capture.insert(seen, Saved { captured: Captured::Saved { ctime: 0 }, bytes: None, name });
+                    run.stack.push(Frame { dir: seen, names: s.fs.list(seen), parent: Some((dir, name)) });
+                }
+                Some(Step::CaptureNext)
+            }
+            Step::OpenFile { dir, name, before } => {
+                let Some(fd) = s.fs.at(dir, name) else { return Some(Step::CaptureNext) };
+                let readable = matches!(s.fs.kind(fd), Kind::File { readable: true, .. });
+                if !readable {
+                    let key = if weak == Weakening::IdentityFromStat { before.identity } else { fd };
+                    left_out(s, run, key, name, Left::Unreadable);
+                    return Some(Step::CaptureNext);
+                }
+                let (opened, started) = (stat(s, fd), s.clock);
+                Some(Step::ReadFirst { name, before, fd, opened, started })
+            }
+            Step::ReadFirst { name, before, fd, opened, started } => {
+                let first = bytes(s, fd).expect("a file").0;
+                Some(Step::ReadSecond { name, before, fd, opened, started, first })
+            }
+            Step::ReadSecond { name, before, fd, opened, started, first } => {
+                let bytes = (first, bytes(s, fd).expect("a file").1);
+                Some(Step::StatAfter { name, before, fd, opened, started, bytes })
+            }
+            Step::StatAfter { name, before, fd, opened, started, bytes } => {
+                let after = stat(s, fd);
+                let (key, captured) = self.admit(before, opened, after, started);
+                if let Captured::Left(why) = captured {
+                    s.seen.insert(Seen::Left(why.into()));
+                }
+                run.capture.insert(key, Saved { captured, bytes: Some(bytes), name });
+                Some(Step::CaptureNext)
+            }
+            Step::CommitRemoving => {
+                commit_capture(s, run);
+                Some(Step::List { delete: true })
+            }
+            Step::DeleteNext => self.delete_next(s, run),
+            Step::DeleteOpenDir { dir, name, seen } => {
+                match s.fs.at(dir, name) {
+                    Some(now) if now != seen => leave(s, run, Left::SwappedBeforeOpen),
+                    Some(now) if is_mount(s, now) && weak != Weakening::NoContainment => {
+                        leave(s, run, Left::OtherMount)
+                    }
+                    Some(now) => run.stack.push(Frame { dir: now, names: s.fs.list(now), parent: Some((dir, name)) }),
+                    None => {}
+                }
+                Some(Step::DeleteNext)
+            }
+            Step::Unlink { dir, name, seen, ctime } => {
+                unlink(s, run, dir, name, seen, ctime);
+                Some(Step::DeleteNext)
+            }
+            Step::Rmdir { dir, name } => {
+                match s.fs.at(dir, name) {
+                    Some(now) if !matches!(s.fs.kind(now), Kind::Dir { .. }) => {
+                        leave(s, run, Left::Denied { errno: 20 })
+                    }
+                    Some(now) if !s.fs.is_empty_dir(now) => leave(s, run, Left::NotEmpty),
+                    Some(now) => {
+                        s.uncontained |= is_mount(s, dir) || is_mount(s, now);
+                        s.fs.unlink(dir, name);
+                    }
+                    None => {}
+                }
+                Some(Step::DeleteNext)
+            }
+            Step::CommitRootRemoving => {
+                s.record = Some(Recorded::RootRemoving);
+                Some(Step::CheckRoot)
+            }
+            Step::CheckRoot => match run.at {
+                Some(name) if s.fs.at(PRUNE, name) == Some(ROOT) => Some(Step::RemoveRoot { name }),
+                _ => end(s, Outcome::Partial { lasting: false }),
+            },
+            Step::RemoveRoot { name } => {
+                match s.fs.at(PRUNE, name) {
+                    Some(now) if s.fs.is_empty_dir(now) => _ = s.fs.unlink(PRUNE, name),
+                    Some(_) => {
+                        s.seen.insert(Seen::Left(Left::NotEmpty.into()));
+                        return end(s, Outcome::Partial { lasting: false });
+                    }
+                    None => {}
+                }
+                let outcome = Outcome::Freed;
+                Some(if weak == Weakening::NoRootFence {
+                    Step::Clear(outcome)
+                } else {
+                    Step::FenceBeforeClear { slots: false, outcome }
+                })
+            }
+            Step::FenceBeforeClear { slots: true, outcome } => {
+                s.fs.fsync(SLOTS);
+                Some(Step::FenceBeforeClear { slots: false, outcome })
+            }
+            Step::FenceBeforeClear { slots: false, outcome } => {
+                s.fs.fsync(PRUNE);
+                Some(Step::Clear(outcome))
+            }
+            Step::Clear(outcome) => {
+                s.record = None;
+                end(s, outcome)
+            }
+        }
+    }
+
+    /// Looks for the generation by identity, in its slot and then in the prune area, and takes the resume row.
+    fn locate(&self, s: &mut State, run: &mut Run) -> Option<Step> {
+        let recorded = s.record.expect("a run starts only with a record");
+        if recorded != Recorded::Retired {
+            s.seen.insert(Seen::Resumed);
+        }
+        let in_prune = s.fs.name_of(PRUNE, ROOT);
+        if s.fs.list(PRUNE).into_iter().any(|name| Some(name) != in_prune) {
+            s.seen.insert(Seen::StrandedReported);
+        }
+        let location = if s.fs.at(SLOTS, SLOT) == Some(ROOT) {
+            Location::Slot
+        } else if in_prune.is_some() {
+            Location::Prune { empty: s.fs.is_empty_dir(ROOT) }
+        } else {
+            Location::Nowhere
+        };
+        run.at = in_prune;
+        let mut row = prune::next(recorded, location);
+        if self.weakening == Weakening::WholeAfterRemovalBegan {
+            row = match row {
+                Next::Move(_) => Next::Move(Capture::Whole),
+                Next::Capture(_) => Next::Capture(Capture::Whole),
+                other => other,
+            };
+        }
+        match row {
+            Next::Move(mode) => {
+                run.mode = mode;
+                Some(Step::Move)
+            }
+            // A run cut between its move and the fence left the move in memory only: fence again before anything is
+            // recorded after it.
+            Next::Capture(mode) => {
+                run.mode = mode;
+                Some(if self.weakening == Weakening::NoMoveFence {
+                    Step::List { delete: false }
+                } else {
+                    Step::FenceSlots
+                })
+            }
+            Next::RemoveRoot => Some(Step::CheckRoot),
+            Next::Clear => Some(Step::FenceBeforeClear { slots: false, outcome: Outcome::Freed }),
+            Next::Missing => {
+                s.seen.insert(Seen::Missing);
+                Some(Step::FenceBeforeClear { slots: true, outcome: Outcome::Missing })
+            }
+        }
+    }
+
+    fn capture_next(&self, s: &mut State, run: &mut Run) -> Step {
+        let Some(frame) = run.stack.last_mut() else { return Step::CommitRemoving };
+        let Some(name) = frame.names.pop() else {
+            run.stack.pop();
+            return Step::CaptureNext;
+        };
+        let dir = frame.dir;
+        let Some(obj) = s.fs.at(dir, name) else { return Step::CaptureNext };
+        match s.fs.kind(obj) {
+            Kind::Dir { mount: true } if self.weakening != Weakening::NoContainment => Step::CaptureNext,
+            Kind::Dir { .. } => {
+                run.met.insert(name);
+                Step::CaptureOpenDir { dir, name, seen: obj }
+            }
+            Kind::File { .. } => {
+                run.met.insert(name);
+                Step::OpenFile { dir, name, before: stat(s, obj) }
+            }
+        }
+    }
+
+    /// Judges a read with the engine's rule, or with a guard removed.
+    fn admit(&self, before: Stat<Obj>, opened: Stat<Obj>, after: Stat<Obj>, started: u8) -> (Obj, Captured) {
+        let started = i128::from(started);
+        let read = |granule| Read { before, opened, after, started, granule };
+        match self.weakening {
+            Weakening::IdentityFromStat => {
+                let identity = before.identity;
+                let same = |stat: Stat<Obj>| Stat { identity, ..stat };
+                let read = Read { opened: same(opened), after: same(after), ..read(1) };
+                (identity, prune::admit(&read))
+            }
+            Weakening::NoReadCheck => (opened.identity, Captured::Saved { ctime: after.ctime }),
+            Weakening::NoRacyRule => (opened.identity, prune::admit(&read(0))),
+            _ => (opened.identity, prune::admit(&read(1))),
+        }
+    }
+
+    fn delete_next(&self, s: &mut State, run: &mut Run) -> Option<Step> {
+        let Some(frame) = run.stack.last_mut() else { unreachable!("the root frame ends the walk") };
+        let Some(name) = frame.names.pop() else {
+            let done = run.stack.pop().expect("a frame");
+            return match done.parent {
+                Some((dir, name)) => Some(Step::Rmdir { dir, name }),
+                None if run.left.is_some() => end(s, Outcome::Partial { lasting: run.left == Some(true) }),
+                None => Some(Step::CommitRootRemoving),
+            };
+        };
+        let dir = frame.dir;
+        let Some(obj) = s.fs.at(dir, name) else { return Some(Step::DeleteNext) };
+        let directory = matches!(s.fs.kind(obj), Kind::Dir { .. });
+        let same_mount = !is_mount(s, obj) || self.weakening == Weakening::NoContainment;
+        let ctime = stat(s, obj).ctime;
+        let captured = run.capture.get(&obj).map(|saved| saved.captured);
+        let decision = match self.weakening {
+            Weakening::NoCaptureSet if same_mount => Ok(()),
+            Weakening::NoCtimeCheck => {
+                let ctime = match captured {
+                    Some(Captured::Saved { ctime }) => ctime,
+                    _ => ctime,
+                };
+                prune::may_remove(Met { directory, same_mount, ctime }, captured)
+            }
+            _ => prune::may_remove(Met { directory, same_mount, ctime }, captured),
+        };
+        Some(match decision {
+            Err(why) => {
+                leave(s, run, why);
+                Step::DeleteNext
+            }
+            Ok(()) if directory => Step::DeleteOpenDir { dir, name, seen: obj },
+            Ok(()) => Step::Unlink { dir, name, seen: obj, ctime: u8::try_from(ctime).expect("a tick") },
+        })
+    }
+}
+
+/// Ends the run with its report.
+fn end(s: &mut State, outcome: Outcome) -> Option<Step> {
+    s.last = Some(outcome);
+    None
+}
+
+fn left_out(s: &mut State, run: &mut Run, key: Obj, name: Name, why: Left) {
+    s.seen.insert(Seen::Left(why.into()));
+    run.capture.insert(key, Saved { captured: Captured::Left(why), bytes: None, name });
+}
+
+fn leave(s: &mut State, run: &mut Run, why: Left) {
+    s.seen.insert(Seen::Left(why.into()));
+    run.left = Some(run.left.unwrap_or(true) && lasting(why));
+}
+
+/// Saves the capture and records that removal began. Only a whole capture reads an absent file as deleted.
+fn commit_capture(s: &mut State, run: &Run) {
+    if run.mode == Capture::Whole {
+        let deleted: Vec<Name> = s.tree.iter().copied().filter(|p| !run.met.contains(p)).collect();
+        s.false_deletion |= deleted.iter().any(|p| s.removed_by_loom.contains(p));
+        for path in deleted {
+            s.tree.remove(&path);
+        }
+    }
+    for (obj, saved) in &run.capture {
+        if let (Captured::Saved { .. }, Some(bytes)) = (saved.captured, saved.bytes) {
+            s.stored.insert((*obj, bytes));
+            s.tree.insert(saved.name);
+            if saved.name == super::NAME_P {
+                s.seen.insert(Seen::PlantSaved);
+            }
+        }
+    }
+    s.record = Some(Recorded::Removing);
+}
+
+/// `unlinkat` without `AT_REMOVEDIR`, on whatever holds the name now. Checks what it removed against what loom saved.
+fn unlink(s: &mut State, run: &mut Run, dir: Obj, name: Name, seen: Obj, ctime: u8) {
+    let Some(now) = s.fs.at(dir, name) else { return };
+    if matches!(s.fs.kind(now), Kind::Dir { .. }) {
+        leave(s, run, Left::Denied { errno: 1 });
+        return;
+    }
+    s.fs.unlink(dir, name);
+    s.removed_by_loom.insert(name);
+    s.uncontained |= is_mount(s, dir);
+    let Kind::File { bytes, ctime: now_ctime, .. } = s.fs.kind(now) else { unreachable!("checked") };
+    if now != seen {
+        s.seen.insert(Seen::ResidueSwap);
+    } else if now_ctime != ctime {
+        s.seen.insert(Seen::ResidueWrite);
+    } else if !s.stored.contains(&(now, bytes)) {
+        s.lost = true;
+    }
+}

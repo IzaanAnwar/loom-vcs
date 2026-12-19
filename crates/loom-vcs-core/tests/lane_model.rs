@@ -6,6 +6,8 @@
 mod ns;
 #[path = "lane_model/progress.rs"]
 mod progress;
+#[path = "lane_model/prune/mod.rs"]
+mod prune;
 #[path = "lane_model/publish/mod.rs"]
 mod publish;
 #[path = "lane_model/reclaim/mod.rs"]
@@ -14,6 +16,7 @@ mod reclaim;
 use stateright::{Checker, Model as _};
 
 use self::progress::ProgressModel;
+use self::prune::{PruneModel, Scenario as PruneScenario, Weakening as PruneWeakening};
 use self::publish::{PublishModel, Scenario, Weakening};
 use self::reclaim::{Holder, Platform, ReclaimModel, Weakening as ReclaimWeakening};
 
@@ -106,4 +109,40 @@ fn the_publisher_lock_bounds_lost_compares() {
     ProgressModel { with_lock: true }.checker().spawn_bfs().join().assert_properties();
     let unlocked = ProgressModel { with_lock: false }.checker().spawn_bfs().join();
     assert!(unlocked.discovery("bounded retries").is_some());
+}
+
+const PRUNE_SCENARIOS: [PruneScenario; 4] =
+    [PruneScenario::Names, PruneScenario::Writes, PruneScenario::Cut, PruneScenario::Unreadable];
+
+fn prune(scenario: PruneScenario, weakening: PruneWeakening) -> impl Checker<PruneModel> {
+    PruneModel { scenario, weakening }.checker().threads(2).spawn_bfs().join()
+}
+
+#[test]
+fn a_prune_saves_before_it_removes_and_resumes_from_any_cut() {
+    for scenario in PRUNE_SCENARIOS {
+        prune(scenario, PruneWeakening::None).assert_properties();
+    }
+}
+
+#[test]
+fn each_prune_guard_removed_gives_a_counterexample() {
+    use PruneScenario::{Names, Writes};
+    let cases = [
+        (PruneWeakening::IdentityFromStat, Names, "nothing lost"),
+        (PruneWeakening::NoReadCheck, Writes, "nothing lost"),
+        (PruneWeakening::NoRacyRule, Writes, "nothing lost"),
+        (PruneWeakening::NoCtimeCheck, Writes, "nothing lost"),
+        (PruneWeakening::NoCaptureSet, Names, "nothing lost"),
+        (PruneWeakening::NoContainment, Names, "contained"),
+        (PruneWeakening::NoMoveCheck, Names, "foreign put back"),
+        (PruneWeakening::NoMoveFence, Names, "record outlives generation"),
+        (PruneWeakening::NoRootFence, Names, "record outlives generation"),
+        (PruneWeakening::WholeAfterRemovalBegan, Writes, "no false deletion"),
+        (PruneWeakening::LaneCaptureIgnoresState, Writes, "no false deletion"),
+    ];
+    for (weakening, scenario, property) in cases {
+        let checker = prune(scenario, weakening);
+        assert!(checker.discovery(property).is_some(), "{weakening:?} in {scenario:?} kept {property:?}");
+    }
 }

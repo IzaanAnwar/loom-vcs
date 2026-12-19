@@ -1,0 +1,243 @@
+//! The decisions of a prune: where a run resumes, which read files join the capture set, and which entries the delete
+//! walk may remove.
+//!
+//! A prune runs only when a person or an agent asks for it. It moves a retired generation from its slot into the
+//! prune area, saves what it can read, records that removal began, removes only what it saved, then removes the root.
+//! The record holds the state and the generation's identity, never a location: every run looks for the generation by
+//! identity and starts from the row for what it finds.
+
+/// A retired generation's prune state, recorded durably with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum State {
+    /// Nothing was removed.
+    Retired,
+    /// A capture is saved and the delete walk may have removed entries.
+    Removing,
+    /// The delete walk finished: only the root's removal remains.
+    RootRemoving,
+}
+
+/// Where a run found the generation, by identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Location {
+    Slot,
+    Prune { empty: bool },
+    Nowhere,
+}
+
+/// Which absent files a capture records as deletions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Capture {
+    /// Nothing was removed yet, so every file absent since the last capture is a deletion.
+    Whole,
+    /// The walk may have removed files: no absent file is a deletion, and the capture saves against the last one.
+    AfterRemovalBegan,
+}
+
+/// What a run does first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Next {
+    /// Move it from its slot into the prune area, fence both, then capture.
+    Move(Capture),
+    Capture(Capture),
+    RemoveRoot,
+    /// The root is gone: fence the prune area, then clear the record.
+    Clear,
+    /// It is nowhere loom keeps generations: report it, then clear the record. If it comes back, the area sweep finds
+    /// a foreign entry and backs it up.
+    Missing,
+}
+
+/// The resume row for the recorded state and where the generation was found.
+pub fn next(state: State, at: Location) -> Next {
+    let capture = if state == State::Retired { Capture::Whole } else { Capture::AfterRemovalBegan };
+    match (state, at) {
+        (_, Location::Slot) => Next::Move(capture),
+        (State::RootRemoving, Location::Prune { empty: true }) => Next::RemoveRoot,
+        (_, Location::Prune { .. }) => Next::Capture(capture),
+        (State::RootRemoving, Location::Nowhere) => Next::Clear,
+        (_, Location::Nowhere) => Next::Missing,
+    }
+}
+
+/// Why an entry stays in place. Each one is named in the report, and the next run looks at it again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Left {
+    /// Its identity is not in the capture set: it arrived after the capture.
+    UnknownIdentity,
+    /// It could not be opened or read, or the descriptor was not the entry just looked at.
+    Unreadable,
+    /// It changed while it was read.
+    Unstable,
+    /// It was modified within one timestamp granule of the read's start, so a same-size write could go unseen.
+    Racy,
+    /// Its ctime differs from the one recorded at capture: the next run saves the new bytes.
+    ChangedAfterCapture,
+    OtherMount,
+    /// A directory was replaced between its check and its open.
+    SwappedBeforeOpen,
+    NotEmpty,
+    Denied {
+        errno: i32,
+    },
+    Busy,
+    DescriptorLimit,
+}
+
+/// What one `stat` showed. Times are nanoseconds since the Unix epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Stat<I> {
+    pub identity: I,
+    pub size: u64,
+    pub mtime: i128,
+    pub ctime: i128,
+}
+
+/// One regular file's read: `statx` before opening it, `fstat` on the descriptor right after opening, `fstat` after
+/// reading it in full, and when the read started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Read<I> {
+    pub before: Stat<I>,
+    pub opened: Stat<I>,
+    pub after: Stat<I>,
+    pub started: i128,
+    /// The file system's timestamp granularity.
+    pub granule: i128,
+}
+
+/// What the capture set holds for one identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Captured {
+    /// Saved: its bytes as read, with the ctime that held across the read. Directories and entries with no bytes to
+    /// read are saved by their kind.
+    Saved { ctime: i128 },
+    /// Left in place, for the reason given.
+    Left(Left),
+}
+
+/// Whether a read file joins the capture set. Its identity is the descriptor's, so the bytes saved are the bytes of
+/// the file the walk later removes. A write that landed during the read, or so soon after its start that the
+/// timestamps cannot tell, leaves the file for the next run.
+pub fn admit<I: Eq>(read: &Read<I>) -> Captured {
+    let Read { before, opened, after, started, granule } = read;
+    if opened.identity != before.identity {
+        return Captured::Left(Left::Unreadable);
+    }
+    if after != opened {
+        return Captured::Left(Left::Unstable);
+    }
+    if after.mtime.max(after.ctime) > started - granule {
+        return Captured::Left(Left::Racy);
+    }
+    Captured::Saved { ctime: after.ctime }
+}
+
+/// What the delete walk found at one name, from `statx` without following links.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Met {
+    pub directory: bool,
+    pub same_mount: bool,
+    pub ctime: i128,
+}
+
+/// Whether the delete walk may remove what it met. Only what the capture saved, unchanged since, is removed.
+pub fn may_remove(met: Met, captured: Option<Captured>) -> Result<(), Left> {
+    if !met.same_mount {
+        return Err(Left::OtherMount);
+    }
+    match captured {
+        None => Err(Left::UnknownIdentity),
+        Some(Captured::Left(why)) => Err(why),
+        Some(Captured::Saved { ctime }) if !met.directory && ctime != met.ctime => Err(Left::ChangedAfterCapture),
+        Some(Captured::Saved { .. }) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECOND: i128 = 1_000_000_000;
+
+    fn stat(identity: u64, ctime: i128) -> Stat<u64> {
+        Stat { identity, size: 4, mtime: ctime, ctime }
+    }
+
+    fn read(before: Stat<u64>, opened: Stat<u64>, after: Stat<u64>) -> Captured {
+        admit(&Read { before, opened, after, started: 10 * SECOND, granule: SECOND })
+    }
+
+    #[test]
+    fn every_resume_row_is_decided_as_written() {
+        use Location::{Nowhere, Prune, Slot};
+        use State::{Removing, Retired, RootRemoving};
+        let (whole, after) = (Capture::Whole, Capture::AfterRemovalBegan);
+        assert_eq!(next(Retired, Slot), Next::Move(whole));
+        assert_eq!(next(Retired, Prune { empty: false }), Next::Capture(whole));
+        assert_eq!(next(Retired, Prune { empty: true }), Next::Capture(whole));
+        assert_eq!(next(Retired, Nowhere), Next::Missing);
+        assert_eq!(next(Removing, Slot), Next::Move(after));
+        assert_eq!(next(Removing, Prune { empty: false }), Next::Capture(after));
+        assert_eq!(next(Removing, Prune { empty: true }), Next::Capture(after));
+        assert_eq!(next(Removing, Nowhere), Next::Missing);
+        assert_eq!(next(RootRemoving, Slot), Next::Move(after));
+        assert_eq!(next(RootRemoving, Prune { empty: false }), Next::Capture(after));
+        assert_eq!(next(RootRemoving, Prune { empty: true }), Next::RemoveRoot);
+        assert_eq!(next(RootRemoving, Nowhere), Next::Clear);
+    }
+
+    /// Once removal began the generation may be missing files, so no later capture may read an absent file as deleted.
+    #[test]
+    fn no_run_after_removal_began_infers_deletions() {
+        for state in [State::Removing, State::RootRemoving] {
+            for at in [Location::Slot, Location::Prune { empty: false }, Location::Prune { empty: true }] {
+                assert!(!matches!(next(state, at), Next::Move(Capture::Whole) | Next::Capture(Capture::Whole)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_read_whole_and_settled_is_saved_with_its_ctime() {
+        let s = stat(7, 2 * SECOND);
+        assert_eq!(read(s, s, s), Captured::Saved { ctime: 2 * SECOND });
+    }
+
+    #[test]
+    fn a_descriptor_that_is_not_the_entry_looked_at_is_left_unread() {
+        assert_eq!(read(stat(7, SECOND), stat(8, SECOND), stat(8, SECOND)), Captured::Left(Left::Unreadable));
+    }
+
+    #[test]
+    fn a_file_that_changed_during_its_read_is_left() {
+        let s = stat(7, SECOND);
+        assert_eq!(read(s, s, Stat { size: 5, ..s }), Captured::Left(Left::Unstable));
+        assert_eq!(read(s, s, stat(7, 2 * SECOND)), Captured::Left(Left::Unstable));
+    }
+
+    /// A same-size write in the granule the read started in leaves the timestamps as they were, so the walk could not
+    /// tell the file changed after it was saved.
+    #[test]
+    fn a_file_modified_within_a_granule_of_the_read_is_left() {
+        let recent = stat(7, 9 * SECOND + 1);
+        assert_eq!(read(recent, recent, recent), Captured::Left(Left::Racy));
+        let edge = stat(7, 9 * SECOND);
+        assert_eq!(read(edge, edge, edge), Captured::Saved { ctime: 9 * SECOND });
+        let mtime_only = Stat { mtime: 10 * SECOND, ..stat(7, SECOND) };
+        assert_eq!(read(mtime_only, mtime_only, mtime_only), Captured::Left(Left::Racy));
+    }
+
+    fn met(directory: bool, same_mount: bool, ctime: i128) -> Met {
+        Met { directory, same_mount, ctime }
+    }
+
+    #[test]
+    fn only_saved_unchanged_entries_on_the_same_mount_are_removed() {
+        let saved = Some(Captured::Saved { ctime: 5 });
+        assert_eq!(may_remove(met(false, true, 5), saved), Ok(()));
+        assert_eq!(may_remove(met(false, true, 6), saved), Err(Left::ChangedAfterCapture));
+        assert_eq!(may_remove(met(true, true, 6), saved), Ok(()));
+        assert_eq!(may_remove(met(false, false, 5), saved), Err(Left::OtherMount));
+        assert_eq!(may_remove(met(false, true, 5), None), Err(Left::UnknownIdentity));
+        assert_eq!(may_remove(met(false, true, 5), Some(Captured::Left(Left::Racy))), Err(Left::Racy));
+    }
+}
