@@ -90,6 +90,24 @@ fn a_generation_a_process_uses_is_skipped_unless_held_is_given<D: Disk>() {
     assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
 }
 
+/// A process that starts using the generation after the first holder scan may write in a way that leaves ctime as it
+/// was, through a dirty shared mapping or a descriptor that asked for no time updates, which the walk's ctime check
+/// cannot see. A second scan just before the walk keeps the generation whole when it sees one.
+fn a_generation_a_process_starts_using_before_the_walk_is_kept_whole<D: Disk>() {
+    let (mut store, copy, old) = retired_one::<D>();
+    let paused = prune_to(&mut store, copy, PruneStep::Remove);
+    store.outside.hold(&old, HeldBy::Mapping).unwrap();
+
+    let report = resume(&mut store, paused).finish().unwrap().generations.remove(0);
+    assert_eq!(report.disposition, Disposition::Kept(Kept::HeldBy), "{report:?}");
+    assert_eq!(report.holders.seen.len(), 1, "{report:?}");
+    assert_eq!(store.read_generation(&old, "late.txt").as_deref(), Some("late"), "nothing was removed");
+    assert_eq!(store.read_generation(&old, "b.txt").as_deref(), Some("b"), "nothing was removed");
+
+    let report = run(&mut store, copy, true).generations.remove(0);
+    assert_eq!(report.disposition, Disposition::Freed, "--held frees it anyway");
+}
+
 /// A write that lands while the generation is read leaves that file for the next run, which saves the new bytes. What
 /// the read saw of it may be torn, so the change does not take it.
 #[test]
@@ -719,6 +737,7 @@ on_both_backends!(
     a_generation_is_saved_then_freed_and_its_size_reported,
     a_deletion_made_before_the_prune_is_recorded,
     a_generation_a_process_uses_is_skipped_unless_held_is_given,
+    a_generation_a_process_starts_using_before_the_walk_is_kept_whole,
     an_unreadable_file_is_left_and_named_and_the_rest_is_freed,
     a_generation_moved_away_is_reported_missing_and_its_record_removed,
     an_entry_of_the_prune_area_no_record_names_is_reported_by_every_run_and_never_touched,

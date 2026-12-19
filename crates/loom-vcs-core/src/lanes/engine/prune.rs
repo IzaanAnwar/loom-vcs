@@ -311,6 +311,13 @@ impl<'a> Pruning<'a> {
             }
             Stage::Commit(capture) => self.commit(flight, capture)?,
             Stage::Remove(committed) => {
+                // Writes through a dirty shared mapping or an `O_NOCMTIME` descriptor leave ctime as it was, so the
+                // walk's ctime check cannot see them: a process that started using the generation since Look must
+                // keep it.
+                flight.report.holders = self.backend.holders(&flight.retired.generation)?;
+                if !flight.report.holders.seen.is_empty() && !self.state.options.held {
+                    return Ok(Done::Finished(Disposition::Kept(Kept::HeldBy)));
+                }
                 let trees = self.history.trees();
                 let left = self.backend.remove_captured(trees, &flight.retired.generation, &committed)?;
                 if left.is_empty() {
