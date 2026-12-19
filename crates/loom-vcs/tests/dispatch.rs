@@ -11,7 +11,7 @@ use common::{NOW, check_envelope};
 use loom_vcs::commands::{self, Command, Context, Hook, Outcome, OwnerOnly};
 use loom_vcs::{Env, Printed, run};
 use loom_vcs_core::host::HostKind;
-use loom_vcs_core::lanes::ids::GenId;
+use loom_vcs_core::lanes::ids::{CopyId, GenId};
 use loom_vcs_core::locate::{Locate, Located};
 use loom_vcs_core::rule::{Alternative, Failure, Next, Rule, Warning, WarningKind};
 use serde_json::Value;
@@ -74,6 +74,7 @@ impl Locate for OneCopy {
     fn locate(&self, _: &Path, copy: Option<&str>) -> Result<Option<Located>, Failure> {
         Ok(Some(Located {
             store: PathBuf::from("/store"),
+            id: CopyId(7),
             copy: "task".into(),
             folder: PathBuf::from("/copies/task"),
             retired: (self.retired && copy.is_none()).then_some(GenId(3)),

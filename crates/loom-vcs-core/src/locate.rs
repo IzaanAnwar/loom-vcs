@@ -2,12 +2,15 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::lanes::ids::GenId;
+use crate::lanes::ids::{CopyId, GenId};
 use crate::rule::Failure;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Located {
     pub store: PathBuf,
+    /// The copy itself. Its name can pass to a newer copy once this one closes, so act on the id.
+    pub id: CopyId,
+    /// The copy's name, for people.
     pub copy: String,
     /// The copy's live folder: where a command from an older folder should run instead.
     pub folder: PathBuf,
