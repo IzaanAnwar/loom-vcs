@@ -16,6 +16,7 @@ mod op_log;
 mod publish;
 mod resolve;
 mod restore;
+mod revert;
 mod save;
 mod seed;
 mod shell_init;
@@ -131,6 +132,7 @@ pub fn registry() -> Vec<&'static Command> {
         describe::COMMANDS,
         op_log::COMMANDS,
         restore::COMMANDS,
+        revert::COMMANDS,
         abandon::COMMANDS,
         r#move::COMMANDS,
         resolve::COMMANDS,
