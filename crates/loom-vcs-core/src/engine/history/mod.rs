@@ -1,20 +1,25 @@
 //! The lanes engine's history over a store: lanes and changes as the store's one commit point names them.
 
+mod trees;
+
+use self::trees::JjTrees;
 use super::model::Repo;
-use crate::lanes::history::{ChangeTree, Edit, File, FileKind, Head, History, Published, PublisherLock, Trees};
-use crate::lanes::ids::{ChangeId, TreeId};
+use crate::lanes::history::{ChangeTree, Edit, Head, History, Published, PublisherLock, Trees};
+use crate::lanes::ids::ChangeId;
 use crate::lanes::trie::{NodeId, NodeStore};
 use crate::{Error, Result};
 
 /// The lanes of a store and the changes they follow, published through the store's publisher.
 pub struct JjHistory {
     repo: Repo,
+    trees: JjTrees,
     unbuilt: Unbuilt,
 }
 
 impl JjHistory {
     pub fn new(repo: Repo) -> Self {
-        Self { repo, unbuilt: Unbuilt }
+        let trees = JjTrees::new(repo.jj_store().clone());
+        Self { repo, trees, unbuilt: Unbuilt }
     }
 
     pub fn repo(&self) -> &Repo {
@@ -44,11 +49,11 @@ impl History for JjHistory {
     }
 
     fn trees(&self) -> &dyn Trees {
-        &self.unbuilt
+        &self.trees
     }
 
     fn trees_mut(&mut self) -> &mut dyn Trees {
-        &mut self.unbuilt
+        &mut self.trees
     }
 
     fn nodes(&self) -> &dyn NodeStore {
@@ -60,30 +65,8 @@ impl History for JjHistory {
     }
 }
 
-/// Trees and records a store does not hold yet.
+/// Records a store does not hold yet.
 struct Unbuilt;
-
-impl Trees for Unbuilt {
-    fn empty_tree(&mut self) -> Result<TreeId> {
-        unbuilt()
-    }
-
-    fn file(&self, _tree: &TreeId, _path: &str) -> Result<Option<File>> {
-        unbuilt()
-    }
-
-    fn edit(&mut self, _base: &TreeId, _edits: &[(String, Option<File>)]) -> Result<TreeId> {
-        unbuilt()
-    }
-
-    fn diff(&self, _from: &TreeId, _to: &TreeId) -> Result<Vec<(String, Option<File>)>> {
-        unbuilt()
-    }
-
-    fn paths(&self, _tree: &TreeId) -> Result<Vec<(String, FileKind)>> {
-        unbuilt()
-    }
-}
 
 impl NodeStore for Unbuilt {
     fn get(&self, _id: &NodeId) -> Result<std::sync::Arc<[u8]>> {

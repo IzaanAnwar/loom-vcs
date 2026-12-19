@@ -313,6 +313,11 @@ impl Repo {
         Ok(Writer { repo: self, provenance, head: self.head()?, _lock, _context })
     }
 
+    /// jj's view of the commit store, for the engine's own tree and commit types.
+    pub(in crate::engine) fn jj_store(&self) -> &Arc<jj_lib::store::Store> {
+        self.loader.store()
+    }
+
     pub(in crate::engine) fn git_store(&self) -> &GitStore {
         &self.store
     }

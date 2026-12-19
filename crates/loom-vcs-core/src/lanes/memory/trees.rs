@@ -43,6 +43,7 @@ fn kind_of(value: &[u8]) -> Result<(FileKind, &[u8])> {
         b'n' => FileKind::Normal,
         b'x' => FileKind::Executable,
         b'l' => FileKind::Symlink,
+        b'g' => FileKind::Gitlink,
         _ => return Err(Error::Refused(corrupt())),
     };
     Ok((kind, id))
@@ -59,6 +60,7 @@ fn value_of(nodes: &mut dyn NodeStore, file: &File) -> Result<Box<[u8]>> {
         FileKind::Normal => b'n',
         FileKind::Executable => b'x',
         FileKind::Symlink => b'l',
+        FileKind::Gitlink => b'g',
     };
     Ok([&[kind][..], &blob.0].concat().into_boxed_slice())
 }

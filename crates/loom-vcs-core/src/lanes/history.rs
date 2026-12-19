@@ -65,6 +65,8 @@ pub enum FileKind {
     Executable,
     /// A symbolic link; the bytes are its target, never followed.
     Symlink,
+    /// Another repository's commit pinned at this path; the bytes are its id. A copy never reads inside one.
+    Gitlink,
 }
 
 impl File {
