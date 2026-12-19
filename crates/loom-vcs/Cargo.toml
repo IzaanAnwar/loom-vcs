@@ -14,7 +14,8 @@ path = "src/main.rs"
 
 [features]
 # The clock from LOOM_VCS_NOW, for tests only; the self dev-dependency below turns it on for every test build, and a
-# build of the binary for use never has it.
+# build of the binary for use never has it. The target/debug/loom-vcs that `cargo test` or an --all-targets build
+# leaves behind is the tests' binary and has it, until the next plain build replaces it.
 test-clock = []
 
 [dependencies]
