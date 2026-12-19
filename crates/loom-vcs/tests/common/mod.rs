@@ -203,8 +203,8 @@ pub fn check_next(argv: &[String]) {
     let args: Vec<&str> = argv.iter().map(String::as_str).collect();
     match args.split_first() {
         Some((&"loom-vcs", _)) => {
-            if let Err(why) = loom_vcs::cli::parse_line(&commands::registry(), &argv[1..]) {
-                panic!("next does not parse as a command of this build ({why}): {argv:?}");
+            if let Err(why) = loom_vcs::cli::runnable(&commands::registry(), &argv[1..]) {
+                panic!("next is not a command this build runs ({why}): {argv:?}");
             }
         }
         Some((&"cd", [dir])) => assert!(!dir.is_empty(), "cd names a folder: {argv:?}"),

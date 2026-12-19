@@ -207,6 +207,18 @@ fn a_next_step_outside_the_closed_list_fails_the_suite() {
     common::check_next(&["gh".to_owned(), "auth".to_owned(), "login".to_owned()]);
 }
 
+#[test]
+#[should_panic(expected = "dropped-command")]
+fn a_next_step_naming_a_dropped_git_form_fails_the_suite() {
+    common::check_next(&["loom-vcs", "commit", "--amend"].map(str::to_owned));
+}
+
+#[test]
+#[should_panic(expected = "not-owner")]
+fn a_next_step_only_the_owner_can_take_fails_the_suite() {
+    common::check_next(&["loom-vcs", "abandon", "kztm", "--force"].map(str::to_owned));
+}
+
 /// Finds no store: every command that needs one fails before it runs.
 struct NoStore;
 

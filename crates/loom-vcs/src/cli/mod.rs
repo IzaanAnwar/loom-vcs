@@ -110,15 +110,24 @@ fn execute(commands: &[&Command], argv: &[String], words: &[String], env: &Env) 
     Ran { result, facts: Facts::collect(&ctx), globals: Some(globals) }
 }
 
-/// The command a `loom-vcs` line names, if the line parses as this build would parse it; else why not.
-pub fn parse_line<'a>(commands: &[&'a Command], argv: &[String]) -> Result<&'a Command, String> {
-    match parse(commands, argv) {
-        Ok(Parsed::Command(matches)) => {
+/// The command a `loom-vcs` line names, if this build would run it: the line parses, names no dropped git form, and
+/// is not one only the owner can take. Else why not, by rule.
+pub fn runnable<'a>(commands: &[&'a Command], argv: &[String]) -> Result<&'a Command, String> {
+    let refused = |failure: Failure| format!("{}: {}", failure.rule.name(), failure.message);
+    let (words, _) = globals::strip(argv);
+    if let Some(failure) = git_map::dropped(&words) {
+        return Err(refused(failure));
+    }
+    let command = match parse(commands, argv).map_err(refused)? {
+        Parsed::Command(matches) => {
             let path = matched(commands, &matches).0.path;
-            Ok(find(commands, path).expect("the tree holds only registered commands"))
+            find(commands, path).expect("the tree holds only registered commands")
         }
-        Ok(Parsed::Help(_) | Parsed::Version(_)) => Err("it asks for help".to_owned()),
-        Err(failure) => Err(failure.message),
+        Parsed::Help(_) | Parsed::Version(_) => return Err("it asks for help".to_owned()),
+    };
+    match owner_gate(command, &words) {
+        Some(failure) => Err(refused(failure)),
+        None => Ok(command),
     }
 }
 
