@@ -43,8 +43,8 @@ object the binary prints against them.
 
 **`next`** is a list of steps to run in order, every one of them, as given: argument vectors, never a sentence to parse.
 When there is more than one way forward, `next` is empty or holds only the steps every way shares, and **`options`**
-lists the ways as `[{"label": …, "steps": [[argv…]]}]`; the reader picks one and runs its steps in order. `reset`
-without flags that settle it, and the two sides of a `parent-conflict`, are answered this way. Each step is one of:
+lists the ways as `[{"label": …, "steps": [[argv…]]}]`; the reader picks one and runs its steps in order. The two
+sides of a `parent-conflict` are answered this way. Each step is one of:
 
 - `loom-vcs` and a command this build has;
 - `["cd", <folder>]`;
@@ -79,8 +79,12 @@ writes are refused.
 
 - **Global flags**, before or after the command: `--json`, `-C dir`, `--copy name`, `--at-op op` (reads only),
   `--no-update`, `-q`.
-- **git commands loom-vcs dropped** exit 2 `dropped-command` with the replacement in `next`; `loom-vcs help git`
-  prints the whole map.
+- **git commands loom-vcs dropped** exit 2 `dropped-command`. The map is a closed table of exact forms, and only a
+  listed form fills `next` from its arguments. Any other form (a path without `--`, `--abort` or `--continue`, a
+  range, a reflog name) names `["loom-vcs", "help", "git", <command>]` and no guessed step. Revisions translate only
+  where the meaning is certain: `HEAD~n` is `@` with n+1 dashes, since git's `HEAD` is the change below the working
+  one; trunk's names are `trunk`; `origin/<b>` is `<b>@origin`. Everything after `--` is a path. `loom-vcs help git`
+  prints the map, and `help git <command>` that command's forms.
 - **Owner-only commands** (`gc`, `undo --any-actor`, `abandon --force`) need the owner present at the machine, through
   the operating system's presence check. No flag skips it. Where no check is available they refuse with exit 4
   `not-owner` and `needs_owner: true`.

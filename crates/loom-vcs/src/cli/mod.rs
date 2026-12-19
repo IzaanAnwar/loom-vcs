@@ -147,11 +147,11 @@ fn parse(commands: &[&Command], argv: &[String]) -> Result<Parsed, Failure> {
     }
 }
 
-/// `help` and `help <command>` as `--help` and `<command> --help`; `help git` is a command of its own.
+/// `help` and `help <command>` as `--help` and `<command> --help`; `help git [<command>]` is a command of its own.
 fn help_asked(commands: &[&Command], argv: &[String]) -> Option<Vec<String>> {
     let (words, _) = globals::strip(argv);
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    if words.first() != Some(&"help") || find(commands, &words).is_some() {
+    if words.first() != Some(&"help") || named(commands, &words).is_some() {
         return None;
     }
     let at = argv.iter().position(|arg| arg == "help")?;

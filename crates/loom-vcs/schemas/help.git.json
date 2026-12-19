@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "help.git.json",
-  "title": "data of help git",
+  "title": "data of help git [<command>]",
   "type": "object",
   "required": [
     "commands"
@@ -15,7 +15,8 @@
         "required": [
           "git",
           "instead",
-          "why"
+          "why",
+          "forms"
         ],
         "additionalProperties": false,
         "properties": {
@@ -27,6 +28,39 @@
           },
           "why": {
             "type": "string"
+          },
+          "forms": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": [
+                "git",
+                "steps",
+                "note"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "git": {
+                  "type": "string",
+                  "description": "git's whole line, with slots such as <rev> and <paths>"
+                },
+                "steps": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "string",
+                    "description": "a loom-vcs line, with the same slots"
+                  }
+                },
+                "note": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
           }
         }
       }

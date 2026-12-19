@@ -46,32 +46,29 @@ fn every_dropped_git_command_exits_2_and_names_its_replacement() {
         assert_eq!(code, 2);
         assert!(stderr.contains("next: loom-vcs "), "{git}: {stderr}");
     }
-    let reply = h.json(h.home(), &["reset", "--hard", "kztm"]);
-    assert_eq!(reply.next(), Vec::<Vec<String>>::new(), "alternatives are never steps");
-    assert_eq!(reply.json["error"]["options"].as_array().map(Vec::len), Some(2));
-    let (_, _, stderr) = h.human(h.home(), &["reset", "--hard", "kztm"]);
-    assert!(stderr.contains("option revert this session's last operation: loom-vcs undo"), "{stderr}");
-    let reply = h.json(h.home(), &["cherry-pick", "kztm"]);
-    assert_eq!(reply.next()[1], ["loom-vcs", "restore", "--from", "kztm", "--base", "kztm-"]);
 }
 
 #[test]
-fn every_replacement_the_map_fills_from_arguments_is_a_step_that_parses() {
+fn every_form_the_map_fills_from_arguments_gives_steps_that_parse() {
     let h = Harness::default();
     let samples = [
-        "rebase feature@origin",
-        "rebase -i HEAD~3",
-        "cherry-pick HEAD~2",
-        "merge origin/feature a1b2c3d",
-        "merge main",
+        "rebase origin/feature",
+        "cherry-pick -x origin/feature",
+        "merge origin/a origin/b",
         "commit --amend -m 'two words'",
         "checkout -- src/a.rs 'b c.rs'",
+        "checkout HEAD~1 -- a.rs",
         "checkout -b fix origin/main",
-        "switch -c fix",
+        "switch -c fix main",
+        "worktree add -b fix ../w main",
         "branch fix main",
         "branch -D old",
-        "reset --hard a1b2c3d",
+        "reset HEAD a.rs",
+        "add -- -odd.rs",
+        "rebase -i HEAD~3",
         "reset --soft HEAD~1",
+        "checkout src/a.rs",
+        "merge --abort",
     ];
     for sample in samples {
         let words = common::shell_words(sample);
@@ -79,6 +76,8 @@ fn every_replacement_the_map_fills_from_arguments_is_a_step_that_parses() {
         assert_eq!(h.json(h.home(), &line).code, 2, "{sample}");
         h.human(h.home(), &line);
     }
+    let reply = h.json(h.home(), &["merge", "--abort"]);
+    assert_eq!(reply.next(), [["loom-vcs", "help", "git", "merge"]]);
 }
 
 #[test]
@@ -101,13 +100,23 @@ fn version_and_help_answer_without_a_command() {
 }
 
 #[test]
-fn help_git_prints_the_whole_map() {
+fn help_git_prints_the_whole_map_and_one_command_with_its_exact_forms() {
     let h = Harness::default();
     let reply = h.json(h.home(), &["help", "git"]);
     assert_eq!(reply.code, 0);
     let rows = reply.json["data"]["commands"].as_array().expect("rows");
     let gits: Vec<&str> = rows.iter().map(|row| row["git"].as_str().expect("git")).collect();
     assert_eq!(gits, git_map::dropped_commands().collect::<Vec<_>>());
+
+    let reply = h.json(h.home(), &["help", "git", "checkout"]);
+    let rows = reply.json["data"]["commands"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1);
+    let forms: Vec<&str> =
+        rows[0]["forms"].as_array().expect("forms").iter().filter_map(|f| f["git"].as_str()).collect();
+    assert!(forms.contains(&"checkout <rev> -- <paths>"), "{forms:?}");
+    let (_, stdout, _) = h.human(h.home(), &["help", "git", "commit"]);
+    assert!(stdout.contains("git commit --amend -m <msg>  =>  loom-vcs describe -m <msg>"), "{stdout}");
+    assert_eq!(h.json(h.home(), &["help", "git", "status"]).rule(), "usage");
 }
 
 #[test]

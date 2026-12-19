@@ -1,155 +1,371 @@
-//! The git commands loom-vcs does not have, each with what replaces it, and `help git`, which prints the map.
+//! The git commands loom-vcs does not have, and `help git`, which prints the map.
 //!
-//! A dropped command exits 2 `dropped-command` with its replacement in `next`, filled from the arguments given where
-//! git's meaning is plain, so an agent that types git out of habit gets a command it can run.
+//! A dropped command exits 2 `dropped-command`. An agent runs `next` as given, so it is filled from the arguments
+//! only for the exact forms listed here; any other form, which could mean more than one thing, names
+//! `help git <command>` and no guessed step.
 
-use clap::ArgMatches;
-use loom_vcs_core::rule::{Alternative, Failure, Next, Rule};
+use clap::{Arg, ArgMatches};
+use loom_vcs_core::rule::{Failure, Next, Rule};
 use serde_json::{Value, json};
 
 use super::{Command, Context, Outcome};
 
-pub const COMMANDS: &[Command] =
-    &[Command::new(&["help", "git"], "Show what replaces each git command", |command| command, help_git)];
+pub const COMMANDS: &[Command] = &[Command::new(
+    &["help", "git"],
+    "Show what replaces each git command",
+    |command| command.arg(Arg::new("command").value_name("COMMAND").help("Show only this git command's forms")),
+    help_git,
+)];
 
 struct Dropped {
     git: &'static str,
-    /// The replacement as a person reads it, with placeholders for arguments.
+    /// The replacement as a person reads it.
     instead: &'static str,
     why: &'static str,
-    /// The replacement, from the arguments that followed the git command.
-    replace: fn(&[String]) -> Replacement,
+    forms: &'static [Form],
 }
 
-/// What replaces one use of a git command: steps that all run, or ways to choose between, and a note when this use
-/// needs more than the command's general reason.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Replacement {
-    next: Vec<Next>,
-    options: Vec<Alternative>,
-    note: Option<String>,
+/// One exact use of a git command and the steps that replace it.
+struct Form {
+    /// The arguments after the command, as words. A word may end in one slot: `<rev>`, `<ref>` (a revision not
+    /// relative to the working change), `<trunk>`, `<name>`, `<msg>` or `<any>`, numbered when a form has two.
+    /// `<paths>` and `<files>` take the rest of the line.
+    git: &'static str,
+    /// Each step a `loom-vcs` line, with the form's slots filled.
+    steps: &'static [&'static str],
+    note: Option<&'static str>,
 }
 
-impl Replacement {
-    fn steps(steps: &[&[&str]]) -> Self {
-        Self { next: steps.iter().map(|args| Next::loom_vcs(args)).collect(), ..Self::default() }
-    }
-
-    fn noted(mut self, note: impl Into<String>) -> Self {
-        self.note = Some(note.into());
-        self
-    }
+const fn form(git: &'static str, steps: &'static [&'static str]) -> Form {
+    Form { git, steps, note: None }
 }
+
+const fn noted(git: &'static str, steps: &'static [&'static str], note: &'static str) -> Form {
+    Form { git, steps, note: Some(note) }
+}
+
+const PUBLISH: &[&str] = &["publish"];
+const SYNC_UPDATE: &[&str] = &["sync", "update"];
+const SYNC: &[&str] = &["sync"];
+const SAVE: &[&str] = &["save"];
+const COPY_NEW: &[&str] = &["copy new"];
+const STATUS: &[&str] = &["status"];
+const LEASED: &str = "publish leases every push, so it never overwrites work it has not seen";
+const NOT_DELETED: &str = "a published branch keeps its name and is never deleted; abandon drops a change, recoverably";
+const NOTHING_STAGED: &str = "there is no index, so nothing is staged and the files stay as they are";
+const SAVED: &str = "saves already put every edit into the working change";
 
 const DROPPED: &[Dropped] = &[
     Dropped {
         git: "push",
         instead: "publish",
         why: "publish names the branch once, leases the push and opens or updates the pull request",
-        replace: |_| Replacement::steps(&[&["publish"]]),
+        forms: &[
+            form("", PUBLISH),
+            form("origin", PUBLISH),
+            form("origin HEAD", PUBLISH),
+            form("-u origin HEAD", PUBLISH),
+            form("--set-upstream origin HEAD", PUBLISH),
+            form("--force-with-lease", PUBLISH),
+            noted("-f", PUBLISH, LEASED),
+            noted("--force", PUBLISH, LEASED),
+        ],
     },
     Dropped {
         git: "pull",
         instead: "sync, then update",
         why: "sync fetches, lands what merged and restacks; update then brings the files",
-        replace: |_| Replacement::steps(&[&["sync"], &["update"]]),
+        forms: &[
+            form("", SYNC_UPDATE),
+            form("--rebase", SYNC_UPDATE),
+            form("--ff-only", SYNC_UPDATE),
+            form("origin", SYNC_UPDATE),
+            form("origin <trunk>", SYNC_UPDATE),
+            form("--rebase origin <trunk>", SYNC_UPDATE),
+        ],
     },
     Dropped {
         git: "fetch",
         instead: "sync",
         why: "sync fetches and lands what merged",
-        replace: |_| Replacement::steps(&[&["sync"]]),
+        forms: &[
+            form("", SYNC),
+            form("origin", SYNC),
+            form("--all", SYNC),
+            form("--prune", SYNC),
+            form("origin <trunk>", SYNC),
+        ],
     },
     Dropped {
         git: "add",
         instead: "save",
         why: "there is no index: every command and hook saves the copy",
-        replace: |_| Replacement::steps(&[&["save"]]),
+        forms: &[
+            form(".", SAVE),
+            form("-A", SAVE),
+            form("--all", SAVE),
+            form("-u", SAVE),
+            form("<files>", SAVE),
+            form("-- <paths>", SAVE),
+        ],
     },
     Dropped {
         git: "checkout",
-        instead: "restore <paths> (-- <paths>, .), or copy new [<name>] [--at <rev>]",
-        why: "each piece of work gets its own copy; there is nothing to switch, and restore discards edits to paths",
-        replace: checkout,
+        instead: "restore [--from <rev>] <paths>, or copy new [<name>] [--at <rev>]",
+        why: "each piece of work gets its own copy, so there is nothing to switch; restore takes paths from a revision",
+        forms: &[
+            form("-- <paths>", &["restore <paths>"]),
+            form(".", &["restore"]),
+            form("<rev> -- <paths>", &["restore --from <rev> <paths>"]),
+            form("-b <name>", &["copy new <name>"]),
+            form("-b <name> <rev>", &["copy new <name> --at <rev>"]),
+            form("<rev>", &["copy new --at <rev>"]),
+        ],
     },
     Dropped {
         git: "switch",
         instead: "copy new [<name>] [--at <rev>]",
         why: "each piece of work gets its own copy; there is nothing to switch",
-        replace: |args| copy_new(args, &["-c", "-C", "--create", "--force-create"]),
+        forms: &[
+            form("-c <name>", &["copy new <name>"]),
+            form("--create <name>", &["copy new <name>"]),
+            form("-c <name> <rev>", &["copy new <name> --at <rev>"]),
+            form("<rev>", &["copy new --at <rev>"]),
+        ],
     },
     Dropped {
         git: "worktree",
-        instead: "copy new",
+        instead: "copy new, copy list",
         why: "copies are loom-vcs's worktrees, made from a seed in about a second",
-        replace: |_| Replacement::steps(&[&["copy", "new"]]),
+        forms: &[
+            form("add <any>", COPY_NEW),
+            form("add -b <name> <any>", &["copy new <name>"]),
+            form("add <any> <rev>", &["copy new --at <rev>"]),
+            form("add -b <name> <any> <rev>", &["copy new <name> --at <rev>"]),
+            form("list", &["copy list"]),
+        ],
     },
     Dropped {
         git: "stash",
         instead: "copy new",
         why: "work in progress is always saved in its change; start other work in another copy",
-        replace: |_| Replacement::steps(&[&["copy", "new"]]),
+        forms: &[
+            form("", COPY_NEW),
+            form("push", COPY_NEW),
+            form("-u", COPY_NEW),
+            form("push -u", COPY_NEW),
+            form("--include-untracked", COPY_NEW),
+        ],
     },
     Dropped {
         git: "branch",
         instead: "status (listing), or copy new <name> [--at <rev>]",
         why: "a branch is named once, at publish; status lists each change's branch",
-        replace: branch,
+        forms: &[
+            form("", STATUS),
+            form("-a", STATUS),
+            form("-r", STATUS),
+            form("--list", STATUS),
+            form("--show-current", STATUS),
+            form("-v", STATUS),
+            form("-vv", STATUS),
+            form("<name>", &["copy new <name>"]),
+            form("<name> <rev>", &["copy new <name> --at <rev>"]),
+            noted("-d <any>", STATUS, NOT_DELETED),
+            noted("-D <any>", STATUS, NOT_DELETED),
+            noted("--delete <any>", STATUS, NOT_DELETED),
+            noted("-m <any>", STATUS, NOT_DELETED),
+            noted("-m <any> <any2>", STATUS, NOT_DELETED),
+            noted("-M <any> <any2>", STATUS, NOT_DELETED),
+        ],
     },
     Dropped {
         git: "rebase",
         instead: "sync (onto trunk), or move @ --onto <rev>",
         why: "sync restacks onto the base; move puts a change and those above it onto another",
-        replace: rebase,
+        forms: &[
+            form("", SYNC),
+            form("<trunk>", SYNC),
+            noted(
+                "<ref>",
+                &["move @ --onto <ref>"],
+                "move takes this change and those above it; name a stack's bottom change to move all of it",
+            ),
+        ],
     },
     Dropped {
         git: "cherry-pick",
         instead: "new @, then restore --from <rev> --base <rev>-",
         why: "start a change, then apply the picked change's own diff to it",
-        replace: cherry_pick,
+        forms: &[
+            form("<ref>", &["new @", "restore --from <ref> --base <ref>-"]),
+            form("-x <ref>", &["new @", "restore --from <ref> --base <ref>-"]),
+        ],
     },
     Dropped {
         git: "merge",
         instead: "sync, then update (trunk), or new @ <rev>...",
         why: "catching up with trunk is sync, which restacks without a merge commit; any other merge is a new change \
               with several parents",
-        replace: merge,
+        forms: &[
+            form("", SYNC_UPDATE),
+            form("<trunk>", SYNC_UPDATE),
+            form("<ref>", &["new @ <ref>"]),
+            form("<ref> <ref2>", &["new @ <ref> <ref2>"]),
+        ],
     },
     Dropped {
         git: "reset",
-        instead: "restore (--hard), undo (--soft, --mixed), or status (unstaging)",
-        why: "restore takes files from another revision; undo reverts an operation",
-        replace: reset,
+        instead: "restore (--hard), or status (unstaging)",
+        why: "restore discards the working change's edits; there is no index to unstage from",
+        forms: &[
+            form("--hard", &["restore"]),
+            form("--hard HEAD", &["restore"]),
+            noted("", STATUS, NOTHING_STAGED),
+            noted("HEAD", STATUS, NOTHING_STAGED),
+            noted("--mixed", STATUS, NOTHING_STAGED),
+            noted("-q", STATUS, NOTHING_STAGED),
+            noted("-- <paths>", STATUS, NOTHING_STAGED),
+            noted("HEAD -- <paths>", STATUS, NOTHING_STAGED),
+            noted("--mixed -- <paths>", STATUS, NOTHING_STAGED),
+            noted("HEAD <files>", STATUS, NOTHING_STAGED),
+        ],
     },
     Dropped {
         git: "commit --amend",
         instead: "describe",
-        why: "saves already amend the change; describe changes its message",
-        replace: |args| match message(args) {
-            Some(message) => Replacement::steps(&[&["describe", "-m", message]]),
-            None => Replacement::steps(&[&["describe"]]),
-        },
+        why: "saves already amend the working change; describe changes its message",
+        forms: &[
+            form("--amend", &["describe"]),
+            noted("--amend --no-edit", SAVE, SAVED),
+            form("--amend -m <msg>", &["describe -m <msg>"]),
+            form("-m <msg> --amend", &["describe -m <msg>"]),
+            form("--amend -m<msg>", &["describe -m <msg>"]),
+            form("--amend --message=<msg>", &["describe -m <msg>"]),
+        ],
     },
 ];
+
+/// Names git users give trunk.
+const TRUNK_NAMES: &[&str] = &["main", "master", "trunk"];
+
+/// What a form's slots took from the line: each slot's name and its words.
+type Captures = Vec<(&'static str, Vec<String>)>;
+
+impl Form {
+    fn matches(&self, args: &[String]) -> Option<Captures> {
+        let mut captures = Captures::new();
+        let mut at = 0;
+        for word in self.git.split_whitespace() {
+            let rest = &args[at..];
+            if let Some(slot @ ("paths" | "files")) = word.strip_prefix('<').and_then(|w| w.strip_suffix('>')) {
+                let paths_only = slot == "paths" || rest.iter().all(|arg| !arg.starts_with('-'));
+                if rest.is_empty() || !paths_only {
+                    return None;
+                }
+                captures.push((slot, rest.to_vec()));
+                at = args.len();
+                continue;
+            }
+            let arg = rest.first()?;
+            at += 1;
+            match word.split_once('<') {
+                None if arg == word => {}
+                None => return None,
+                Some((literal, slot)) => {
+                    let slot = slot.strip_suffix('>').expect("a slot ends in >");
+                    captures.push((slot, vec![filled(slot, arg.strip_prefix(literal)?)?]));
+                }
+            }
+        }
+        (at == args.len()).then_some(captures)
+    }
+
+    fn steps(&self, captures: &Captures) -> Vec<Next> {
+        let word = |word: &str| -> Vec<String> {
+            let Some((before, rest)) = word.split_once('<') else { return vec![word.to_owned()] };
+            let (slot, after) = rest.split_once('>').expect("a slot ends in >");
+            let (_, values) = captures.iter().find(|(name, _)| *name == slot).expect("the form fills every slot");
+            values.iter().map(|value| format!("{before}{value}{after}")).collect()
+        };
+        self.steps.iter().map(|step| Next::LoomVcs(step.split_whitespace().flat_map(word).collect())).collect()
+    }
+}
+
+/// A slot's value from git's word, in loom-vcs's names; `None` when the word does not fit the slot.
+fn filled(slot: &str, word: &str) -> Option<String> {
+    let value = match slot.trim_end_matches(|c: char| c.is_ascii_digit()) {
+        "rev" => return translate(word),
+        "trunk" => return translate(word).filter(|rev| rev == "trunk"),
+        "ref" => return translate(word).filter(|rev| !rev.starts_with('@')),
+        "name" => is_name(word),
+        "msg" => !word.is_empty(),
+        "any" => !word.is_empty() && !word.starts_with('-'),
+        _ => false,
+    };
+    value.then(|| word.to_owned())
+}
+
+/// A git revision in loom-vcs's names, for the only names whose meaning is certain: git's `HEAD` is the last commit,
+/// the change below the working one, so `HEAD~n` is `@` with n+1 dashes; trunk's names are `trunk`; and `origin/b` is
+/// `b@origin`. Anything else, a hash or a bare name included, may be a path or mean something else, so it is `None`.
+fn translate(rev: &str) -> Option<String> {
+    if TRUNK_NAMES.contains(&rev) {
+        return Some("trunk".to_owned());
+    }
+    if let Some(back) = rev.strip_prefix("HEAD") {
+        let below: u8 = match back {
+            "" => 0,
+            "~" | "^" => 1,
+            tilde => tilde.strip_prefix('~')?.parse().ok()?,
+        };
+        return Some(format!("@{}", "-".repeat(usize::from(below) + 1)));
+    }
+    let branch = rev.strip_prefix("origin/")?;
+    if TRUNK_NAMES.contains(&branch) {
+        Some("trunk".to_owned())
+    } else {
+        is_name(branch).then(|| format!("{branch}@origin"))
+    }
+}
+
+/// A name for a new copy or a branch: plain characters, no flag, no range.
+fn is_name(word: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./".contains(c);
+    !word.is_empty() && !word.starts_with(['-', '/', '.']) && !word.contains("..") && word.chars().all(plain)
+}
+
+/// The map's row for a command line, if `words` names a dropped command.
+fn entry(words: &[String]) -> Option<(&'static Dropped, &[String])> {
+    let (first, args) = words.split_first()?;
+    let git = if first == "commit" {
+        args.iter().take_while(|a| *a != "--").any(|a| a == "--amend").then_some("commit --amend")?
+    } else {
+        first.as_str()
+    };
+    Some((DROPPED.iter().find(|d| d.git == git)?, args))
+}
 
 /// The refusal for a git command loom-vcs dropped, if `words` names one. `words` are the command line after the
 /// global flags.
 pub fn dropped(words: &[String]) -> Option<Failure> {
-    let (first, args) = words.split_first()?;
-    let entry = if first == "commit" && args.iter().take_while(|a| *a != "--").any(|a| a == "--amend") {
-        DROPPED.iter().find(|d| d.git == "commit --amend")
-    } else {
-        DROPPED.iter().find(|d| d.git == first)
-    }?;
-    let replacement = (entry.replace)(args);
-    let mut message = format!("loom-vcs has no `{}`: {}", entry.git, entry.why);
-    if let Some(note) = replacement.note {
-        message = format!("{message}; {note}");
-    }
-    let mut failure = Failure::new(Rule::DroppedCommand, message);
-    failure.next = replacement.next;
-    failure.options = replacement.options;
-    Some(failure)
+    let (entry, args) = entry(words)?;
+    let command = &words[0];
+    let mut message = format!("loom-vcs has no `git {}`: {}", entry.git, entry.why);
+    let next = match entry.forms.iter().find_map(|form| form.matches(args).map(|captures| (form, captures))) {
+        Some((form, captures)) => {
+            if let Some(note) = form.note {
+                message = format!("{message}; {note}");
+            }
+            form.steps(&captures)
+        }
+        None => {
+            message =
+                format!("{message}; this form has no exact replacement, and help git {command} lists those that do");
+            vec![Next::loom_vcs(&["help", "git", command])]
+        }
+    };
+    Some(Failure { next, ..Failure::new(Rule::DroppedCommand, message) })
 }
 
 /// Every git command this map drops.
@@ -157,191 +373,47 @@ pub fn dropped_commands() -> impl Iterator<Item = &'static str> {
     DROPPED.iter().map(|d| d.git)
 }
 
-/// A git revision in loom-vcs's names: trunk's names as `trunk`, `HEAD` and its ancestors as `@`, `@-`, `@--`, and
-/// `origin/b` as `b@origin`. Hex ids, tags and plain names pass through. `None` when there is no plain equivalent,
-/// so no replacement names a revision that would not resolve.
-fn translate(rev: &str) -> Option<String> {
-    let trunk = |name: &str| TRUNK_NAMES.contains(&name);
-    if trunk(rev) || ["@{u}", "@{upstream}"].contains(&rev) {
-        return Some("trunk".to_owned());
+impl Dropped {
+    /// The git command's own word, as `commit` for `commit --amend`.
+    fn command(&self) -> &'static str {
+        self.git.split(' ').next().unwrap_or(self.git)
     }
-    if let Some(back) = rev.strip_prefix("HEAD").or_else(|| (rev == "@").then_some("")) {
-        let steps = match back {
-            "" => 0,
-            "~" => 1,
-            carets if carets.chars().all(|c| c == '^') => carets.len(),
-            tilde => tilde.strip_prefix('~')?.parse().ok()?,
-        };
-        return Some(format!("@{}", "-".repeat(steps)));
-    }
-    if let Some((remote, branch)) = rev.split_once('/').filter(|(remote, _)| REMOTES.contains(remote)) {
-        return Some(if trunk(branch) || branch == "HEAD" { "trunk".to_owned() } else { format!("{branch}@{remote}") });
-    }
-    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./@".contains(c);
-    (!rev.starts_with('-') && !rev.contains("..") && rev.chars().all(plain)).then(|| rev.to_owned())
-}
 
-/// Names git users give trunk.
-const TRUNK_NAMES: &[&str] = &["main", "master", "trunk"];
-
-/// Remote names whose `<remote>/<branch>` form is translated; any other `a/b` is a branch name with a slash.
-const REMOTES: &[&str] = &["origin", "upstream"];
-
-/// The revisions translated, or the replacement that explains the first one that cannot be.
-fn translated(args: &[String]) -> Result<Vec<String>, Replacement> {
-    revisions(args).into_iter().map(|rev| translate(rev).ok_or_else(|| untranslatable(rev))).collect()
-}
-
-fn untranslatable(arg: &str) -> Replacement {
-    Replacement::steps(&[&["help", "git"]]).noted(format!("`{arg}` has no loom-vcs name; help git shows the map"))
-}
-
-/// `rebase` onto trunk is `sync`, which restacks onto the base. Onto anything else it is a `move`; `-i` reshapes a
-/// stack, which has no single replacement.
-fn rebase(args: &[String]) -> Replacement {
-    if let Some(flag) = args.iter().find(|a| *a == "-i" || *a == "--interactive") {
-        return untranslatable(flag);
-    }
-    let revisions = match translated(args) {
-        Ok(revisions) => revisions,
-        Err(replacement) => return replacement,
-    };
-    match revisions.first() {
-        None => Replacement::steps(&[&["sync"]]),
-        Some(onto) if onto == "trunk" => Replacement::steps(&[&["sync"]]),
-        Some(onto) => Replacement::steps(&[&["move", "@", "--onto", onto]])
-            .noted("move takes this change and those above it; name a stack's bottom change to move all of it"),
+    fn row(&self) -> Value {
+        let forms: Vec<Value> = self
+            .forms
+            .iter()
+            .map(|form| json!({"git": form.line(self.command()), "steps": form.steps, "note": form.note}))
+            .collect();
+        json!({"git": self.git, "instead": self.instead, "why": self.why, "forms": forms})
     }
 }
 
-fn cherry_pick(args: &[String]) -> Replacement {
-    let revisions = match translated(args) {
-        Ok(revisions) => revisions,
-        Err(replacement) => return replacement,
-    };
-    match revisions.first() {
-        None => Replacement::steps(&[&["help", "git"]]),
-        Some(rev) => Replacement::steps(&[&["new", "@"], &["restore", "--from", rev, "--base", &format!("{rev}-")]]),
+impl Form {
+    /// The form as git's whole line.
+    fn line(&self, command: &str) -> String {
+        format!("{command} {}", self.git).trim_end().to_owned()
     }
 }
 
-/// `checkout` of paths discards their edits, which `restore` does; any other checkout starts other work.
-fn checkout(args: &[String]) -> Replacement {
-    if let Some(at) = args.iter().position(|a| a == "--") {
-        let paths: Vec<&str> = args[at + 1..].iter().map(String::as_str).collect();
-        return Replacement::steps(&[&[&["restore"][..], &paths].concat()]);
+/// `help git` prints every dropped command; `help git <command>` prints that command's exact forms too.
+fn help_git(_: &Context, args: &ArgMatches) -> Result<Outcome, Failure> {
+    let asked = args.get_one::<String>("command");
+    let rows: Vec<&Dropped> = DROPPED.iter().filter(|d| asked.is_none_or(|command| d.command() == command)).collect();
+    if let (Some(command), []) = (asked, rows.as_slice()) {
+        return Err(Failure::new(Rule::Usage, format!("`git {command}` is not in the map; loom-vcs may have it")));
     }
-    if args.iter().any(|a| a == ".") {
-        return Replacement::steps(&[&["restore"]]);
-    }
-    copy_new(args, &["-b", "-B"])
-}
-
-/// A new copy, named by the flag in `create` that git would have named a branch with, at the revision given.
-fn copy_new(args: &[String], create: &[&str]) -> Replacement {
-    let name_at = args.iter().position(|a| create.contains(&a.as_str())).map(|i| i + 1);
-    let rest: Vec<String> =
-        args.iter().enumerate().filter(|(i, _)| Some(*i) != name_at).map(|(_, a)| a.clone()).collect();
-    new_copy(name_at.and_then(|i| args.get(i)), &rest)
-}
-
-/// `copy new [name] [--at rev]`, with the first revision in `args` translated.
-fn new_copy(name: Option<&String>, args: &[String]) -> Replacement {
-    let at = match translated(args) {
-        Ok(revisions) => revisions.into_iter().next(),
-        Err(replacement) => return replacement,
-    };
-    let mut line = vec!["copy".to_owned(), "new".to_owned()];
-    line.extend(name.cloned());
-    line.extend(at.into_iter().flat_map(|at| ["--at".to_owned(), at]));
-    Replacement { next: vec![Next::LoomVcs(line)], ..Replacement::default() }
-}
-
-/// `branch` lists, or starts work under a name. loom-vcs names a branch once, at publish, and never deletes or renames
-/// one, so those forms list instead.
-fn branch(args: &[String]) -> Replacement {
-    const CHANGES: &[&str] = &["-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy"];
-    if args.iter().any(|a| CHANGES.contains(&a.as_str())) {
-        return Replacement::steps(&[&["status"]])
-            .noted("a published branch keeps its name and is never deleted; abandon drops a change, recoverably");
-    }
-    match args.split_first() {
-        Some((name, start)) if !args.iter().any(|a| a.starts_with('-')) => new_copy(Some(name), start),
-        _ => Replacement::steps(&[&["status"]]),
-    }
-}
-
-/// `merge` of trunk, or of nothing, which git takes as the upstream, catches up: `sync` restacks onto the new trunk and
-/// `update` brings the files, with no merge commit in the pull request.
-fn merge(args: &[String]) -> Replacement {
-    let revisions = match translated(args) {
-        Ok(revisions) => revisions,
-        Err(replacement) => return replacement,
-    };
-    if revisions.iter().all(|rev| rev == "trunk") {
-        return Replacement::steps(&[&["sync"], &["update"]]);
-    }
-    let parents = revisions.into_iter();
-    Replacement {
-        next: vec![Next::LoomVcs(["new".to_owned(), "@".to_owned()].into_iter().chain(parents).collect())],
-        ..Replacement::default()
-    }
-}
-
-/// `reset` by what its flags ask for. `--hard` discards edits, which `restore` does; `--soft` and `--mixed` with a
-/// revision take a commit back, which `undo` does; unstaging has nothing to do, as there is no index.
-fn reset(args: &[String]) -> Replacement {
-    let given = |flag: &str| args.iter().take_while(|a| *a != "--").any(|a| a == flag);
-    let revisions = revisions(args);
-    if given("--hard") && revisions.iter().all(|rev| *rev == "HEAD") {
-        Replacement::steps(&[&["restore"]])
-    } else if (given("--soft") || given("--mixed")) && !revisions.is_empty() {
-        Replacement::steps(&[&["undo"]])
-    } else if !given("--hard") && !given("--soft") && (revisions.is_empty() || args.iter().any(|a| a == "--")) {
-        Replacement::steps(&[&["status"]])
-            .noted("there is no index, so nothing is staged and the files stay as they are")
-    } else {
-        Replacement {
-            options: vec![
-                Alternative::new("take files from another revision", vec![Next::loom_vcs(&["restore"])]),
-                Alternative::new("revert this session's last operation", vec![Next::loom_vcs(&["undo"])]),
-            ],
-            ..Replacement::default()
+    let width = rows.iter().map(|d| d.git.len()).max().unwrap_or(0);
+    let mut human = String::new();
+    for d in &rows {
+        human += &format!("git {:width$}  loom-vcs {}\n    {}\n", d.git, d.instead, d.why);
+        for form in d.forms.iter().filter(|_| asked.is_some()) {
+            human +=
+                &format!("    git {}  =>  loom-vcs {}\n", form.line(d.command()), form.steps.join(", then loom-vcs "));
         }
     }
-}
-
-/// git's flags among these commands that take the next argument as their value.
-const VALUE_FLAGS: &[&str] = &["-m", "--message", "-s", "--strategy", "-X", "--strategy-option"];
-
-/// The arguments that are neither flags nor flag values: the revisions git would have taken.
-fn revisions(args: &[String]) -> Vec<&String> {
-    let mut revisions = Vec::new();
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if VALUE_FLAGS.contains(&arg.as_str()) {
-            args.next();
-        } else if !arg.starts_with('-') {
-            revisions.push(arg);
-        }
-    }
-    revisions
-}
-
-fn message(args: &[String]) -> Option<&str> {
-    args.iter().enumerate().find_map(|(i, arg)| match arg.as_str() {
-        "-m" | "--message" => args.get(i + 1).map(String::as_str),
-        _ => arg.strip_prefix("--message=").or_else(|| arg.strip_prefix("-m").filter(|m| !m.is_empty())),
-    })
-}
-
-fn help_git(_: &Context, _: &ArgMatches) -> Result<Outcome, Failure> {
-    let rows = DROPPED.iter().map(|d| json!({"git": d.git, "instead": d.instead, "why": d.why})).collect();
-    let width = DROPPED.iter().map(|d| d.git.len()).max().unwrap_or(0);
-    let human =
-        DROPPED.iter().map(|d| format!("git {:width$}  loom-vcs {}\n    {}\n", d.git, d.instead, d.why)).collect();
     let mut data = serde_json::Map::new();
-    data.insert("commands".to_owned(), Value::Array(rows));
+    data.insert("commands".to_owned(), rows.iter().map(|d| d.row()).collect());
     Ok(Outcome { data, human, ..Outcome::default() })
 }
 
@@ -353,111 +425,181 @@ mod tests {
         line.split_whitespace().map(str::to_owned).collect()
     }
 
-    fn next(line: &str) -> Vec<Vec<String>> {
-        dropped(&words(line)).expect(line).next.iter().map(Next::argv).collect()
+    fn next(line: &str) -> Vec<String> {
+        let failure = dropped(&words(line)).expect(line);
+        assert_eq!(failure.rule, Rule::DroppedCommand, "{line}");
+        failure.next.iter().map(|step| step.argv()[1..].join(" ")).collect()
     }
 
+    /// Each row of the map, by an example: git's line and the steps it gives.
+    const ROWS: &[(&str, &[&str])] = &[
+        ("push", &["publish"]),
+        ("push origin", &["publish"]),
+        ("push origin HEAD", &["publish"]),
+        ("push -u origin HEAD", &["publish"]),
+        ("push --set-upstream origin HEAD", &["publish"]),
+        ("push --force-with-lease", &["publish"]),
+        ("push -f", &["publish"]),
+        ("push --force", &["publish"]),
+        ("pull", &["sync", "update"]),
+        ("pull --rebase", &["sync", "update"]),
+        ("pull --ff-only", &["sync", "update"]),
+        ("pull origin", &["sync", "update"]),
+        ("pull origin main", &["sync", "update"]),
+        ("pull --rebase origin master", &["sync", "update"]),
+        ("fetch", &["sync"]),
+        ("fetch origin", &["sync"]),
+        ("fetch --all", &["sync"]),
+        ("fetch --prune", &["sync"]),
+        ("fetch origin main", &["sync"]),
+        ("add .", &["save"]),
+        ("add -A", &["save"]),
+        ("add --all", &["save"]),
+        ("add -u", &["save"]),
+        ("add src/a.rs b.rs", &["save"]),
+        ("add -- -odd.rs", &["save"]),
+        ("checkout -- src/a.rs b.rs", &["restore src/a.rs b.rs"]),
+        ("checkout .", &["restore"]),
+        ("checkout main -- a.rs", &["restore --from trunk a.rs"]),
+        ("checkout -b fix", &["copy new fix"]),
+        ("checkout -b fix origin/main", &["copy new fix --at trunk"]),
+        ("checkout origin/feature", &["copy new --at feature@origin"]),
+        ("switch -c fix", &["copy new fix"]),
+        ("switch --create fix", &["copy new fix"]),
+        ("switch -c fix main", &["copy new fix --at trunk"]),
+        ("switch main", &["copy new --at trunk"]),
+        ("worktree add ../w", &["copy new"]),
+        ("worktree add -b fix ../w", &["copy new fix"]),
+        ("worktree add ../w origin/main", &["copy new --at trunk"]),
+        ("worktree add -b fix ../w main", &["copy new fix --at trunk"]),
+        ("worktree list", &["copy list"]),
+        ("stash", &["copy new"]),
+        ("stash push", &["copy new"]),
+        ("stash -u", &["copy new"]),
+        ("stash push -u", &["copy new"]),
+        ("stash --include-untracked", &["copy new"]),
+        ("branch", &["status"]),
+        ("branch -a", &["status"]),
+        ("branch -r", &["status"]),
+        ("branch --list", &["status"]),
+        ("branch --show-current", &["status"]),
+        ("branch -v", &["status"]),
+        ("branch -vv", &["status"]),
+        ("branch fix", &["copy new fix"]),
+        ("branch fix origin/main", &["copy new fix --at trunk"]),
+        ("branch -d old", &["status"]),
+        ("branch -D old", &["status"]),
+        ("branch --delete old", &["status"]),
+        ("branch -m new-name", &["status"]),
+        ("branch -m old new", &["status"]),
+        ("branch -M old new", &["status"]),
+        ("rebase", &["sync"]),
+        ("rebase origin/main", &["sync"]),
+        ("rebase origin/feature", &["move @ --onto feature@origin"]),
+        ("cherry-pick origin/feature", &["new @", "restore --from feature@origin --base feature@origin-"]),
+        ("cherry-pick -x origin/feature", &["new @", "restore --from feature@origin --base feature@origin-"]),
+        ("merge", &["sync", "update"]),
+        ("merge origin/main", &["sync", "update"]),
+        ("merge origin/feature", &["new @ feature@origin"]),
+        ("merge origin/a origin/b", &["new @ a@origin b@origin"]),
+        ("reset --hard", &["restore"]),
+        ("reset --hard HEAD", &["restore"]),
+        ("reset", &["status"]),
+        ("reset HEAD", &["status"]),
+        ("reset --mixed", &["status"]),
+        ("reset -q", &["status"]),
+        ("reset -- a.rs", &["status"]),
+        ("reset HEAD -- a.rs", &["status"]),
+        ("reset --mixed -- a.rs", &["status"]),
+        ("reset HEAD a.rs b.rs", &["status"]),
+        ("commit --amend", &["describe"]),
+        ("commit --amend --no-edit", &["save"]),
+        ("commit --amend -m fix", &["describe -m fix"]),
+        ("commit -m fix --amend", &["describe -m fix"]),
+        ("commit --amend -mfix", &["describe -m fix"]),
+        ("commit --amend --message=fix", &["describe -m fix"]),
+    ];
+
     #[test]
-    fn the_map_drops_the_fourteen_git_commands_whose_model_loom_vcs_replaces() {
-        assert_eq!(dropped_commands().count(), 14);
-        for git in dropped_commands() {
-            let failure = dropped(&words(git)).expect(git);
-            assert_eq!(failure.rule, Rule::DroppedCommand);
-            assert!(!failure.next.is_empty() || !failure.options.is_empty(), "{git} names its replacement");
+    fn each_row_of_the_map_gives_its_exact_steps_and_every_row_has_an_example() {
+        for (line, steps) in ROWS {
+            assert_eq!(next(line), *steps, "{line}");
         }
+        let row_of = |line: &str| {
+            let words = words(line);
+            let (entry, args) = entry(&words).expect(line);
+            entry.forms.iter().find(|form| form.matches(args).is_some()).map(|form| (entry.git, form.git))
+        };
+        let used: std::collections::BTreeSet<_> = ROWS.iter().map(|(line, _)| row_of(line)).collect();
+        let all: std::collections::BTreeSet<_> =
+            DROPPED.iter().flat_map(|d| d.forms.iter().map(move |f| (d.git, f.git))).map(Some).collect();
+        assert_eq!(used, all, "every form has an example, and every example a form");
     }
 
     #[test]
-    fn a_replacement_takes_the_revisions_and_message_git_was_given() {
-        assert_eq!(next("rebase feature@origin"), [["loom-vcs", "move", "@", "--onto", "feature@origin"]]);
-        assert_eq!(next("rebase"), [["loom-vcs", "sync"]]);
-        assert_eq!(
-            next("cherry-pick -x kztm"),
-            [vec!["loom-vcs", "new", "@"], vec!["loom-vcs", "restore", "--from", "kztm", "--base", "kztm-"]]
-        );
-        assert_eq!(next("merge a b"), [["loom-vcs", "new", "@", "a", "b"]]);
-        assert_eq!(next("merge -m both -s ours origin/feature"), [["loom-vcs", "new", "@", "feature@origin"]]);
-        for line in ["merge", "merge main", "merge origin/main", "merge --no-ff @{u}"] {
-            assert_eq!(next(line), [["loom-vcs", "sync"], ["loom-vcs", "update"]], "{line}");
-        }
-        assert_eq!(next("commit --amend -m fix"), [["loom-vcs", "describe", "-m", "fix"]]);
-        assert_eq!(next("commit --amend --message=fix"), [["loom-vcs", "describe", "-m", "fix"]]);
-        assert_eq!(next("commit -mfix --amend"), [["loom-vcs", "describe", "-m", "fix"]]);
-        assert_eq!(next("pull"), [["loom-vcs", "sync"], ["loom-vcs", "update"]]);
-    }
-
-    #[test]
-    fn git_revision_names_become_loom_vcs_names_or_the_map() {
+    fn git_head_is_the_change_below_the_working_one() {
         for (git, loom) in [
-            ("HEAD", "@"),
-            ("HEAD~", "@-"),
-            ("HEAD^^", "@--"),
-            ("HEAD~3", "@---"),
+            ("HEAD", "@-"),
+            ("HEAD~", "@--"),
+            ("HEAD^", "@--"),
+            ("HEAD~1", "@--"),
+            ("HEAD~3", "@----"),
             ("main", "trunk"),
+            ("master", "trunk"),
             ("origin/main", "trunk"),
-            ("origin/HEAD", "trunk"),
-            ("@{u}", "trunk"),
             ("origin/feature", "feature@origin"),
-            ("team/feature", "team/feature"),
-            ("a1b2c3d", "a1b2c3d"),
-            ("@-", "@-"),
+            ("origin/team/x", "team/x@origin"),
         ] {
             assert_eq!(translate(git).as_deref(), Some(loom), "{git}");
         }
-        for git in ["HEAD~x", "main~2", "a^", "a..b", "HEAD@{1}", ":/fix"] {
+        for git in
+            ["feature", "a1b2c3d", "HEAD^^", "HEAD~x", "main~2", "a..b", "HEAD@{1}", "@{u}", "upstream/x", ":/fix"]
+        {
             assert_eq!(translate(git), None, "{git}");
         }
+        assert_eq!(next("checkout HEAD~1 -- a.rs"), ["restore --from @-- a.rs"]);
+        assert_eq!(next("checkout HEAD -- a.rs"), ["restore --from @- a.rs"]);
     }
 
     #[test]
-    fn rebase_onto_trunk_is_sync_and_an_untranslatable_argument_names_help_git() {
-        for line in ["rebase main", "rebase origin/main", "rebase @{u}"] {
-            assert_eq!(next(line), [["loom-vcs", "sync"]], "{line}");
+    fn a_form_outside_the_map_names_help_git_for_its_command_and_no_guessed_step() {
+        for line in [
+            "checkout src/a.rs",
+            "checkout feature",
+            "checkout a1b2c3d -- a.rs",
+            "switch -",
+            "rebase -i HEAD~3",
+            "rebase HEAD~2",
+            "rebase --continue",
+            "rebase --abort",
+            "merge --abort",
+            "merge --continue",
+            "cherry-pick a1b2c3d",
+            "cherry-pick HEAD~2",
+            "cherry-pick a..b",
+            "reset --soft HEAD~1",
+            "reset --hard origin/main",
+            "reset a.rs",
+            "reset HEAD@{1}",
+            "push -u origin feature",
+            "stash pop",
+            "add -p",
+            "commit --amend -a",
+        ] {
+            let failure = dropped(&words(line)).expect(line);
+            let command = line.split(' ').next().expect("command");
+            assert_eq!(failure.next, [Next::loom_vcs(&["help", "git", command])], "{line}");
+            assert!(failure.options.is_empty(), "{line}");
+            assert!(failure.message.contains("no exact replacement"), "{line}: {}", failure.message);
         }
-        for line in ["rebase -i HEAD~3", "rebase main~2", "cherry-pick HEAD@{2}"] {
-            assert_eq!(next(line), [["loom-vcs", "help", "git"]], "{line}");
-            assert!(dropped(&words(line)).expect(line).message.contains("has no loom-vcs name"), "{line}");
-        }
-        assert_eq!(
-            next("cherry-pick HEAD~2"),
-            [vec!["loom-vcs", "new", "@"], vec!["loom-vcs", "restore", "--from", "@--", "--base", "@---"]]
-        );
     }
 
     #[test]
-    fn checkout_of_paths_is_restore_and_of_a_branch_is_a_new_copy() {
-        assert_eq!(next("checkout -- src/a.rs b.rs"), [["loom-vcs", "restore", "src/a.rs", "b.rs"]]);
-        assert_eq!(next("checkout ."), [["loom-vcs", "restore"]]);
-        assert_eq!(next("checkout -b fix"), [["loom-vcs", "copy", "new", "fix"]]);
-        assert_eq!(next("checkout -b fix origin/main"), [["loom-vcs", "copy", "new", "fix", "--at", "trunk"]]);
-        assert_eq!(next("checkout origin/feature"), [["loom-vcs", "copy", "new", "--at", "feature@origin"]]);
-        assert_eq!(next("switch -c fix"), [["loom-vcs", "copy", "new", "fix"]]);
-        assert_eq!(next("switch main"), [["loom-vcs", "copy", "new", "--at", "trunk"]]);
-        assert_eq!(next("switch"), [["loom-vcs", "copy", "new"]]);
-    }
-
-    #[test]
-    fn branch_lists_with_status_and_a_new_name_starts_a_copy() {
-        for line in ["branch", "branch -a", "branch --show-current", "branch -d old", "branch -m a b"] {
-            assert_eq!(next(line), [["loom-vcs", "status"]], "{line}");
-        }
-        assert!(dropped(&words("branch -D old")).expect("dropped").message.contains("never deleted"));
-        assert_eq!(next("branch fix"), [["loom-vcs", "copy", "new", "fix"]]);
-        assert_eq!(next("branch fix origin/main"), [["loom-vcs", "copy", "new", "fix", "--at", "trunk"]]);
-    }
-
-    #[test]
-    fn reset_maps_to_one_replacement_when_its_flags_settle_it_and_to_options_when_they_do_not() {
-        assert_eq!(next("reset --hard"), [["loom-vcs", "restore"]]);
-        assert_eq!(next("reset --hard HEAD"), [["loom-vcs", "restore"]]);
-        assert_eq!(next("reset --soft HEAD~1"), [["loom-vcs", "undo"]]);
-        assert_eq!(next("reset --mixed HEAD^"), [["loom-vcs", "undo"]]);
-        assert_eq!(next("reset"), [["loom-vcs", "status"]]);
-        assert_eq!(next("reset -- src/a.rs"), [["loom-vcs", "status"]]);
-        let failure = dropped(&words("reset --hard abc123")).expect("dropped");
-        assert!(failure.next.is_empty(), "alternatives are never steps");
-        let labels: Vec<_> = failure.options.iter().map(|o| o.steps[0].argv()).collect();
-        assert_eq!(labels, [["loom-vcs", "restore"], ["loom-vcs", "undo"]]);
+    fn notes_say_what_a_step_does_not() {
+        let note = |line: &str| dropped(&words(line)).expect(line).message;
+        assert!(note("reset HEAD a.rs").contains("nothing is staged"));
+        assert!(note("branch -D old").contains("never deleted"));
+        assert!(note("rebase origin/feature").contains("those above it"));
     }
 
     #[test]
