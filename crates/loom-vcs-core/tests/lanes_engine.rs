@@ -340,6 +340,29 @@ fn a_file_stamped_in_its_records_tick_is_read_until_the_clock_moves_past_it() {
     assert_eq!(store.change_file("a.txt").as_deref(), Some("diff"));
 }
 
+/// A write through a shared mapping moves no stamp the record compares, on APFS until the mapping goes, so a save reads
+/// every file a process maps writable, whatever its record says.
+#[cfg(all(unix, feature = "test-fault"))]
+#[test]
+fn a_write_through_a_live_mapping_reaches_the_change_while_the_record_holds() {
+    use std::os::fd::AsRawFd as _;
+    let mut store = Store::<on_disk::Directory>::with(&[("a.txt", "aaaa"), ("b.txt", "bbbb")]);
+    let copy = store.create("main");
+    assert_eq!(saved_reads(&mut store, copy), 0, "the record holds");
+    let at_name = loom_vcs_core::wc::disk::DiskBackend::path_of(&store.lane(copy).place).unwrap();
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(at_name.join("a.txt")).unwrap();
+    let prot = libc::PROT_READ | libc::PROT_WRITE;
+    // SAFETY: a fresh shared mapping of four bytes of an open file, written and unmapped only here.
+    let mapped = unsafe { libc::mmap(std::ptr::null_mut(), 4, prot, libc::MAP_SHARED, file.as_raw_fd(), 0) };
+    assert_ne!(mapped, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+    drop(file);
+    unsafe { std::ptr::copy_nonoverlapping(b"mmmm".as_ptr(), mapped.cast::<u8>(), 4) };
+
+    assert_eq!(saved_reads(&mut store, copy), 1, "only the mapped file is read");
+    assert_eq!(store.change_file("a.txt").as_deref(), Some("mmmm"));
+    unsafe { libc::munmap(mapped, 4) };
+}
+
 /// On the volume's own clock a save reads at most every file, and what was written reaches the change.
 #[cfg(all(unix, feature = "test-fault"))]
 #[test]

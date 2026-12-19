@@ -6,13 +6,22 @@ use std::ffi::{CStr, c_void};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 
-use crate::lanes::backend::{HeldBy, Holder};
+use super::Sighting;
+use crate::lanes::backend::HeldBy;
 
 const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
 /// `PROC_PIDREGIONPATHINFO2`: the next region backed by a vnode, at or after an address.
 const PROC_PIDREGIONPATHINFO2: libc::c_int = 22;
 /// A process with more descriptors than this is listed up to it.
 const MAX_FDS: usize = 1 << 16;
+/// `FWRITE` from `<sys/fcntl.h>`: a descriptor opened for writing.
+const FWRITE: u32 = 0x0002;
+/// `VM_PROT_WRITE` from `<mach/vm_prot.h>`.
+const VM_PROT_WRITE: u32 = 0x02;
+/// `SM_COW` from `<mach/vm_region.h>`: a private mapping no write has touched, whose writes never reach its file.
+const SM_COW: u32 = 1;
+/// Where `pri_share_mode` sits among `proc_regioninfo`'s counts.
+const SHARE_MODE: usize = 9;
 
 /// `struct proc_fileinfo` from `<sys/proc_info.h>`.
 #[repr(C)]
@@ -51,10 +60,10 @@ struct ProcRegionWithPathInfo {
     prp_vip: libc::vnode_info_path,
 }
 
-/// Processes of this user holding anything under any of `roots`, and whether every process could be inspected.
-pub fn scan(roots: &[PathBuf]) -> (Vec<Holder>, bool) {
+/// What processes of this user hold under any of `roots`, and whether every process could be inspected.
+pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, bool) {
     let uid = unsafe { libc::getuid() };
-    let mut holders = vec![];
+    let mut sightings = vec![];
     let mut complete = true;
     for pid in all_pids() {
         let Some(bsd) = info::<libc::proc_bsdinfo>(pid, libc::PROC_PIDTBSDINFO, 0) else {
@@ -66,26 +75,24 @@ pub fn scan(roots: &[PathBuf]) -> (Vec<Holder>, bool) {
             continue;
         }
         let command = text(&bsd.pbi_name).filter(|n| !n.is_empty()).or_else(|| text(&bsd.pbi_comm)).unwrap_or_default();
-        let mut add = |path: PathBuf, how| {
-            if roots.iter().any(|root| path.starts_with(root))
-                && !holders.iter().any(|h: &Holder| h.pid == pid as u32 && h.how == how)
-            {
-                holders.push(Holder { pid: pid as u32, command: command.clone(), how });
+        let mut add = |path: PathBuf, how, writes| {
+            if roots.iter().any(|root| path.starts_with(root)) {
+                sightings.push(Sighting { pid: pid as u32, command: command.clone(), how, path, writes });
             }
         };
         if let Some(dirs) = info::<libc::proc_vnodepathinfo>(pid, libc::PROC_PIDVNODEPATHINFO, 0) {
             for dir in [&dirs.pvi_cdir, &dirs.pvi_rdir] {
-                add(vnode_path(dir), HeldBy::CurrentDirectory);
+                add(vnode_path(dir), HeldBy::CurrentDirectory, false);
             }
         }
-        for path in descriptor_paths(pid) {
-            add(path, HeldBy::Descriptor);
+        for (path, writes) in descriptors(pid) {
+            add(path, HeldBy::Descriptor, writes);
         }
-        for path in mapping_paths(pid) {
-            add(path, HeldBy::Mapping);
+        for (path, writes) in mappings(pid) {
+            add(path, HeldBy::Mapping, writes);
         }
     }
-    (holders, complete)
+    (sightings, complete)
 }
 
 fn all_pids() -> Vec<libc::c_int> {
@@ -108,7 +115,8 @@ fn info<T>(pid: libc::c_int, flavor: libc::c_int, arg: u64) -> Option<T> {
     (got == size).then(|| unsafe { value.assume_init() })
 }
 
-fn descriptor_paths(pid: libc::c_int) -> Vec<PathBuf> {
+/// Each descriptor's file, and whether it was opened for writing.
+fn descriptors(pid: libc::c_int) -> Vec<(PathBuf, bool)> {
     let mut fds = vec![libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 }; 256];
     loop {
         let bytes = (fds.len() * size_of::<libc::proc_fdinfo>()) as libc::c_int;
@@ -130,17 +138,23 @@ fn descriptor_paths(pid: libc::c_int) -> Vec<PathBuf> {
         let got =
             unsafe { libc::proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, value.as_mut_ptr().cast(), size) };
         if got == size {
-            paths.push(vnode_path(&unsafe { value.assume_init() }.pvip));
+            let info = unsafe { value.assume_init() };
+            paths.push((vnode_path(&info.pvip), info.pfi.fi_openflags & FWRITE != 0));
         }
     }
     paths
 }
 
-fn mapping_paths(pid: libc::c_int) -> Vec<PathBuf> {
+/// Each file-backed region's file, and whether writes through it can reach the file: it may be made writable, and it is
+/// not a private copy no write has touched. A shared region's share mode varies with how many processes map it, so
+/// every mode but `SM_COW` counts as writing: reading a file again costs only the read.
+fn mappings(pid: libc::c_int) -> Vec<(PathBuf, bool)> {
     let mut paths = vec![];
     let mut address = 0u64;
     while let Some(region) = info::<ProcRegionWithPathInfo>(pid, PROC_PIDREGIONPATHINFO2, address) {
-        paths.push(vnode_path(&region.prp_vip));
+        let info = &region.prp_prinfo;
+        let writes = info.pri_max_protection & VM_PROT_WRITE != 0 && info.pri_counts[SHARE_MODE] != SM_COW;
+        paths.push((vnode_path(&region.prp_vip), writes));
         let next = region.prp_prinfo.pri_address.saturating_add(region.prp_prinfo.pri_size);
         if next <= address {
             break;

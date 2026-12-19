@@ -9,6 +9,7 @@ use std::ffi::CStr;
 use std::sync::Arc;
 
 use super::binding::Entry;
+use super::holders::Scan;
 use super::ignores::{Caches, NoIgnores};
 use super::read::{Read, read_entry};
 use super::stats::{Record, Seen};
@@ -32,7 +33,8 @@ struct Found {
 
 impl DiskBackend {
     /// Reads the generation against `since`, opening only the files whose stat moved since the record of the last
-    /// read, and records how every file it read or vouched for looked.
+    /// read and those a process can write without moving their stat, and records how every file it read or vouched for
+    /// looked.
     pub(super) fn capture_generation(
         &mut self,
         trees: &mut dyn Trees,
@@ -46,6 +48,10 @@ impl DiskBackend {
         let records = copy.area.records();
         let taken = records.start(generation.id, &self.settings.stamp)?;
         let last = records.of(generation.id, since, taken)?;
+        let writable = match (&last, copy.path_of(&super::binding::identity_of(&generation.binding)?)?) {
+            (Some(_), Some(path)) => Scan::of(std::slice::from_ref(&path)).writable(&path),
+            _ => HashSet::new(),
+        };
         let tracked = Tracked::of(trees, since)?;
         let rules = Rules { ignores: self.settings.ignores.clone(), caches: &self.settings.caches, tracked: &tracked };
         let mut found = Found::default();
@@ -54,7 +60,8 @@ impl DiskBackend {
                 return Ok(());
             }
             found.seen.insert(listed.path.clone());
-            if last.as_ref().is_some_and(|last| last.holds(&listed.path, &listed.stat)) {
+            let vouched = last.as_ref().is_some_and(|last| last.holds(&listed.path, &listed.stat));
+            if vouched && !writable.contains(&listed.path) {
                 found.stats.insert(listed.path.clone(), Seen::of(&listed.stat));
                 return Ok(());
             }
