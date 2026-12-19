@@ -248,6 +248,16 @@ impl Replay {
             None => {
                 let seen = self.captures.iter().find(|(_, tree)| **tree == engine).map(|(n, _)| *n);
                 self.agree("last capture", Some(model.last_capture), seen.or(Some(model.last_capture)))?;
+                // A new capture is the change as that save left it: the same tree, file by file, on both sides.
+                let trees = self.store.history.trees();
+                let saved = |path: &str| trees.file(&engine, path).unwrap().map(|file| text(&file.bytes));
+                let model_saved: BTreeMap<&str, String> = [(NAME_A, "a"), (NAME_C, "d/c")]
+                    .into_iter()
+                    .filter_map(|(name, path)| model.change.get(&name).map(|(b, _)| (path, bytes(*b))))
+                    .collect();
+                let engine_saved: BTreeMap<&str, String> =
+                    ["a", "d/c"].into_iter().filter_map(|path| saved(path).map(|b| (path, b))).collect();
+                self.agree("last capture", model_saved, engine_saved)?;
                 self.captures.insert(model.last_capture, engine);
                 Ok(())
             }
@@ -292,7 +302,7 @@ impl Replay {
         let trees = self.store.history.trees();
         let backups = self.store.history.backups().iter().skip(self.setup_backups);
         let ignored = backups.filter_map(|tree| trees.file(tree, "i").unwrap());
-        ignored.map(|file| String::from_utf8(file.bytes.to_vec()).expect("text")).collect()
+        ignored.map(|file| text(&file.bytes)).collect()
     }
 
     fn engine_files(&self) -> BTreeMap<&'static str, String> {
@@ -301,7 +311,7 @@ impl Replay {
             .iter()
             .filter_map(|(_, path)| {
                 let read = self.store.outside.read(trees, &self.binding, path).ok().flatten()?;
-                Some((*path, String::from_utf8(read.to_vec()).expect("text")))
+                Some((*path, text(&read)))
             })
             .collect()
     }
@@ -309,6 +319,11 @@ impl Replay {
 
 fn path_of(name: Name) -> &'static str {
     FILES.iter().find(|(n, _)| *n == name).map(|(_, path)| *path).expect("a file the replay follows")
+}
+
+/// A file's bytes as the replay writes them: text.
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8(bytes.to_vec()).expect("text")
 }
 
 /// The bytes the model holds, as the memory backend's text.
