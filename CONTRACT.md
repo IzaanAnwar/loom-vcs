@@ -92,10 +92,12 @@ writes are refused.
   `next: ["cd", <copy>]`. The rule applies to where `-C` or `--copy` resolves: `-C` into a retired folder is still
   there, and `--copy` naming the copy reaches its live folder.
 - **Hooks never fail the tool call.** A harness reads a hook's non-zero exit as "block the call" or "ignore the hook",
-  so every `hook` command run around a tool call exits 0, and runs from a retired folder too. When `hook pre-tool`
-  cannot decide, its stdout is the harness's decision denying the call, with the reason and how to run it again;
-  never an allow, which would approve the call past the person's own permission rules. The other hooks answer with a
-  `hook-failed` warning.
+  so every `hook` command run around a tool call exits 0, and runs from a retired folder too. `hook pre-tool` denies
+  only a call that may land in a folder an update retired, or in a current directory that no longer exists, with the
+  command that runs it from the copy in the reason. When it cannot decide (no store, a bad line, a bug) it gives no
+  decision: exit 0 and nothing on stdout, with why on stderr and any bug report kept. That leaves the call to the
+  person's own permission rules; it is never an allow, and one loom-vcs bug never blocks every tool call. The other
+  hooks answer with a `hook-failed` warning.
 - **`resolve --confirm <path>`** accepts marker-like lines left in a resolved file as content. Until then `publish`
   refuses with exit 3 `markers-left`, whose `next` is that command.
 - **Provenance is attribution, never authorization.** Who made a change is recorded from the session's binding;

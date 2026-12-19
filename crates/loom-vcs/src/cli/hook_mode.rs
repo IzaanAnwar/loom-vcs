@@ -1,22 +1,29 @@
-//! What a hook answers when it cannot run. A harness reads a hook's non-zero exit as "block the call" or "ignore the
-//! hook", so a failed hook would either stop the agent for the wrong reason or switch the guard off. Instead every
-//! hook exits 0: `pre-tool` denies the call with the reason and how to run it again, and the others warn.
+//! What a hook answers when its command fails. A harness reads a hook's non-zero exit as "block the call" or "ignore
+//! the hook", so every hook exits 0. `pre-tool` denies only a call that may land in a folder an update retired, with
+//! the command that runs it from the copy. When it cannot decide (no store, a bad line, a bug) it gives no decision,
+//! which leaves the call to the person's own permission rules: never an allow, and never a deny that one loom-vcs bug
+//! would turn on every tool call on the machine. The other hooks warn.
 
 use std::path::Path;
 
-use loom_vcs_core::rule::{Failure, Next, Warning, WarningKind};
+use loom_vcs_core::rule::{Failure, Warning, WarningKind};
 use serde_json::json;
 
 use super::output::Printed;
 use crate::commands::Outcome;
 
-/// The harness's decision denying the tool call. Never an allow: that would approve the call past the person's own
-/// permission rules.
-pub fn deny(failure: &Failure, report: Option<&Path>) -> Printed {
-    let mut reason = format!("loom-vcs could not check this call: {}", explained(failure, report));
-    reason += &match failure.next.iter().find_map(|next| if let Next::Cd(dir) = next { Some(dir) } else { None }) {
-        Some(dir) => format!(". Run it from the copy: cd '{}' && <the same command>", dir.display()),
-        None => ". Run the same call again".to_owned(),
+/// The harness's decision denying a call from a retired folder. `copy` is the copy's live folder, when the folder
+/// the call came from is still there to say which copy it was.
+pub fn deny(copy: Option<&Path>) -> Printed {
+    let reason = match copy {
+        Some(copy) => format!(
+            "this folder is an older folder of the copy, retired by an update; run the call from the copy: \
+             cd '{}' && <the same command>",
+            copy.display()
+        ),
+        None => "the current directory no longer exists, as after an update retired it; cd into the copy and run \
+                 the call from there"
+            .to_owned(),
     };
     let decision = json!({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
@@ -24,6 +31,15 @@ pub fn deny(failure: &Failure, report: Option<&Path>) -> Printed {
         "permissionDecisionReason": reason,
     }});
     Printed { stdout: format!("{decision}\n"), stderr: format!("loom-vcs: {reason}\n"), code: 0 }
+}
+
+/// `pre-tool` that could not decide: nothing on stdout, and why on stderr.
+pub fn no_decision(failure: &Failure, report: Option<&Path>) -> Printed {
+    let stderr = format!(
+        "loom-vcs: hook pre-tool could not decide, so the call goes to your own permission rules: {}\n",
+        explained(failure, report)
+    );
+    Printed { stdout: String::new(), stderr, code: 0 }
 }
 
 /// A hook other than `pre-tool` that could not run: done, with the failure as a warning.

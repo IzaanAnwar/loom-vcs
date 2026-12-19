@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "hook.pre-tool.json",
-  "title": "stdout of hook pre-tool: the harness's decision on the tool call, never loom-vcs's envelope",
+  "title": "stdout of hook pre-tool when it decides: the harness's decision, never loom-vcs's envelope; when it cannot decide, stdout is empty",
   "type": "object",
   "required": [
     "hookSpecificOutput"

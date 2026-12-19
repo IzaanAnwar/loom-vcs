@@ -146,8 +146,12 @@ pub fn check_envelope(stdout: &str) -> Value {
     json
 }
 
-/// Stdout of `hook pre-tool`: the harness's decision, one object on one line.
+/// Stdout of `hook pre-tool`: the harness's decision, one object on one line, or nothing when it gives none, which
+/// reads as `null`.
 pub fn check_decision(stdout: &str) -> Value {
+    if stdout.is_empty() {
+        return Value::Null;
+    }
     let line = stdout.strip_suffix('\n').unwrap_or_else(|| panic!("stdout ends in a newline: {stdout:?}"));
     let json: Value = serde_json::from_str(line).unwrap_or_else(|err| panic!("one JSON object ({err}): {stdout}"));
     validate("hook.pre-tool", &json, stdout);

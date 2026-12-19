@@ -63,6 +63,7 @@ const COMMANDS: &[Command] = &[
     Command::new(&["reports-bug"], "", |c| c, reports_bug),
     Command::new(&["warns"], "", |c| c, warns),
     Command { from_retired: true, ..Command::new(&["reads"], "", |c| c, warns) },
+    Command { from_retired: true, hook: Some(Hook::PreTool), ..Command::new(&["pre-tool-panics"], "", |c| c, panics) },
 ];
 
 /// Locates every directory in one copy, as an older folder of it when `retired`; `--copy` reaches its live folder.
@@ -233,23 +234,34 @@ fn real(locate: Box<dyn Locate>, line: &[&str]) -> Printed {
     run(&commands::registry(), &line.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>(), &env)
 }
 
+type MakeLocate = fn() -> Box<dyn Locate>;
+
 #[test]
-fn a_hook_never_fails_the_tool_call_pre_tool_denies_and_the_rest_warn() {
+fn a_hook_never_fails_the_tool_call_pre_tool_denies_only_a_retired_folder_and_the_rest_warn() {
     let hooks: Vec<_> = commands::registry().into_iter().filter(|command| command.hook.is_some()).collect();
     assert_eq!(hooks.len(), 5);
-    let locates: [fn() -> Box<dyn Locate>; 3] =
-        [|| Box::new(OneCopy { retired: true }), || Box::new(OneCopy { retired: false }), || Box::new(NoStore)];
+    let locates: [(&str, MakeLocate); 3] = [
+        ("retired", || Box::new(OneCopy { retired: true })),
+        ("live", || Box::new(OneCopy { retired: false })),
+        ("no store", || Box::new(NoStore)),
+    ];
     for command in hooks {
-        for locate in locates {
+        for (place, locate) in locates {
             for extra in [&["--json"][..], &["--json", "-C"], &[]] {
                 let line = [command.path, extra].concat();
                 let printed = real(locate(), &line);
-                assert_eq!(printed.code, 0, "{line:?}: {printed:?}");
-                if command.hook == Some(Hook::PreTool) {
+                assert_eq!(printed.code, 0, "{place} {line:?}: {printed:?}");
+                let parsed = !extra.contains(&"-C");
+                if command.hook == Some(Hook::PreTool) && place == "retired" && parsed {
                     let decision = common::check_decision(&printed.stdout);
-                    let output = &decision["hookSpecificOutput"];
-                    assert_eq!(output["permissionDecision"], "deny", "{line:?}");
-                    assert!(output["permissionDecisionReason"].as_str().is_some_and(|r| r.contains("could not check")));
+                    let reason = decision["hookSpecificOutput"]["permissionDecisionReason"].as_str().expect("reason");
+                    assert!(reason.contains("cd '/copies/task' && "), "{reason}");
+                } else if command.hook == Some(Hook::PreTool) {
+                    assert_eq!(
+                        printed.stdout, "",
+                        "no decision leaves the call to the person's own rules: {place} {line:?}"
+                    );
+                    assert!(printed.stderr.contains("could not decide"), "{place} {line:?}: {}", printed.stderr);
                 } else if extra.contains(&"--json") {
                     let json = check_envelope(&printed.stdout);
                     assert_eq!(json["ok"], true, "{line:?}");
@@ -263,13 +275,24 @@ fn a_hook_never_fails_the_tool_call_pre_tool_denies_and_the_rest_warn() {
 }
 
 #[test]
+fn a_pre_tool_hook_that_hits_a_bug_gives_no_decision_and_keeps_the_report() {
+    for line in [&["pre-tool-panics"][..], &["pre-tool-panics", "--json"]] {
+        let ran = run_with(OneCopy { retired: false }, line);
+        assert_eq!((ran.printed.code, ran.printed.stdout.as_str()), (0, ""), "{line:?}");
+        let reports = std::fs::read_dir(ran.reports.path()).expect("reports").count();
+        assert_eq!(reports, 1, "{line:?}");
+        assert!(ran.printed.stderr.contains("report: "), "{}", ran.printed.stderr);
+    }
+}
+
+#[test]
 fn from_a_retired_folder_exactly_status_save_and_the_hooks_run() {
     let mut ran = Vec::new();
     for command in commands::registry() {
         let printed = real(Box::new(OneCopy { retired: true }), &[command.path, &["--json"]].concat());
         if command.hook == Some(Hook::PreTool) {
             let decision = common::check_decision(&printed.stdout);
-            assert!(!decision.to_string().contains("cwd-retired"), "{decision}");
+            assert_eq!(decision["hookSpecificOutput"]["permissionDecision"], "deny");
             ran.push(command.name());
             continue;
         }

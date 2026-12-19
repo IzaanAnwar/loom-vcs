@@ -59,10 +59,7 @@ pub fn run(commands: &[&Command], argv: &[String], env: &Env) -> Printed {
     let (words, json) = globals::strip(argv);
     let (ran, panic) = match bug::catch(|| execute(commands, argv, &words, env)) {
         Ok(ran) => (ran, None),
-        Err(panic) => {
-            let failure = Failure::new(Rule::Bug, "loom-vcs hit a bug");
-            (Ran { result: Err(failure), facts: Facts::default(), globals: None }, Some(panic))
-        }
+        Err(panic) => (Ran::unparsed(Err(Failure::new(Rule::Bug, "loom-vcs hit a bug"))), Some(panic)),
     };
     let report = match &ran.result {
         Err(failure) if failure.rule == Rule::Bug => {
@@ -73,9 +70,19 @@ pub fn run(commands: &[&Command], argv: &[String], env: &Env) -> Printed {
         }
         _ => None,
     };
+    respond(commands, &words, ran, report, json)
+}
+
+/// What to print for a run: a hook's answer when a hook failed, else the reply.
+fn respond(commands: &[&Command], words: &[String], ran: Ran, report: Option<PathBuf>, json: bool) -> Printed {
     let quiet = ran.globals.as_ref().is_some_and(|g| g.quiet);
-    let result = match (named(commands, &words).and_then(|command| command.hook), ran.result) {
-        (Some(Hook::PreTool), Err(failure)) => return hook_mode::deny(&failure, report.as_deref()),
+    let result = match (named(commands, words).and_then(|command| command.hook), ran.result) {
+        (Some(Hook::PreTool), Err(failure)) => {
+            return match ran.retired {
+                Some(retired) => hook_mode::deny(retired.copy.as_deref()),
+                None => hook_mode::no_decision(&failure, report.as_deref()),
+            };
+        }
         (Some(Hook::Event), Err(failure)) => Ok(hook_mode::warned(failure, report.as_deref())),
         (_, result) => result,
     };
@@ -87,27 +94,44 @@ struct Ran {
     facts: Facts,
     /// `None` when the command line did not parse.
     globals: Option<Globals>,
+    /// Set when the run was in a folder an update retired, or in a current directory that no longer exists.
+    retired: Option<Retired>,
+}
+
+struct Retired {
+    /// The copy's live folder, when the retired folder is still there to say which copy it was.
+    copy: Option<PathBuf>,
+}
+
+impl Ran {
+    fn unparsed(result: Result<Outcome, Failure>) -> Self {
+        Self { result, facts: Facts::default(), globals: None, retired: None }
+    }
 }
 
 fn execute(commands: &[&Command], argv: &[String], words: &[String], env: &Env) -> Ran {
-    let unparsed = |result| Ran { result, facts: Facts::default(), globals: None };
     if let Some(failure) = git_map::dropped(words) {
-        return unparsed(Err(failure));
+        return Ran::unparsed(Err(failure));
     }
     let matches = match parse(commands, argv) {
         Ok(Parsed::Command(matches)) => matches,
-        Ok(Parsed::Help(help)) => return unparsed(Ok(answer("help", help))),
-        Ok(Parsed::Version(version)) => return unparsed(Ok(answer("version", version))),
-        Err(failure) => return unparsed(Err(failure)),
+        Ok(Parsed::Help(help)) => return Ran::unparsed(Ok(answer("help", help))),
+        Ok(Parsed::Version(version)) => return Ran::unparsed(Ok(answer("version", version))),
+        Err(failure) => return Ran::unparsed(Err(failure)),
     };
     let globals = Globals::from_matches(&matches);
     let (command, args) = matched(commands, &matches);
     let ctx = match owner_gate(command, words).map_or_else(|| context(command, &globals, env), Err) {
         Ok(ctx) => ctx,
-        Err(failure) => return Ran { result: Err(failure), facts: Facts::default(), globals: Some(globals) },
+        Err(failure) => {
+            let retired = (failure.rule == Rule::CwdRetired).then_some(Retired { copy: None });
+            return Ran { result: Err(failure), facts: Facts::default(), globals: Some(globals), retired };
+        }
     };
+    let retired =
+        ctx.located.as_ref().filter(|l| l.retired.is_some()).map(|l| Retired { copy: Some(l.folder.clone()) });
     let result = retired_gate(command, &ctx).map_or_else(|| (command.run)(&ctx, args), Err);
-    Ran { result, facts: Facts::collect(&ctx), globals: Some(globals) }
+    Ran { result, facts: Facts::collect(&ctx), globals: Some(globals), retired }
 }
 
 /// The command a `loom-vcs` line names, if this build would run it: the line parses, names no dropped git form, and
