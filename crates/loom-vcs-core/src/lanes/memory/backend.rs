@@ -378,7 +378,6 @@ fn as_written(trees: &dyn Trees, base: &TreeId, path: &str, bytes: &Option<FileB
     Ok(Some(File { kind, bytes: bytes.clone() }))
 }
 
-/// A file's identity in a memory capture: its path and its stamp.
 /// A written file's key in a capture set. A memory file has one name for its life, so its path is its identity, and
 /// its stamp, which every write changes, is its ctime.
 fn path_key(path: &str) -> Box<[u8]> {
