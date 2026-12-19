@@ -8,6 +8,7 @@ pub mod github;
 
 use std::fmt;
 
+use crate::lanes::ids::CommitId;
 use crate::rule::{Failure, closed_list};
 
 closed_list! {
@@ -56,9 +57,9 @@ pub enum PrState {
     Open,
     /// Closed without merging.
     Closed,
-    /// Merged; the host's merge, squash or rebase result is this commit, as hex.
+    /// Merged; the host's merge, squash or rebase result is this commit.
     Merged {
-        commit: String,
+        commit: CommitId,
     },
 }
 
@@ -69,10 +70,15 @@ pub struct PullRequest {
     pub body: String,
     /// The branch it proposes.
     pub head: String,
+    /// The commit the head branch was at, as the host last saw it: whether what merged was what this store sent, or a
+    /// teammate's later push.
+    pub head_commit: CommitId,
     /// The branch it would merge into.
     pub base: String,
     pub draft: bool,
     pub state: PrState,
+    /// Where a person opens it.
+    pub url: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
