@@ -47,8 +47,18 @@ pub struct Command {
     pub owner_only: OwnerOnly,
     /// Runs from a folder an update retired. Every other command refuses there and names the copy.
     pub from_retired: bool,
-    /// Reads its input from stdin, as a hook reads the harness's JSON. No other command ever reads stdin.
-    pub reads_stdin: bool,
+    /// Set for the commands a harness calls around each tool call. Only they read stdin, the harness's JSON.
+    pub hook: Option<Hook>,
+}
+
+/// How a harness hook answers. A hook never fails the tool call: a harness reads a non-zero exit as "block the call"
+/// or "ignore the hook", so whatever stops a hook (a bad line, a store it cannot find, a bug) still exits 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hook {
+    /// Before a tool call. One that cannot decide denies the call with the reason, never allows it silently.
+    PreTool,
+    /// Any other point in a session. One that cannot run exits 0 with a `hook-failed` warning.
+    Event,
 }
 
 /// When a command needs the owner present at this machine.
@@ -67,7 +77,7 @@ impl Command {
         args: fn(clap::Command) -> clap::Command,
         run: fn(&Context, &ArgMatches) -> Result<Outcome, Failure>,
     ) -> Self {
-        Self { path, about, args, run, owner_only: OwnerOnly::Never, from_retired: false, reads_stdin: false }
+        Self { path, about, args, run, owner_only: OwnerOnly::Never, from_retired: false, hook: None }
     }
 
     /// A command whose work is not built yet: it takes any arguments and refuses, so the tree, the git map and every

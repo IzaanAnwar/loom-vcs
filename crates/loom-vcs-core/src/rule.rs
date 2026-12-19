@@ -145,6 +145,8 @@ closed_list! {
         BuiltOnOurs = "built-on-ours",
         /// The store was busy past the hook's budget; the save runs at the next chance.
         SaveDeferred = "save-deferred",
+        /// A hook could not run; it exited 0 so the tool call goes on, and the message says why.
+        HookFailed = "hook-failed",
     }
 }
 

@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use clap::{Arg, ArgMatches};
 use common::{NOW, check_envelope};
-use loom_vcs::commands::{Command, Context, Outcome};
+use loom_vcs::commands::{self, Command, Context, Hook, Outcome};
 use loom_vcs::{Env, Printed, run};
 use loom_vcs_core::host::HostKind;
 use loom_vcs_core::lanes::ids::GenId;
@@ -204,4 +204,47 @@ fn warnings_and_next_steps_reach_both_a_script_and_a_person() {
 #[should_panic(expected = "nor a host's login setup")]
 fn a_next_step_outside_the_closed_list_fails_the_suite() {
     common::check_next(&["gh".to_owned(), "auth".to_owned(), "login".to_owned()]);
+}
+
+/// Finds no store: every command that needs one fails before it runs.
+struct NoStore;
+
+impl Locate for NoStore {
+    fn locate(&self, _: &Path, _: Option<&str>) -> Result<Option<Located>, Failure> {
+        Err(Failure::new(Rule::Usage, "no store here"))
+    }
+}
+
+fn real(locate: Box<dyn Locate>, line: &[&str]) -> Printed {
+    let env = Env { locate, reports: None, now: fixed_now };
+    run(&commands::registry(), &line.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>(), &env)
+}
+
+#[test]
+fn a_hook_never_fails_the_tool_call_pre_tool_denies_and_the_rest_warn() {
+    let hooks: Vec<_> = commands::registry().into_iter().filter(|command| command.hook.is_some()).collect();
+    assert_eq!(hooks.len(), 5);
+    let locates: [fn() -> Box<dyn Locate>; 3] =
+        [|| Box::new(OneCopy { retired: true }), || Box::new(OneCopy { retired: false }), || Box::new(NoStore)];
+    for command in hooks {
+        for locate in locates {
+            for extra in [&["--json"][..], &["--json", "-C"], &[]] {
+                let line = [command.path, extra].concat();
+                let printed = real(locate(), &line);
+                assert_eq!(printed.code, 0, "{line:?}: {printed:?}");
+                if command.hook == Some(Hook::PreTool) {
+                    let decision = common::check_decision(&printed.stdout);
+                    let output = &decision["hookSpecificOutput"];
+                    assert_eq!(output["permissionDecision"], "deny", "{line:?}");
+                    assert!(output["permissionDecisionReason"].as_str().is_some_and(|r| r.contains("could not check")));
+                } else if extra.contains(&"--json") {
+                    let json = check_envelope(&printed.stdout);
+                    assert_eq!(json["ok"], true, "{line:?}");
+                    assert_eq!(json["warnings"][0]["warning"], "hook-failed", "{line:?}");
+                } else {
+                    assert!(printed.stderr.contains("[hook-failed]"), "{line:?}: {}", printed.stderr);
+                }
+            }
+        }
+    }
 }

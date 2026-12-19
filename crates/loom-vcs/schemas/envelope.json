@@ -242,7 +242,8 @@
               "landed",
               "skipped-abandoned",
               "built-on-ours",
-              "save-deferred"
+              "save-deferred",
+              "hook-failed"
             ]
           },
           "message": {

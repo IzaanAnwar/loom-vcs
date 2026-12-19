@@ -64,7 +64,8 @@ The tests check every `next` any test prints. A process that must be restarted i
 `stale` is produced only once stores sync between devices. `store-fs`: the store's filesystem cannot hold its lock, so
 writes are refused.
 
-**Warnings** (exit 0): `kept-has-saves`, `landed`, `skipped-abandoned`, `built-on-ours`, `save-deferred`.
+**Warnings** (exit 0): `kept-has-saves`, `landed`, `skipped-abandoned`, `built-on-ours`, `save-deferred`,
+`hook-failed`.
 
 **Branch states** (`stack[].state`): `unpublished`, `published`, `shared`, `replaced`, `orphaned`, `closed`, `landed`.
 
@@ -80,6 +81,11 @@ writes are refused.
 - **From a folder an update retired**, only `status` and `save` run; the rest refuse with exit 4 `cwd-retired` and
   `next: ["cd", <copy>]`. The rule applies to where `-C` or `--copy` resolves: `-C` into a retired folder is still
   there, and `--copy` naming the copy reaches its live folder.
+- **Hooks never fail the tool call.** A harness reads a hook's non-zero exit as "block the call" or "ignore the hook",
+  so every `hook` command run around a tool call exits 0, and runs from a retired folder too. When `hook pre-tool`
+  cannot decide, its stdout is the harness's decision denying the call, with the reason and how to run it again;
+  never an allow, which would approve the call past the person's own permission rules. The other hooks answer with a
+  `hook-failed` warning.
 - **`resolve --confirm <path>`** accepts marker-like lines left in a resolved file as content. Until then `publish`
   refuses with exit 3 `markers-left`, whose `next` is that command.
 - **Provenance is attribution, never authorization.** Who made a change is recorded from the session's binding;

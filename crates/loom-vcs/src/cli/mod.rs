@@ -4,6 +4,7 @@
 mod bug;
 mod clock;
 mod globals;
+mod hook_mode;
 mod output;
 
 pub use self::globals::Globals;
@@ -20,7 +21,7 @@ use loom_vcs_core::rule::{Failure, Next, Rule};
 use serde_json::Value;
 
 use self::output::Reply;
-use crate::commands::{Command, Context, Outcome, OwnerOnly, find, git_map, named};
+use crate::commands::{Command, Context, Hook, Outcome, OwnerOnly, find, git_map, named};
 use crate::facts::{self, Facts};
 
 /// What a run needs from the process around it.
@@ -72,7 +73,12 @@ pub fn run(commands: &[&Command], argv: &[String], env: &Env) -> Printed {
         _ => None,
     };
     let quiet = ran.globals.as_ref().is_some_and(|g| g.quiet);
-    Reply { result: ran.result, facts: ran.facts, report }.print(json, quiet)
+    let result = match (named(commands, &words).and_then(|command| command.hook), ran.result) {
+        (Some(Hook::PreTool), Err(failure)) => return hook_mode::deny(&failure, report.as_deref()),
+        (Some(Hook::Event), Err(failure)) => Ok(hook_mode::warned(failure, report.as_deref())),
+        (_, result) => result,
+    };
+    Reply { result, facts: ran.facts, report }.print(json, quiet)
 }
 
 struct Ran {

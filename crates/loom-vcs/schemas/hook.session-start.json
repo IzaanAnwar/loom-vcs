@@ -2,6 +2,8 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "hook.session-start.json",
   "title": "data of hook session-start",
-  "$comment": "Not built yet: the command always refuses, so no data is valid.",
-  "not": {}
+  "$comment": "Not built yet: a hook that cannot run answers with no data and a hook-failed warning.",
+  "type": "object",
+  "properties": {},
+  "additionalProperties": false
 }

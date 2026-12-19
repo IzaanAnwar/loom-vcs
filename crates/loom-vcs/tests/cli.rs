@@ -87,7 +87,7 @@ fn no_command_waits_on_a_terminal_that_is_not_there() {
             .spawn()
             .expect("starts");
         let mut stdin = child.stdin.take().expect("stdin");
-        let held_open = if command.reads_stdin {
+        let held_open = if command.hook.is_some() {
             stdin.write_all(b"{}").expect("input");
             None
         } else {

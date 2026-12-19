@@ -10,7 +10,7 @@ use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use loom_vcs::commands::{self, Command as LoomCommand};
+use loom_vcs::commands::{self, Command as LoomCommand, Hook};
 use loom_vcs_core::host::HostKind;
 use loom_vcs_fakehub::FakeGitHub;
 use serde_json::Value;
@@ -79,7 +79,10 @@ impl Harness {
         let output = self.command(dir, &[args, &["--json"]].concat()).stdin(Stdio::null()).output().expect("runs");
         let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
         let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
-        let json = check_json(args, &stdout);
+        let json = match named(args).and_then(|command| command.hook) {
+            Some(Hook::PreTool) => check_decision(&stdout),
+            _ => check_json(args, &stdout),
+        };
         Reply { code: output.status.code().expect("exited"), json, stderr }
     }
 
@@ -140,6 +143,14 @@ pub fn check_envelope(stdout: &str) -> Value {
             check_next(&serde_json::from_value::<Vec<String>>(argv.clone()).expect("an argument vector"));
         }
     }
+    json
+}
+
+/// Stdout of `hook pre-tool`: the harness's decision, one object on one line.
+pub fn check_decision(stdout: &str) -> Value {
+    let line = stdout.strip_suffix('\n').unwrap_or_else(|| panic!("stdout ends in a newline: {stdout:?}"));
+    let json: Value = serde_json::from_str(line).unwrap_or_else(|err| panic!("one JSON object ({err}): {stdout}"));
+    validate("hook.pre-tool", &json, stdout);
     json
 }
 

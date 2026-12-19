@@ -1,7 +1,36 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "hook.pre-tool.json",
-  "title": "data of hook pre-tool",
-  "$comment": "Not built yet: the command always refuses, so no data is valid.",
-  "not": {}
+  "title": "stdout of hook pre-tool: the harness's decision on the tool call, never loom-vcs's envelope",
+  "type": "object",
+  "required": [
+    "hookSpecificOutput"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "hookSpecificOutput": {
+      "type": "object",
+      "required": [
+        "hookEventName",
+        "permissionDecision",
+        "permissionDecisionReason"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "hookEventName": {
+          "const": "PreToolUse"
+        },
+        "permissionDecision": {
+          "enum": [
+            "deny"
+          ],
+          "description": "Never allow: that would approve the call past the person's own permission rules"
+        },
+        "permissionDecisionReason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
 }
