@@ -76,7 +76,7 @@ pub fn tree_under(root: &Path) -> Tree {
 }
 
 /// What the journal shows as durable: content by key, and each directory's entries, by the directory's own key, when
-/// it was last flushed.
+/// it was last flushed and fenced.
 #[derive(Default)]
 struct Durable {
     contents: HashSet<String>,
@@ -97,8 +97,12 @@ fn durable(journal: &Path, root: &Path) -> Durable {
                 let entry = |e: String| e.rsplit_once('=').map(|(name, key)| (name.to_string(), key.to_string()));
                 entries.entry(disk).or_default().push((dir, fields.filter_map(entry).collect()));
             }
-            // Content that reaches the disk before anything later is there wherever a later name is.
-            "order" => out.contents.extend(contents.entry(disk).or_default().drain(..)),
+            // What reaches the disk before anything later, content and directory entries alike, is there wherever
+            // anything later is.
+            "order" => {
+                out.contents.extend(contents.entry(disk).or_default().drain(..));
+                out.entries.extend(entries.entry(disk).or_default().drain(..));
+            }
             "barrier" => {
                 out.contents.extend(contents.entry(disk).or_default().drain(..));
                 out.entries.extend(entries.entry(disk).or_default().drain(..));
