@@ -1,30 +1,35 @@
 //! An operation log held in memory: the reference `History` for tests and scale runs.
 //!
-//! Each operation is a snapshot of the lanes and of every change's state. Trees and lane tries share one node store,
-//! so the bytes a save costs can be measured.
+//! An operation records the lanes, every change's state and the backups kept, each as a root or a count, so a publish
+//! costs what it changes, not how many changes or operations the log holds. Trees, lane tries and change states share
+//! one node store, so what an operation costs can be measured.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use super::trees::{blob, root_of};
+use super::changes;
+use super::trees::{Costs, MemoryTrees, blob, root_of};
 use crate::lanes::history::{Carry, ChangeTree, Edit, FileBytes, Head, History, Published, PublisherLock, Trees};
 use crate::lanes::ids::{ChangeId, OpId, TreeId};
 use crate::lanes::lane_store::LaneRoot;
-use crate::lanes::trie::{self, MemoryNodes, NodeStore};
+use crate::lanes::trie::{self, NodeStore, Root};
 use crate::{Error, Result};
 
-#[derive(Clone, Default)]
+/// One operation. It is `Copy` because recording an operation must not copy anything that grows with the log.
+#[derive(Clone, Copy, Default)]
 struct Snapshot {
     lanes: LaneRoot,
-    changes: BTreeMap<ChangeId, ChangeTree>,
-    backups: Vec<TreeId>,
+    changes: Root,
+    /// How many of the log's backups had been kept by this operation.
+    backups: usize,
 }
 
 #[derive(Default)]
 pub struct MemoryHistory {
-    nodes: MemoryNodes,
+    trees: MemoryTrees,
     ops: Vec<Snapshot>,
+    /// Every backup kept, oldest first. Operations only append, so each one's backups are a prefix.
+    backups: Vec<TreeId>,
     publisher_locked: Rc<Cell<bool>>,
     /// Publishes still to lose to another writer, as if another process published first.
     interference: u32,
@@ -43,8 +48,9 @@ impl MemoryHistory {
 
     /// Another writer's operation that sets a change's tree.
     pub fn set_change(&mut self, change: &ChangeId, state: ChangeTree) {
-        let mut next = self.latest().clone();
-        next.changes.insert(change.clone(), state);
+        let mut next = *self.latest();
+        next.changes = changes::set(&mut self.trees, next.changes, change, &state)
+            .expect("a change id and a tree id each fit in one trie field");
         self.ops.push(next);
     }
 
@@ -72,12 +78,12 @@ impl MemoryHistory {
 
     /// Trees kept whole because no single commit could take them.
     pub fn backups(&self) -> &[TreeId] {
-        &self.latest().backups
+        &self.backups[..self.latest().backups]
     }
 
-    /// The node store, for building a large base tree in one pass and measuring what saves write.
-    pub fn memory_nodes(&mut self) -> &mut MemoryNodes {
-        &mut self.nodes
+    /// What the node store and trees have done so far, to bound what an operation costs.
+    pub fn costs(&self) -> Costs {
+        self.trees.costs()
     }
 
     fn latest(&self) -> &Snapshot {
@@ -88,17 +94,18 @@ impl MemoryHistory {
         OpId::new(&(self.ops.len() as u64 - 1).to_be_bytes()).expect("eight bytes")
     }
 
-    fn apply(&mut self, mut next: Snapshot, carries: Vec<Carry>) -> Result<Snapshot> {
+    /// Applies each carry to its change, or keeps the capture as a backup when the change has no single commit.
+    fn apply(&mut self, mut changes: Root, carries: Vec<Carry>) -> Result<Root> {
         for carry in carries {
-            match next.changes.get(&carry.change).cloned() {
-                Some(ChangeTree::One(head)) => {
-                    let merged = merge(&mut self.nodes, &head, &carry.base, &carry.captured)?;
-                    next.changes.insert(carry.change, ChangeTree::One(merged));
+            match changes::get(&self.trees, changes, &carry.change)? {
+                ChangeTree::One(head) => {
+                    let merged = merge(&mut self.trees, &head, &carry.base, &carry.captured)?;
+                    changes = changes::set(&mut self.trees, changes, &carry.change, &ChangeTree::One(merged))?;
                 }
-                _ => next.backups.push(carry.captured),
+                ChangeTree::Divergent | ChangeTree::Gone => self.backups.push(carry.captured),
             }
         }
-        Ok(next)
+        Ok(changes)
     }
 }
 
@@ -111,13 +118,13 @@ impl History for MemoryHistory {
         let index: [u8; 8] = at.op.as_bytes().try_into().map_err(|_| Error::NotFound(format!("{:?}", at.op)))?;
         let snapshot =
             self.ops.get(u64::from_be_bytes(index) as usize).ok_or(Error::NotFound(format!("{:?}", at.op)))?;
-        Ok(snapshot.changes.get(change).cloned().unwrap_or(ChangeTree::Gone))
+        changes::get(&self.trees, snapshot.changes, change)
     }
 
     fn publish(&mut self, base: &Head, edit: Edit) -> Result<Published> {
         if self.interference > 0 && !self.publisher_locked.get() {
             self.interference -= 1;
-            self.ops.push(self.latest().clone());
+            self.ops.push(*self.latest());
             return Ok(self.lose());
         }
         if !self.races.is_empty() && !self.publisher_locked.get() {
@@ -128,10 +135,12 @@ impl History for MemoryHistory {
             return Ok(self.lose());
         }
         self.losing = 0;
-        let mut next = Snapshot { lanes: edit.lanes, ..self.latest().clone() };
-        next.backups.extend(edit.backups);
-        let next = self.apply(next, edit.carries)?;
-        self.ops.push(next);
+        let latest = *self.latest();
+        // A publish that failed part way may have kept backups its operation never recorded.
+        self.backups.truncate(latest.backups);
+        self.backups.extend(edit.backups);
+        let changes = self.apply(latest.changes, edit.carries)?;
+        self.ops.push(Snapshot { lanes: edit.lanes, changes, backups: self.backups.len() });
         self.head().map(Published::Done)
     }
 
@@ -143,19 +152,19 @@ impl History for MemoryHistory {
     }
 
     fn trees(&self) -> &dyn Trees {
-        &self.nodes
+        &self.trees
     }
 
     fn trees_mut(&mut self) -> &mut dyn Trees {
-        &mut self.nodes
+        &mut self.trees
     }
 
     fn nodes(&self) -> &dyn NodeStore {
-        &self.nodes
+        &self.trees
     }
 
     fn nodes_mut(&mut self) -> &mut dyn NodeStore {
-        &mut self.nodes
+        &mut self.trees
     }
 }
 
@@ -171,21 +180,21 @@ impl Drop for MemoryPublisherLock {
 
 /// Applies `captured - base` onto `head`, path by path. Where both moved a path differently, both versions are kept in
 /// one file, so nothing is lost.
-fn merge(nodes: &mut MemoryNodes, head: &TreeId, base: &TreeId, captured: &TreeId) -> Result<TreeId> {
-    let changes = trie::diff(nodes, root_of(base)?, root_of(captured)?)?;
-    let file = |id: Option<Box<[u8]>>| id.map(|id| blob(nodes, &id)).transpose();
+fn merge(trees: &mut MemoryTrees, head: &TreeId, base: &TreeId, captured: &TreeId) -> Result<TreeId> {
+    let changes = trie::diff(trees, root_of(base)?, root_of(captured)?)?;
+    let file = |id: Option<Box<[u8]>>| id.map(|id| blob(trees, &id)).transpose();
     let mut edits: Vec<(String, Option<FileBytes>)> = vec![];
     for (path, before, after) in changes {
         let path = String::from_utf8(path.into_vec()).map_err(|_| Error::Refused("a path is not UTF-8".into()))?;
         let (before, after) = (file(before)?, file(after)?);
-        let ours = nodes.file(head, &path)?;
+        let ours = trees.file(head, &path)?;
         if ours == before {
             edits.push((path, after));
         } else if ours != after {
             edits.push((path, Some(both(ours.as_deref(), after.as_deref()))));
         }
     }
-    nodes.edit(head, &edits)
+    trees.edit(head, &edits)
 }
 
 fn both(head: Option<&[u8]>, captured: Option<&[u8]>) -> FileBytes {

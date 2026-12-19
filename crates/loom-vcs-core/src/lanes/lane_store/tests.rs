@@ -134,3 +134,20 @@ fn a_lane_save_costs_the_same_however_many_lanes_and_retired_generations_exist()
     assert!(large <= 2 * small, "100 lanes: {small} bytes; 10,000 lanes and 1,000 retired: {large} bytes");
     assert!(large <= 4_096, "a save wrote {large} bytes");
 }
+
+/// Deduplication makes a rewritten node cost no bytes, so this counts writes: a save of a lane that already holds its
+/// name must write only the nodes its new record needs.
+#[test]
+fn saving_a_lane_that_holds_its_name_rewrites_nothing() {
+    let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+    for id in 0..100 {
+        root.put_lane(&mut nodes, &lane(id, &format!("copy-{id}"), LaneState::Active)).unwrap();
+    }
+    let (writes, stored) = (nodes.writes(), nodes.len());
+    let mut saved = lane(50, "copy-50", LaneState::Active);
+    saved.change = ChangeId::new(&[9; 16]).unwrap();
+    root.put_lane(&mut nodes, &saved).unwrap();
+    let rewritten = nodes.writes() - writes - (nodes.len() - stored) as u64;
+    assert_eq!(rewritten, 0, "the save wrote {rewritten} nodes that were already stored");
+    assert_eq!(root.copy_named(&nodes, &saved.name_key).unwrap(), Some(CopyId(50)));
+}

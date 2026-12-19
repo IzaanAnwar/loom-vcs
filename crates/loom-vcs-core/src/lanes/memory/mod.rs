@@ -2,6 +2,7 @@
 //! swapping entries between places. Engine tests and scale runs use them; crash cases are the model checker's.
 
 mod backend;
+mod changes;
 mod handle;
 mod history;
 mod trees;
@@ -9,5 +10,5 @@ mod world;
 
 pub use self::handle::{MemoryBackend, Outside};
 pub use self::history::MemoryHistory;
-pub use self::trees::tree_from;
+pub use self::trees::{Costs, tree_from};
 pub use self::world::During;
