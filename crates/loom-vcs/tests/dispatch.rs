@@ -65,18 +65,18 @@ const COMMANDS: &[Command] = &[
     Command { from_retired: true, ..Command::new(&["reads"], "", |c| c, warns) },
 ];
 
-/// Locates every directory in one copy, as an older folder of it when `retired`.
+/// Locates every directory in one copy, as an older folder of it when `retired`; `--copy` reaches its live folder.
 struct OneCopy {
     retired: bool,
 }
 
 impl Locate for OneCopy {
-    fn locate(&self, _: &Path, _: Option<&str>) -> Result<Option<Located>, Failure> {
+    fn locate(&self, _: &Path, copy: Option<&str>) -> Result<Option<Located>, Failure> {
         Ok(Some(Located {
             store: PathBuf::from("/store"),
             copy: "task".into(),
             folder: PathBuf::from("/copies/task"),
-            retired: self.retired.then_some(GenId(3)),
+            retired: (self.retired && copy.is_none()).then_some(GenId(3)),
         }))
     }
 }
@@ -166,15 +166,17 @@ fn a_command_that_reports_a_bug_gets_a_report_too() {
 }
 
 #[test]
-fn from_a_retired_folder_only_commands_that_read_it_run_unless_told_where_the_copy_is() {
+fn from_a_retired_folder_only_commands_that_read_it_run_and_dash_c_there_is_still_there() {
     let retired = |line: &[&str]| {
         let ran = run_with(OneCopy { retired: true }, &[line, &["--json"]].concat());
         (ran.printed.code, check_envelope(&ran.printed.stdout))
     };
-    let (code, json) = retired(&["warns"]);
-    assert_eq!((code, &json["error"]["rule"]), (4, &Value::from("cwd-retired")));
-    assert_eq!(json["error"]["next"], serde_json::json!([["cd", "/copies/task"]]));
-    for line in [&["reads"][..], &["warns", "-C", "/copies/task"], &["warns", "--copy", "task"]] {
+    for line in [&["warns"][..], &["warns", "-C", "."], &["warns", "-C", "/copies/task.retired-3"]] {
+        let (code, json) = retired(line);
+        assert_eq!((code, &json["error"]["rule"]), (4, &Value::from("cwd-retired")), "{line:?}");
+        assert_eq!(json["error"]["next"], serde_json::json!([["cd", "/copies/task"]]));
+    }
+    for line in [&["reads"][..], &["warns", "--copy", "task"]] {
         assert_eq!(retired(line).0, 0, "{line:?}");
     }
 }

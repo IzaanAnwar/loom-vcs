@@ -206,10 +206,11 @@ fn context(command: &Command, globals: &Globals, env: &Env) -> Result<Context, F
 }
 
 /// A folder an update retired holds the copy's old files. Running there would act on what the person no longer
-/// sees, so only commands that read or capture it run, or any command told where the copy is.
+/// sees, so only commands that read or capture it run. The rule applies to where `-C` or `--copy` resolved, so a
+/// wrapper that always passes `-C "$PWD"` keeps it, and `--copy` naming the copy reaches its live folder.
 fn retired_gate(command: &Command, ctx: &Context) -> Option<Failure> {
     let located = ctx.located.as_ref().filter(|located| located.retired.is_some())?;
-    if command.from_retired || ctx.globals.dir.is_some() || ctx.globals.copy.is_some() {
+    if command.from_retired {
         return None;
     }
     let message =

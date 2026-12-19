@@ -77,8 +77,9 @@ writes are refused.
 - **Owner-only commands** (`gc`, `undo --any-actor`, `abandon --force`) need the owner present at the machine, through
   the operating system's presence check. No flag skips it. Where no check is available they refuse with exit 4
   `not-owner` and `needs_owner: true`.
-- **From a folder an update retired**, only `status` and `save` run, or any command given `-C` or `--copy`; the rest
-  refuse with exit 4 `cwd-retired` and `next: ["cd", <copy>]`.
+- **From a folder an update retired**, only `status` and `save` run; the rest refuse with exit 4 `cwd-retired` and
+  `next: ["cd", <copy>]`. The rule applies to where `-C` or `--copy` resolves: `-C` into a retired folder is still
+  there, and `--copy` naming the copy reaches its live folder.
 - **`resolve --confirm <path>`** accepts marker-like lines left in a resolved file as content. Until then `publish`
   refuses with exit 3 `markers-left`, whose `next` is that command.
 - **Provenance is attribution, never authorization.** Who made a change is recorded from the session's binding;
