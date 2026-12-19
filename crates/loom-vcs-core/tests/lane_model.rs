@@ -48,10 +48,12 @@ fn check(model: PublishModel) -> impl Checker<PublishModel> {
 
 /// A path to `property`'s discovery in `model`: the search stops at the first, so a property a removed guard breaks
 /// early costs that much, not the whole state space.
+/// The path the checker finds first to `property`. One thread, so the path is the same on every run: a replay expects
+/// the engine to part from it at a named step.
 fn path_to(model: PublishModel, property: &'static str) -> Path<World, Action> {
     let found = measured(&format!("{model:?} until {property:?}"), || {
         let until = HasDiscoveries::AnyOf(BTreeSet::from([property]));
-        model.checker().finish_when(until).threads(2).spawn_bfs().join()
+        model.checker().finish_when(until).spawn_bfs().join()
     });
     found.discovery(property).unwrap_or_else(|| panic!("{property:?} not reached in {model:?}"))
 }
@@ -211,21 +213,20 @@ fn prune(scenario: PruneScenario, weakening: PruneWeakening) -> impl Checker<Pru
     measured(&format!("{model:?}"), || model.checker().threads(2).spawn_bfs().join())
 }
 
-fn prune_until(
-    scenario: PruneScenario,
-    weakening: PruneWeakening,
-    replay: bool,
-    property: &'static str,
-) -> impl Checker<PruneModel> {
-    let model = PruneModel { scenario, weakening, replay };
+fn prune_until(scenario: PruneScenario, weakening: PruneWeakening, property: &'static str) -> impl Checker<PruneModel> {
+    let model = PruneModel { scenario, weakening, replay: false };
     measured(&format!("{model:?} until {property:?}"), || {
         let until = HasDiscoveries::AnyOf(BTreeSet::from([property]));
         model.checker().finish_when(until).threads(2).spawn_bfs().join()
     })
 }
 
+/// As `path_to`: one thread, so the path is the same on every run.
 fn prune_path_to(model: PruneModel, property: &'static str) -> Vec<(prune::State, Option<prune::Action>)> {
-    let found = prune_until(model.scenario, model.weakening, model.replay, property);
+    let found = measured(&format!("{model:?} until {property:?}"), || {
+        let until = HasDiscoveries::AnyOf(BTreeSet::from([property]));
+        model.checker().finish_when(until).spawn_bfs().join()
+    });
     let path = found.discovery(property).unwrap_or_else(|| panic!("{property:?} not reached in {model:?}"));
     path.into_vec()
 }
@@ -258,7 +259,7 @@ fn each_prune_guard_removed_gives_a_counterexample() {
         (PruneWeakening::NoCommitCheck, Writes, "no capture undone"),
     ];
     for (weakening, scenario, property) in cases {
-        let checker = prune_until(scenario, weakening, false, property);
+        let checker = prune_until(scenario, weakening, property);
         assert!(checker.discovery(property).is_some(), "{weakening:?} in {scenario:?} kept {property:?}");
     }
 }
@@ -301,8 +302,8 @@ fn the_engine_parts_from_a_prune_counterexample_where_the_guard_acts() {
     use PruneScenario::{Names, Writes};
     let cases = [
         (PruneWeakening::NoCommitCheck, Writes, "no capture undone", PruneStep::Commit, "step"),
-        (PruneWeakening::NoReadCheck, Writes, "nothing lost", PruneStep::Commit, "change"),
-        (PruneWeakening::NoCtimeCheck, Writes, "nothing lost", PruneStep::Remove, "files"),
+        (PruneWeakening::NoReadCheck, Writes, "nothing lost", PruneStep::Commit, "backups"),
+        (PruneWeakening::NoCtimeCheck, Writes, "nothing lost", PruneStep::Remove, "step"),
         (PruneWeakening::NoCaptureSet, Names, "nothing lost", PruneStep::Remove, "step"),
         (PruneWeakening::NoMoveCheck, Names, "foreign put back", PruneStep::Move, "step"),
         (PruneWeakening::NoMoveBack, Names, "foreign put back", PruneStep::Move, "foreign"),
