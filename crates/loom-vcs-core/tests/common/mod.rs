@@ -8,6 +8,7 @@ pub mod power;
 use std::path::{Path, PathBuf};
 
 use loom_vcs_core::engine::{BackendKind, Identity, Provenance, Repo, StoreOptions};
+use loom_vcs_core::network::Network;
 
 pub const TIME: &str = "2026-01-02T03:04:05Z";
 
@@ -18,6 +19,7 @@ pub fn opts(seed: u64) -> StoreOptions {
         id_seed: Some(seed),
         keep: Default::default(),
         signer: None,
+        network: Network::isolated(),
     }
 }
 

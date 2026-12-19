@@ -1,4 +1,5 @@
-//! Test fixtures shared by the loom-vcs crates: scratch git repos and local bare remotes.
+//! Test fixtures shared by the loom-vcs crates: scratch git repos, local bare remotes, and git hosts on 127.0.0.1
+//! reached over HTTP and SSH.
 //!
 //! Every git command here runs with system and global configuration ignored and fixed dates, so fixtures are the
 //! same on every machine and never touch the person's own configuration or repositories.
@@ -7,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub mod git;
+pub mod http;
+#[cfg(unix)]
+pub mod ssh;
 
 /// A scratch directory removed at the end of the test.
 pub fn scratch() -> tempfile::TempDir {
