@@ -2,7 +2,7 @@
 
 use loom_vcs_core::lanes::decide::Obstruction;
 use loom_vcs_core::lanes::engine::{Op, Step};
-use loom_vcs_core::lanes::history::ChangeTree;
+use loom_vcs_core::lanes::history::{ChangeTree, History};
 use loom_vcs_core::lanes::ids::GenId;
 
 use super::fixture::{Store, run_to};
@@ -63,8 +63,10 @@ fn slots_taken_by_another_process_leave_the_copy_as_it_was() {
         run.finish().unwrap()
     };
     assert_eq!(report.obstruction, Some(Obstruction::SlotTaken), "{report:?}");
+    assert!(report.foreign.len() >= 3, "the occupants are reported by the operation that met them: {report:?}");
     assert_eq!(store.read(copy, "a.txt").as_deref(), Some("1"));
     assert!(store.lane(copy).pending.is_none());
-    let report = store.lanes().update(copy).unwrap();
-    assert!(report.foreign.len() >= 3, "the occupants are reported: {report:?}");
+    let trees = store.history.trees();
+    let backed_up = store.history.backups().iter().filter(|t| trees.file(t, "theirs.txt").unwrap().is_some()).count();
+    assert!(backed_up >= 3, "and backed up: {backed_up}");
 }

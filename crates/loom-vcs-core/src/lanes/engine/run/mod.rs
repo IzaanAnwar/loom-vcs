@@ -153,19 +153,24 @@ impl<'a> Run<'a> {
         Some(Step::Cleanup)
     }
 
+    /// Sweeps the copy's area and reports what it found that loom did not make.
+    fn sweep(&mut self) -> Result<()> {
+        for entry in area::sweep(self.history, self.backend, self.copy)?.foreign {
+            self.report_foreign(entry);
+        }
+        Ok(())
+    }
+
     fn report_foreign(&mut self, binding: crate::lanes::lane::Binding) {
         if !self.report.foreign.contains(&binding) {
             self.report.foreign.push(binding);
         }
     }
 
-    /// Removes loom's own unpublished builds; keeps, captures and records anything loom did not make.
+    /// Records loom's own unpublished builds as abandoned; keeps, captures and records anything loom did not make.
     fn cleanup(&mut self) -> Result<Option<Step>> {
-        let lane = self.lane()?;
-        for entry in area::sweep(self.history, self.backend, &lane)?.foreign {
-            self.report_foreign(entry);
-        }
-        self.recovering = lane.pending.is_some();
+        self.sweep()?;
+        self.recovering = self.lane()?.pending.is_some();
         Ok(Some(if self.recovering { Step::Recover } else { Step::Ready }))
     }
 

@@ -4,7 +4,7 @@
 //! reported on every sweep and never touched. Every path is judged by identity, never by its name alone.
 
 use super::run::abandoned;
-use super::transact;
+use super::{lane_at, transact};
 use crate::Result;
 use crate::lanes::backend::{AreaItem, CopyBackend};
 use crate::lanes::decide::area::{self, AreaEntry, Disposition, Naming};
@@ -21,9 +21,12 @@ pub(super) struct Found {
     pub stranded: Vec<Binding>,
 }
 
-/// Sweeps the entries of the area of `lane` that changed since the last sweep, and every prune-area entry no record
+/// Sweeps the entries of the copy's area that changed since the last sweep, and every prune-area entry no record
 /// names. Each slot is one lookup in the store's slot index, so a sweep costs what changed, not what the area holds.
-pub(super) fn sweep(history: &mut dyn History, backend: &mut dyn CopyBackend, lane: &Lane) -> Result<Found> {
+/// The caller holds the copy lock; the lane is read here, after it, so a publish recorded just before the lock was
+/// taken still names its build.
+pub(super) fn sweep(history: &mut dyn History, backend: &mut dyn CopyBackend, copy: CopyId) -> Result<Found> {
+    let lane = &lane_at(history, copy)?;
     let mut found = Found::default();
     for item in backend.unsettled(&lane.place)? {
         let names = names_of(history, lane, &item)?;

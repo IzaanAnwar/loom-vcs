@@ -96,17 +96,18 @@ pub fn prune(
     copy: CopyId,
     options: PruneOptions,
 ) -> Result<PruneReport> {
-    let lane = lane_at(history, copy)?;
-    let _prune_lock = backend.lock_prune(&lane.place)?;
+    // A copy's place never changes, so it is the one thing read before the locks.
+    let place = lane_at(history, copy)?.place;
+    let _prune_lock = backend.lock_prune(&place)?;
     let (found, retired) = {
-        let _lock = backend.lock_copy(&lane.place)?;
-        let found = area::sweep(history, backend, &lane)?;
+        let _lock = backend.lock_copy(&place)?;
+        let found = area::sweep(history, backend, copy)?;
         (found, history.head()?.lanes.retired(history.nodes(), copy)?)
     };
     let mut report =
         PruneReport { copy, archive: None, found: [found.stranded, found.foreign].concat(), generations: vec![] };
     for retired in retired {
-        let run = Run { history: &mut *history, backend: &mut *backend, copy, place: &lane.place, options };
+        let run = Run { history: &mut *history, backend: &mut *backend, copy, place: &place, options };
         report.generations.push(run.generation(retired)?);
     }
     Ok(report)

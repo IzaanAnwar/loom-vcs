@@ -48,7 +48,8 @@ impl Run<'_> {
     }
 
     /// Builds the target under a number never used before, in its own slot. A slot something else took costs one
-    /// number; after a few, the copy is left as it was and the occupants are reported.
+    /// number; after a few, the copy is left as it was, and this operation backs up, records and reports the
+    /// occupants.
     pub(super) fn build(&mut self) -> Result<Option<Step>> {
         let lane = self.lane()?;
         let target = self.target.clone().ok_or_else(|| Error::Refused("nothing to build".into()))?;
@@ -61,6 +62,7 @@ impl Run<'_> {
                 return Ok(Some(Step::WritePending));
             }
         }
+        self.sweep()?;
         Ok(self.stop(Obstruction::SlotTaken))
     }
 
