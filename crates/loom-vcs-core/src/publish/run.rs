@@ -157,7 +157,13 @@ fn open(step: &Step, title: &str, body: &str, draft: bool, publisher: &Publisher
 }
 
 /// Brings a pull request's title, body and base to what the change says now, asking the host only for what differs.
-fn update(pull: PullRequest, title: &str, body: &str, base: &str, publisher: &Publisher<'_>) -> Result<PullRequest, Failure> {
+fn update(
+    pull: PullRequest,
+    title: &str,
+    body: &str,
+    base: &str,
+    publisher: &Publisher<'_>,
+) -> Result<PullRequest, Failure> {
     let mut pull = pull;
     if pull.base != base {
         pull = publisher.host.retarget(pull.number, base)?;

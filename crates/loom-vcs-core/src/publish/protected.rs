@@ -33,10 +33,10 @@ mod tests {
     #[test]
     fn trunk_the_fixed_names_and_configured_patterns_are_covered() {
         let protected = Protected::new("develop", &["release/*".to_string(), "prod".to_string()]);
-        for branch in ["main", "master", "develop", "prod", "release/1.2", "release/a/b"] {
+        for branch in ["main", "master", "release", "develop", "prod", "release/1.2", "release/a/b"] {
             assert!(protected.covers(branch), "{branch}");
         }
-        for branch in ["release", "releases/1", "fix-main", "prod-x"] {
+        for branch in ["release-1", "releases/1", "fix-main", "prod-x"] {
             assert!(!protected.covers(branch), "{branch}");
         }
         assert!(!protected.names().contains(&"release/*"));

@@ -91,7 +91,9 @@ pub(crate) fn taken_over(
             );
         }
         Some((BranchState::Closed, _)) => {
-            return Some(Failure::new(Rule::PrClosed, format!("the pull request of {name} was closed")).with_next(renew()));
+            return Some(
+                Failure::new(Rule::PrClosed, format!("the pull request of {name} was closed")).with_next(renew()),
+            );
         }
         Some((BranchState::Landed, _)) => return Some(landed(name)),
         Some((BranchState::Unpublished | BranchState::Published, _)) | None => {}
@@ -123,8 +125,11 @@ pub(crate) fn outgoing(
 ) -> Result<(), Failure> {
     let id = letters(&change.id);
     if change.description.trim().is_empty() {
-        return Err(Failure::new(Rule::NoDescription, format!("change {id} has no description to title its pull request"))
-            .with_next(Next::loom_vcs(&["describe", &id])));
+        return Err(Failure::new(
+            Rule::NoDescription,
+            format!("change {id} has no description to title its pull request"),
+        )
+        .with_next(Next::loom_vcs(&["describe", &id])));
     }
     if protected.covers(branch) {
         return Err(Failure::new(Rule::Protected, format!("{branch} is protected: publish never pushes to it")));

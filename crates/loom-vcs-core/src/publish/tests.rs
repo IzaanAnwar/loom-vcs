@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::naming::first_name;
 use super::*;
 use crate::host::{NewPull, PrState, PullEdit, PullRequest};
-use crate::records::{BranchRecord, BranchState, MemoryRecords, read, write};
+use crate::records::{BranchRecord, BranchState, MemoryRecords, PublishRecord, read, write};
 use crate::rule::{Failure, Next, Rule};
 
 type Files = BTreeMap<String, Vec<u8>>;
@@ -88,7 +88,11 @@ impl History {
         paths
             .into_iter()
             .filter(|path| before.get(*path) != after.get(*path))
-            .map(|path| FileChange { path: path.clone(), before: before.get(path).cloned(), after: after.get(path).cloned() })
+            .map(|path| FileChange {
+                path: path.clone(),
+                before: before.get(path).cloned(),
+                after: after.get(path).cloned(),
+            })
             .collect()
     }
 }
@@ -307,7 +311,8 @@ impl World {
 
     fn branch_state(&mut self, branch: &str, state: BranchState, teammate: Option<CommitId>) {
         let change = id(0);
-        let record = BranchRecord { remote: "origin".into(), branch: branch.into(), change, state, teammate_head: teammate };
+        let record =
+            BranchRecord { remote: "origin".into(), branch: branch.into(), change, state, teammate_head: teammate };
         write(&mut self.records, &record).unwrap();
     }
 }
@@ -334,7 +339,10 @@ fn a_first_publish_sends_every_change_each_pull_request_on_the_branch_below() {
     let pushed: Vec<(String, CommitId)> = names.iter().cloned().zip(changes.iter().map(|(_, c)| c.clone())).collect();
     assert_eq!(w.pushed(), pushed, "pushed bottom first");
     let pull = w.hub.get(published[1].pr.unwrap());
-    assert_eq!((pull.title.as_str(), pull.body.as_str(), pull.head.as_str()), ("Change 2", "Why 2.", names[1].as_str()));
+    assert_eq!(
+        (pull.title.as_str(), pull.body.as_str(), pull.head.as_str()),
+        ("Change 2", "Why 2.", names[1].as_str())
+    );
     assert_eq!(published[2].url.as_deref(), Some("https://host/o/r/pull/3"));
     for (published, name) in published.iter().zip(&names) {
         let record = w.record(&published.change);
@@ -465,7 +473,8 @@ fn a_publish_cut_short_before_its_pull_request_opens_it_next_time_and_never_twic
         pr: None,
     };
     write(&mut w.records, &record).unwrap();
-    let new = NewPull { title: "Change 1".into(), body: "Why 1.".into(), head: branch, base: "main".into(), draft: false };
+    let new =
+        NewPull { title: "Change 1".into(), body: "Why 1.".into(), head: branch, base: "main".into(), draft: false };
     w.hub.create(&new).unwrap();
 
     let published = w.send(&changes);
@@ -525,7 +534,11 @@ fn a_secret_in_what_goes_out_is_refused_and_one_already_on_trunk_is_not_judged()
     let leaking = w.history.commit(&trunk, "Add config", &[("src/config.rs", Some(&line))]);
     let failure = refusal(w.publish(&w.stack(&[(id(1), leaking)]), &Options::default()));
     assert_eq!(failure.rule, Rule::Secret);
-    assert!(failure.message.contains("src/config.rs") && !failure.message.contains(&fake_token()), "{}", failure.message);
+    assert!(
+        failure.message.contains("src/config.rs") && !failure.message.contains(&fake_token()),
+        "{}",
+        failure.message
+    );
 
     let env = w.history.commit(&trunk, "Add env", &[("src/.env", Some("A=1\n"))]);
     assert_eq!(refusal(w.publish(&w.stack(&[(id(1), env)]), &Options::default())).rule, Rule::Secret);
@@ -617,7 +630,10 @@ fn a_closed_pull_request_or_deleted_branch_gets_a_fresh_branch_that_links_it_and
     w.hub.set_state(old, PrState::Closed);
 
     let failure = refusal(w.publish(&w.stack(&changes), &Options::default()));
-    assert_eq!((failure.rule, failure.next.clone()), (Rule::PrClosed, vec![Next::loom_vcs(&["publish", "--new-branch"])]));
+    assert_eq!(
+        (failure.rule, failure.next.clone()),
+        (Rule::PrClosed, vec![Next::loom_vcs(&["publish", "--new-branch"])])
+    );
 
     let renewed = w.publish(&w.stack(&changes), &Options { new_branch: true, ..Options::default() }).unwrap();
     let fresh = format!("{}-2", published[0].branch);
@@ -629,7 +645,10 @@ fn a_closed_pull_request_or_deleted_branch_gets_a_fresh_branch_that_links_it_and
     assert_eq!(new.body, format!("Why 1.\n\nSupersedes {old}."));
     assert_eq!(*w.hub.comments.borrow(), [(old, format!("Superseded by {}.", new.number))]);
     assert_eq!(w.hub.get(old).state, PrState::Closed, "never reopened");
-    assert!(!w.hub.writes.borrow().iter().any(|write| write.starts_with(&format!("edit {old}"))), "the old one is untouched");
+    assert!(
+        !w.hub.writes.borrow().iter().any(|write| write.starts_with(&format!("edit {old}"))),
+        "the old one is untouched"
+    );
     assert_eq!(w.pushed()[0], (fresh, changes[0].1.clone()));
 
     let mut w = world();

@@ -15,6 +15,14 @@ pub fn letters(change: &ChangeId) -> String {
     change.as_bytes().iter().flat_map(|byte| [letter(byte >> 4), letter(byte & 0xf)]).collect()
 }
 
+/// The change id [`letters`] wrote, or `None` when `text` is not one.
+pub fn from_letters(text: &str) -> Option<ChangeId> {
+    let nibble = |c: u8| (b'k'..=b'z').contains(&c).then(|| b'z' - c);
+    let bytes: Option<Vec<u8>> =
+        text.as_bytes().chunks(2).map(|pair| Some(nibble(*pair.first()?)? << 4 | nibble(*pair.get(1)?)?)).collect();
+    ChangeId::new(&bytes?).ok()
+}
+
 /// The name a change's branch gets at its first publish: its title's words, then the start of its id.
 pub(crate) fn first_name(change: &ChangeId, description: &str) -> String {
     let id: String = letters(change).chars().take(ID_LETTERS).collect();
@@ -61,7 +69,12 @@ mod tests {
 
     #[test]
     fn an_id_reads_as_letters_never_as_hex() {
-        assert_eq!(letters(&change(&[0x00, 0x1f, 0xa5])), "zzykpu");
+        let id = change(&[0x00, 0x1f, 0xa5]);
+        assert_eq!(letters(&id), "zzykpu");
+        assert_eq!(from_letters("zzykpu"), Some(id));
+        for text in ["", "zzy", "zzyj", "ZZ", "a1"] {
+            assert_eq!(from_letters(text), None, "{text}");
+        }
     }
 
     #[test]

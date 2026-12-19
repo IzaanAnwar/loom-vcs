@@ -63,11 +63,12 @@ fn own_reason(
     rebase: bool,
     contents: &dyn Contents,
 ) -> Result<Option<Reason>, Failure> {
-    let Some(record) = known.record.as_ref().filter(|record| record.pr.is_some()) else {
-        return Ok(Some(Reason::First));
-    };
+    let Some(record) = &known.record else { return Ok(Some(Reason::First)) };
     if known.renew {
         return Ok(Some(Reason::NewBranch));
+    }
+    if record.pr.is_none() {
+        return Ok(Some(Reason::First));
     }
     if rebase {
         return Ok(Some(Reason::Rebase));
@@ -102,12 +103,16 @@ fn settle(
             }
         }
         for at in 1..changes.len() {
-            let (Some(sent), None) = (sent(at), send[at]) else { continue };
+            let (Some(head), None) = (sent(at), send[at]) else { continue };
             let below: &CommitId = match send[at - 1] {
                 Some(_) => &changes[at - 1].commit,
-                None => known[at - 1].record.as_ref().map(|record| &record.sent).expect("a change never published is always sent"),
+                None => known[at - 1]
+                    .record
+                    .as_ref()
+                    .map(|record| &record.sent)
+                    .expect("a change never published is always sent"),
             };
-            if &contents.parent(sent)? != below {
+            if &contents.parent(head)? != below {
                 send[at] = Some(Reason::ParentSent);
                 added = true;
             }

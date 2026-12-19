@@ -134,8 +134,9 @@ impl Contents for GitContents {
         }
         let base = format!("--merge-base={}", hex(sent_parent.as_bytes()));
         let onto = hex(current_parent.as_bytes());
-        let out = git_cmd::attempt(&self.git_dir, ["merge-tree", "--write-tree", "--no-messages", &base, &onto, &sent])
-            .map_err(read_failure)?;
+        let out =
+            git_cmd::attempt(&self.git_dir, ["merge-tree", "--write-tree", "--no-messages", &base, &onto, &sent], b"")
+                .map_err(read_failure)?;
         let moved = String::from_utf8_lossy(&out.stdout);
         // A patch that no longer applies cleanly is not the one sent, whatever the change holds now.
         Ok(out.status.success() && moved.lines().next() == Some(wanted.as_str()))
@@ -146,7 +147,7 @@ impl Contents for GitContents {
             return Ok(true);
         }
         let spec = format!("{}:{dir}", hex(commit.as_bytes()));
-        let out = git_cmd::attempt(&self.git_dir, ["cat-file", "-t", &spec]).map_err(read_failure)?;
+        let out = git_cmd::attempt(&self.git_dir, ["cat-file", "-t", &spec], b"").map_err(read_failure)?;
         Ok(out.status.success() && out.stdout.trim_ascii() == b"tree")
     }
 }
