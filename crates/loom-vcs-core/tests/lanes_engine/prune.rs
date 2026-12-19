@@ -529,6 +529,36 @@ fn a_prune_dropped_between_any_two_steps_is_finished_by_the_next_run() {
     assert_eq!(seen, [Look, Move, Fence, Capture, Commit, Remove, RemoveRoot, Clear]);
 }
 
+/// Only a prune moves a generation through its prune states: an update, an archive and a create that takes the name
+/// again each leave a generation part way through its prune as they found it, for the next prune to finish.
+#[test]
+fn no_operation_moves_a_generation_through_its_prune() {
+    for (stop, state) in [(PruneStep::Remove, PruneState::Removing), (PruneStep::Clear, PruneState::RootRemoving)] {
+        let (mut store, copy, _) = retired_one();
+        drop(prune_to(&mut store, copy, stop));
+        let before = store.retired(copy);
+        assert_eq!(before.iter().map(|r| r.prune).collect::<Vec<_>>(), [state], "stopped at {stop:?}");
+        let unchanged = |store: &Store, op: &str| {
+            let after = store.retired(copy);
+            let kept: Vec<&Retired> =
+                after.iter().filter(|r| before.iter().any(|b| b.generation == r.generation)).collect();
+            assert_eq!(kept, before.iter().collect::<Vec<_>>(), "{op} after a prune stopped at {stop:?}");
+        };
+
+        store.move_change(&[("a.txt", "3")]);
+        assert!(store.lanes().update(copy).unwrap().published);
+        unchanged(&store, "update");
+        store.lanes().archive(copy).unwrap();
+        unchanged(&store, "archive");
+        store.create("main");
+        unchanged(&store, "create");
+
+        let report = run(&mut store, copy, false);
+        assert!(report.generations.iter().all(|g| g.disposition == Disposition::Freed), "{report:?}");
+        assert!(store.retired(copy).is_empty());
+    }
+}
+
 #[test]
 fn a_prune_stopped_inside_any_step_is_finished_by_the_next_run() {
     for during in [During::Locate, During::Move, During::Fence, During::Read, During::Walk, During::RemoveRoot] {
