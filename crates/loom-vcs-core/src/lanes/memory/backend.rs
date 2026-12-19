@@ -279,7 +279,10 @@ impl CopyBackend for State {
         for path in read.files.keys() {
             // A file made during the read was never read: it stays out of the set, so the walk leaves it.
             let (Some(after), Some(seen)) = (stat_of(read, path), before.get(path)) else { continue };
-            let captured = if read.unreadable.contains(path) {
+            // A cache is listed, never read: its stamp at the listing is what the walk checks.
+            let captured = if self.is_cache(path) && trees.file(&read.base, path)?.is_none() {
+                Captured::Saved { ctime: seen.ctime }
+            } else if read.unreadable.contains(path) {
                 Captured::Left(Left::Unreadable)
             } else {
                 prune::admit(&Read { before: seen.clone(), opened: seen.clone(), after, started, granule: 0 })

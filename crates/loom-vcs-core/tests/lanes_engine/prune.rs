@@ -316,6 +316,19 @@ fn an_ignored_file_written_after_removal_began_is_backed_up_before_it_is_removed
     assert_eq!(store.change_file("notes/secret.txt"), None, "ignored files never enter the change");
 }
 
+/// A cache is listed, never read: a cache file written during the read is not judged as a torn read, and the walk
+/// leaves it because its ctime moved since the listing.
+#[test]
+fn a_cache_file_written_during_the_read_is_left_as_changed_after_capture() {
+    let (mut store, copy, old) = retired_one();
+    store.backend.cache("build/");
+    store.outside.write(&old, "build/out.o", Some(b"object")).unwrap();
+    store.outside.write_during(During::Read, &old, "build/out.o", Some(b"newer"));
+
+    let report = one(&mut store, copy);
+    assert_eq!(left_paths(&report.disposition), vec![("build/out.o".to_string(), Left::ChangedAfterCapture)]);
+}
+
 /// A file carried into a generation at its build was never written there, so no write stamped it. The read that
 /// admits it also puts it in the backup, so its generation is freed with its bytes kept.
 #[test]
