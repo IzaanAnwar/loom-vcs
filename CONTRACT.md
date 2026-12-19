@@ -1,7 +1,9 @@
 # loom-vcs command contract
 
-Every command prints human text by default and one JSON object with `--json`. JSON field names are stable within a
-major version; new fields may be added.
+Planned contract. No command ships yet, and everything here may change until the first release.
+
+Every command is to print human text by default and one JSON object with `--json`. From the first release, JSON field
+names are stable within a major version; new fields may be added.
 
 ## Exit codes
 
@@ -15,4 +17,4 @@ major version; new fields may be added.
 | 6 | Remote refused: lease failed, protected branch or network |
 | 7 | Disk: free space is below the floor; the message names what can be closed |
 
-Commands are added to this file as they ship.
+No command ships yet: this records the planned contract, and commands are added here as they ship.

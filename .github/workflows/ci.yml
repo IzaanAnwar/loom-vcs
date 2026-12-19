@@ -16,6 +16,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: scripts/check-neutral.sh
+        env:
+          NEUTRAL_PATTERNS: ${{ secrets.NEUTRAL_PATTERNS }}
       - run: scripts/check-no-skips.sh
 
   test:
