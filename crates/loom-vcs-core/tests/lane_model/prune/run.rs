@@ -192,9 +192,15 @@ impl PruneModel {
                 Some(if weak == Weakening::NoMoveFence { Step::List { delete: false } } else { Step::FenceSlots })
             }
             Step::MoveBack { name } => {
-                let back = s.fs.rename_exclusive((PRUNE, name), (SLOTS, SLOT));
-                s.seen.insert(if back { Seen::MovedBack } else { Seen::StrandedReported });
-                s.misplaced = None;
+                if weak != Weakening::NoMoveBack && s.fs.rename_exclusive((PRUNE, name), (SLOTS, SLOT)) {
+                    s.seen.insert(Seen::MovedBack);
+                } else if s.fs.at(SLOTS, SLOT).is_some() {
+                    s.seen.insert(Seen::StrandedReported);
+                }
+                // Left out only when the slot refused it; a free slot it was not moved back into stays misplaced.
+                if s.fs.at(SLOTS, SLOT).is_some() {
+                    strand(s, false);
+                }
                 end(s, Outcome::Kept)
             }
             Step::FenceSlots => {
@@ -329,8 +335,17 @@ impl PruneModel {
             s.seen.insert(Seen::Resumed);
         }
         let in_prune = s.fs.name_of(PRUNE, ROOT);
-        if s.fs.list(PRUNE).into_iter().any(|name| Some(name) != in_prune) {
+        let listed: Vec<Obj> =
+            s.fs.list(PRUNE)
+                .into_iter()
+                .filter(|name| Some(*name) != in_prune)
+                .filter_map(|name| s.fs.at(PRUNE, name))
+                .collect();
+        if !listed.is_empty() {
             s.seen.insert(Seen::StrandedReported);
+        }
+        if s.stranded.iter().any(|(obj, by_kill)| *by_kill && listed.contains(obj)) {
+            s.seen.insert(Seen::StrandedByKillListed);
         }
         let location = if s.fs.at(SLOTS, SLOT) == Some(ROOT) {
             Location::Slot
@@ -446,6 +461,15 @@ impl PruneModel {
             Ok(()) if directory => Step::DeleteOpenDir { dir, name, seen: obj },
             Ok(()) => Step::Unlink { dir, name, seen: obj, ctime: u8::try_from(ctime).expect("a tick") },
         })
+    }
+}
+
+/// Takes what the run misplaced as left in the prune area, unless it is back in its slot.
+pub(super) fn strand(s: &mut State, by_kill: bool) {
+    if let Some(obj) = s.misplaced.take()
+        && s.fs.at(SLOTS, SLOT) != Some(obj)
+    {
+        s.stranded.insert(obj, by_kill);
     }
 }
 

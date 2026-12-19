@@ -15,7 +15,10 @@
 //! - `record outlives generation`: a run reports the generation freed only once neither the slots nor the prune area
 //!   names its root, in memory or on disk. A generation reported missing may be moved back by whoever moved it; the
 //!   area sweep then finds an entry no record names and backs it up.
-//! - `foreign put back`: something loom moved by mistake is moved back, or reported, before the run ends.
+//! - `foreign put back`: something a run moved out of the slot by mistake is moved back before the run ends, unless
+//!   the slot was taken again meanwhile; then it stays in the prune area, reported.
+//! - `stranded kept`: something foreign left in the prune area, by a move back the slot refused or by a run killed or
+//!   cut after its move, is never unlinked: it stays there, and every later run lists it, or a power cut put it back.
 //! - `settles`: once interference stops, a few more runs clear the record, or leave only what cannot be read or is on
 //!   another mount, named in the report.
 //! - examples the checker must find: a freed generation, and each way an entry is left or the residue is reached.
@@ -106,6 +109,8 @@ pub enum Weakening {
     NoContainment,
     /// The run goes on after its move without checking that it moved the generation.
     NoMoveCheck,
+    /// A run that moved something foreign out of the slot leaves it in the prune area and only reports it.
+    NoMoveBack,
     /// The slots and the prune area are not flushed after the move.
     NoMoveFence,
     /// The prune area is not flushed after the root is removed.
@@ -178,6 +183,8 @@ pub enum Seen {
     Left(LeftKind),
     MovedBack,
     StrandedReported,
+    /// A run was killed or cut between moving something foreign and moving it back, and a later run listed it.
+    StrandedByKillListed,
     PlantSaved,
     Missing,
     LaneCaptureDuringWalk,
@@ -243,8 +250,10 @@ pub struct State {
     writes: u8,
     last: Option<Outcome>,
     removed_by_loom: BTreeSet<Name>,
-    /// Something foreign that a run moved into the prune area and has not yet moved back or reported.
+    /// Something foreign the running run moved into the prune area and has not yet moved back or left there.
     misplaced: Option<Obj>,
+    /// Foreign entries left in the prune area, and whether a kill or cut left each, not a refused move back.
+    stranded: BTreeMap<Obj, bool>,
     lost: bool,
     uncontained: bool,
     false_deletion: bool,
@@ -259,7 +268,7 @@ impl PruneModel {
     fn bounds(&self) -> (u8, u8, u8, u8) {
         // (events, ticks, cuts, kills)
         let (events, ticks, cuts, kills) = match self.scenario {
-            Scenario::Names => (2, 1, 0, 0),
+            Scenario::Names => (2, 1, 0, 1),
             Scenario::Writes => (2, 2, 0, 0),
             Scenario::Cut => (1, 1, 1, 1),
             Scenario::Unreadable => (1, 1, 0, 0),
@@ -310,6 +319,7 @@ impl PruneModel {
             last: None,
             removed_by_loom: BTreeSet::new(),
             misplaced: None,
+            stranded: BTreeMap::new(),
             lost: false,
             uncontained: false,
             false_deletion: false,
@@ -387,15 +397,15 @@ impl Model for PruneModel {
             Action::Kill => {
                 s.kills_left -= 1;
                 s.run = None;
-                s.misplaced = None;
+                run::strand(&mut s, true);
             }
             Action::Cut { kept_on_disk } => {
                 s.cuts_left -= 1;
                 s.run = None;
-                s.misplaced = None;
                 if !s.fs.cut(kept_on_disk) {
                     return None;
                 }
+                run::strand(&mut s, true);
             }
             Action::Tick => {
                 s.ticks_left -= 1;
@@ -422,6 +432,9 @@ impl Model for PruneModel {
                     || !(s.fs.named_anywhere_in(SLOTS, ROOT) || s.fs.named_anywhere_in(PRUNE, ROOT))
             }),
             Property::always("foreign put back", |_, s: &State| s.run.is_some() || s.misplaced.is_none()),
+            Property::always("stranded kept", |_, s: &State| {
+                s.stranded.keys().all(|&obj| s.fs.named_anywhere_in(PRUNE, obj) || s.fs.at(SLOTS, SLOT) == Some(obj))
+            }),
             Property::always("settles", |m: &Self, s: &State| m.settles(s)),
         ];
         if self.scenario != Scenario::Unreadable {
@@ -441,6 +454,7 @@ impl PruneModel {
                 witness!("swap in the gap", Seen::ResidueSwap),
                 witness!("not empty left", Seen::Left(L::NotEmpty)),
                 witness!("stranded reported", Seen::StrandedReported),
+                witness!("stranded by a kill listed", Seen::StrandedByKillListed),
                 witness!("unknown identity left", Seen::Left(L::UnknownIdentity)),
                 witness!("other mount left", Seen::Left(L::OtherMount)),
                 witness!("swapped before open left", Seen::Left(L::SwappedBeforeOpen)),
