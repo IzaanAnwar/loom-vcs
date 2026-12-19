@@ -46,7 +46,7 @@ pub use self::probe::Probe;
 #[cfg(feature = "test-fault")]
 pub use self::read::counting_reads;
 use self::sys::Dir;
-pub use self::sys::Fence;
+pub use self::sys::{Fence, Time};
 use crate::lanes::ids::GenId;
 use crate::lanes::lane::Binding;
 use crate::{Error, Result};
@@ -65,16 +65,30 @@ pub struct Settings {
     /// Nanoseconds since the Unix epoch on the machine's clock: when a prune's read starts, against which a file
     /// written too recently to tell apart is left for the next run.
     pub now: Arc<dyn Fn() -> i128 + Send + Sync>,
+    /// Stamps a stat record's own file with the volume's time and returns it: the time the record compares each
+    /// file's stamps with.
+    pub stamp: Stamp,
 }
 
+/// See `Settings::stamp`.
+pub type Stamp = Arc<dyn Fn(&std::fs::File) -> std::io::Result<Time> + Send + Sync>;
+
 impl Settings {
-    /// The settings for copies in `copies` with their areas in `areas`, nothing ignored, and this machine's clock.
+    /// The settings for copies in `copies` with their areas in `areas`, nothing ignored, this machine's clock and the
+    /// volume's.
     pub fn new(copies: PathBuf, areas: PathBuf) -> Self {
         let now = || {
             let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
             i128::try_from(since.as_nanos()).unwrap_or(i128::MAX)
         };
-        Self { copies, areas, ignores: Arc::new(ignores::NoIgnores), caches: Caches::default(), now: Arc::new(now) }
+        Self {
+            copies,
+            areas,
+            ignores: Arc::new(ignores::NoIgnores),
+            caches: Caches::default(),
+            now: Arc::new(now),
+            stamp: Arc::new(stats::volume_time),
+        }
     }
 }
 

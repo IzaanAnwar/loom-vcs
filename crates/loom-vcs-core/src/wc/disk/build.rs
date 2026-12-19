@@ -55,7 +55,7 @@ impl DiskBackend {
         drop(writer);
         points::at(points::BUILD_WRITTEN);
         let records = copy.area.records();
-        let taken = records.start(generation)?;
+        let taken = records.start(generation, &self.settings.stamp)?;
         // A record that cannot be written costs the first save a full read, never the build its result.
         let _ = records.keep(generation, &Record { tree: target.clone(), taken, files: written });
         flush(&root, &self.settings.caches)?;

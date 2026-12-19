@@ -44,7 +44,7 @@ impl DiskBackend {
             return Err(Error::NotFound(format!("generation {} is in none of its places", generation.id)));
         };
         let records = copy.area.records();
-        let taken = records.start(generation.id)?;
+        let taken = records.start(generation.id, &self.settings.stamp)?;
         let last = records.of(generation.id, since, taken)?;
         let tracked = Tracked::of(trees, since)?;
         let rules = Rules { ignores: self.settings.ignores.clone(), caches: &self.settings.caches, tracked: &tracked };

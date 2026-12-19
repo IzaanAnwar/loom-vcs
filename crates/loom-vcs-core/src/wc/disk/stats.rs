@@ -21,6 +21,7 @@ use std::ffi::CString;
 use std::io::{Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
 
+use super::Stamp;
 use super::sys::{self, Dir, Kind, Stat, Time};
 use crate::lanes::ids::{GenId, TreeId};
 use crate::{Error, Result};
@@ -119,18 +120,11 @@ pub struct Records<'a> {
 }
 
 impl Records<'_> {
-    /// Starts a generation's next record and returns the volume's time now: the record file's own modification time,
-    /// which the volume sets to its current time.
-    pub fn start(&self, generation: GenId) -> Result<Time> {
+    /// Starts a generation's next record and returns the time `stamp` puts on its file.
+    pub fn start(&self, generation: GenId, stamp: &Stamp) -> Result<Time> {
         let io = |e| Error::io(format!("start the stat record of {generation}"))(e);
         let file = self.dir.truncate_at(&next_name(generation), 0o600).map_err(io)?;
-        let now = [libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_NOW }; 2];
-        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
-        let fd = file.as_raw_fd();
-        if unsafe { libc::futimens(fd, now.as_ptr()) } < 0 || unsafe { libc::fstat(fd, &raw mut st) } < 0 {
-            return Err(io(std::io::Error::last_os_error()));
-        }
-        Ok(Stat::from(&st).mtime)
+        stamp(&file).map_err(io)
     }
 
     /// The generation's record, if there is one, this boot wrote it, it describes `tree`, and it was not stamped later
@@ -169,6 +163,16 @@ impl Records<'_> {
         }
         Ok(())
     }
+}
+
+/// The volume's time now: `file`'s modification time once the volume has set it to its current time.
+pub fn volume_time(file: &std::fs::File) -> std::io::Result<Time> {
+    let now = [libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_NOW }; 2];
+    let fd = file.as_raw_fd();
+    if unsafe { libc::futimens(fd, now.as_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(Stat::from(&file.metadata()?).mtime)
 }
 
 fn name(generation: GenId) -> CString {
@@ -271,7 +275,8 @@ mod tests {
         let dir = Dir::open(scratch.path()).unwrap();
         let records = Records { dir: &dir, boot: Some(b"this boot") };
         let generation = GenId(4);
-        let taken = records.start(generation).unwrap();
+        let stamp: Stamp = std::sync::Arc::new(volume_time);
+        let taken = records.start(generation, &stamp).unwrap();
         assert!(taken.sec > 0, "the volume's clock: {taken:?}");
         let kept = Record { taken, ..record() };
         records.keep(generation, &kept).unwrap();

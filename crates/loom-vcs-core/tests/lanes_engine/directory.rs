@@ -12,12 +12,12 @@ use loom_vcs_core::lanes::history::{FileBytes, Trees};
 use loom_vcs_core::lanes::ids::GenId;
 use loom_vcs_core::lanes::lane::Binding;
 use loom_vcs_core::wc::disk::ignores::{Caches, IgnoreRules};
-use loom_vcs_core::wc::disk::{DiskBackend, Settings};
+use loom_vcs_core::wc::disk::{DiskBackend, Settings, Time};
 
 use super::disk::Disk;
 
-/// Real directories in a scratch folder. Its clock stands far past every file's timestamps, so no read is racy unless
-/// a test sets the clock itself.
+/// Real directories in a scratch folder. Its clocks, the machine's and the one that stamps stat records, stand far past
+/// every file's timestamps, so no read is racy unless a test sets a clock itself.
 #[derive(Clone)]
 pub struct Directory {
     scratch: Rc<tempfile::TempDir>,
@@ -33,13 +33,14 @@ pub struct Directory {
     held: Rc<RefCell<Vec<Held>>>,
 }
 
-/// 2100-01-01, in nanoseconds since the Unix epoch.
-const FAR_FUTURE: i128 = 4_102_444_800 * 1_000_000_000;
+/// 2100-01-01.
+const FAR_FUTURE: Time = Time { sec: 4_102_444_800, nsec: 0 };
 
 impl Directory {
     fn settings(scratch: &Path) -> Settings {
         let mut settings = Settings::new(scratch.join("copies"), scratch.join("areas"));
-        settings.now = Arc::new(|| FAR_FUTURE);
+        settings.now = Arc::new(|| FAR_FUTURE.nanos());
+        settings.stamp = Arc::new(|_| Ok(FAR_FUTURE));
         settings
     }
 

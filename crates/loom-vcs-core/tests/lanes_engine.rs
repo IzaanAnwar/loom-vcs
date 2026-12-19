@@ -286,31 +286,87 @@ fn a_volume_that_refuses_to_clone_carries_every_file_whole_by_copying() {
     assert_eq!(modified(), written, "a tool sees the file it made");
 }
 
-/// A full walk opens only the files whose stat moved since the last read. A file stamped in the same tick of the
-/// volume's clock as the read is read again, since a later write in that tick could leave its stat as it was.
+/// A full walk opens only the files whose stat moved since the last read, and the first save after a build reads only
+/// what was written since: the build recorded what it wrote.
 #[cfg(all(unix, feature = "test-fault"))]
 #[test]
 fn a_full_walk_reads_only_what_changed_since_the_last_read() {
-    use loom_vcs_core::wc::disk::counting_reads;
-    let names: Vec<String> = (0..20).map(|i| format!("f{i:02}.txt")).collect();
-    let files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "same")).collect();
-    let mut store = Store::<on_disk::Directory>::with(&files);
+    let mut store = Store::<on_disk::Directory>::with(&twenty_files());
     let copy = store.create("main");
-    let save = |store: &mut Store<on_disk::Directory>| counting_reads(|| store.lanes().update(copy).unwrap()).1;
-    let past_a_tick = || std::thread::sleep(std::time::Duration::from_millis(1100));
-
-    past_a_tick();
-    assert!(save(&mut store) <= 20, "files the build stamped in its record's tick are read again");
-    assert_eq!(save(&mut store), 0, "nothing moved since a read well after the writes");
+    assert_eq!(saved_reads(&mut store, copy), 0, "the build's record vouches for every file it wrote");
 
     store.write(copy, "f03.txt", "diff");
     store.write(copy, "new.txt", "mine");
-    assert_eq!(save(&mut store), 2, "only the changed file and the new one are read");
+    assert_eq!(saved_reads(&mut store, copy), 2, "only the changed file and the new one are read");
     assert_eq!(store.change_file("f03.txt").as_deref(), Some("diff"));
     assert_eq!(store.change_file("new.txt").as_deref(), Some("mine"));
-    past_a_tick();
-    assert!(save(&mut store) <= 2, "the two are read again only if stamped in the last read's tick");
-    assert_eq!(save(&mut store), 0);
+    assert_eq!(saved_reads(&mut store, copy), 0);
+
+    store.edit_change("f05.txt", "next");
+    let report = store.lanes().update(copy).unwrap();
+    assert!(report.published, "{report:?}");
+    assert_eq!(saved_reads(&mut store, copy), 0, "the build recorded every file it wrote");
+}
+
+/// A file stamped in the same tick as a record is read again at every save until the volume's clock moves past it,
+/// since a later write in that tick could leave its stat as it was; a record from before the clock went back is not
+/// trusted.
+#[cfg(all(unix, feature = "test-fault"))]
+#[test]
+fn a_file_stamped_in_its_records_tick_is_read_until_the_clock_moves_past_it() {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::sync::{Arc, Mutex};
+
+    use loom_vcs_core::wc::disk::{DiskBackend, Time};
+    let mut store = Store::<on_disk::Directory>::with(&[("a.txt", "same")]);
+    let clock = Arc::new(Mutex::new(Time::default()));
+    let stamps = clock.clone();
+    store.backend.settings_mut().stamp = Arc::new(move |_| Ok(*stamps.lock().unwrap()));
+    let copy = store.create("main");
+    store.write(copy, "a.txt", "diff");
+    let at_name = DiskBackend::path_of(&store.lane(copy).place).unwrap();
+    let file = std::fs::metadata(at_name.join("a.txt")).unwrap();
+    let written =
+        Time { sec: file.mtime(), nsec: file.mtime_nsec() }.max(Time { sec: file.ctime(), nsec: file.ctime_nsec() });
+    *clock.lock().unwrap() = written;
+
+    assert_eq!(saved_reads(&mut store, copy), 1, "its stat moved");
+    assert_eq!(saved_reads(&mut store, copy), 1, "stamped in the record's own tick");
+    *clock.lock().unwrap() = Time { nsec: written.nsec + 1, ..written };
+    assert_eq!(saved_reads(&mut store, copy), 1, "the last record was still in its tick");
+    assert_eq!(saved_reads(&mut store, copy), 0, "the clock moved past it");
+    *clock.lock().unwrap() = Time { sec: written.sec - 1, ..written };
+    assert_eq!(saved_reads(&mut store, copy), 1, "the clock went back past the record");
+    assert_eq!(store.change_file("a.txt").as_deref(), Some("diff"));
+}
+
+/// On the volume's own clock a save reads at most every file, and what was written reaches the change.
+#[cfg(all(unix, feature = "test-fault"))]
+#[test]
+fn on_the_volumes_own_clock_a_save_reads_at_most_every_file() {
+    use loom_vcs_core::wc::disk::Settings;
+    let mut store = Store::<on_disk::Directory>::with(&twenty_files());
+    store.backend.settings_mut().stamp = Settings::new("copies".into(), "areas".into()).stamp;
+    let copy = store.create("main");
+    assert!(saved_reads(&mut store, copy) <= 20);
+    store.write(copy, "f03.txt", "diff");
+    assert!(saved_reads(&mut store, copy) <= 20);
+    assert_eq!(store.change_file("f03.txt").as_deref(), Some("diff"));
+}
+
+#[cfg(all(unix, feature = "test-fault"))]
+fn twenty_files() -> Vec<(&'static str, &'static str)> {
+    const NAMES: [&str; 20] = [
+        "f00.txt", "f01.txt", "f02.txt", "f03.txt", "f04.txt", "f05.txt", "f06.txt", "f07.txt", "f08.txt", "f09.txt",
+        "f10.txt", "f11.txt", "f12.txt", "f13.txt", "f14.txt", "f15.txt", "f16.txt", "f17.txt", "f18.txt", "f19.txt",
+    ];
+    NAMES.iter().map(|name| (*name, "same")).collect()
+}
+
+/// How many files an update's saves opened to read.
+#[cfg(all(unix, feature = "test-fault"))]
+fn saved_reads(store: &mut Store<on_disk::Directory>, copy: loom_vcs_core::lanes::ids::CopyId) -> usize {
+    loom_vcs_core::wc::disk::counting_reads(|| store.lanes().update(copy).unwrap()).1
 }
 
 on_both_backends!(
