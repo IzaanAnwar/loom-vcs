@@ -48,6 +48,9 @@ impl Globals {
 
 /// The command line without the global flags: the command's words and its own arguments. Read before parsing, to
 /// catch git commands that parsing would reject, and to know whether to answer in JSON when parsing fails.
+///
+/// In a group of short flags, the global `-q` and `-C` are taken from its front, as `-qC DIR` or `-qm`; after a
+/// command's own flag the rest may be that flag's value, which only the command's parser can tell.
 pub fn strip(argv: &[String]) -> (Vec<String>, bool) {
     let mut words = Vec::new();
     let mut json = false;
@@ -60,10 +63,21 @@ pub fn strip(argv: &[String]) -> (Vec<String>, bool) {
             }
             "--json" => json = true,
             "--no-update" | "-q" | "--quiet" => {}
-            "-C" | "--copy" | "--at-op" => {
+            "--copy" | "--at-op" => {
                 args.next();
             }
-            joined if joined.starts_with("-C") || joined.starts_with("--copy=") || joined.starts_with("--at-op=") => {}
+            joined if joined.starts_with("--copy=") || joined.starts_with("--at-op=") => {}
+            short if short.starts_with('-') && !short.starts_with("--") && short.len() > 1 => {
+                let rest = short[1..].trim_start_matches('q');
+                match rest.strip_prefix('C') {
+                    Some("") => {
+                        args.next();
+                    }
+                    Some(_) => {}
+                    None if rest.is_empty() => {}
+                    None => words.push(format!("-{rest}")),
+                }
+            }
             _ => words.push(arg.clone()),
         }
     }
@@ -86,5 +100,14 @@ mod tests {
         assert_eq!(strip_line("-C/r commit --amend").0, ["commit", "--amend"]);
         assert_eq!(strip_line("commit -- --json").0, ["commit", "--", "--json"]);
         assert!(!strip_line("commit -- --json").1);
+    }
+
+    #[test]
+    fn global_short_flags_come_off_the_front_of_a_group() {
+        assert_eq!(strip_line("-qC /r push origin").0, ["push", "origin"]);
+        assert_eq!(strip_line("-qC/r push").0, ["push"]);
+        assert_eq!(strip_line("commit -qam x").0, ["commit", "-am", "x"]);
+        assert_eq!(strip_line("commit -mq").0, ["commit", "-mq"]);
+        assert_eq!(strip_line("-q -C /r status -").0, ["status", "-"]);
     }
 }

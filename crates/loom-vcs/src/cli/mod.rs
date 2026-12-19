@@ -40,10 +40,11 @@ impl Env {
 
 /// Runs the process's arguments, refusing any that is not UTF-8: no path or name loom-vcs takes is guessed at.
 pub fn run_os(commands: &[&Command], argv: Vec<OsString>, env: &Env) -> Printed {
-    let json = argv.iter().any(|arg| arg == "--json");
+    let lossy: Vec<String> = argv.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
     match argv.into_iter().map(OsString::into_string).collect::<Result<Vec<_>, _>>() {
         Ok(argv) => run(commands, &argv, env),
         Err(arg) => {
+            let json = globals::strip(&lossy).1;
             let failure = Failure::new(Rule::Usage, format!("an argument is not UTF-8: {}", arg.display()));
             Reply { result: Err(failure), facts: Facts::default(), report: None }.print(json, false)
         }
@@ -239,4 +240,27 @@ fn retired_gate(command: &Command, ctx: &Context) -> Option<Failure> {
     let message =
         format!("this folder is an older folder of copy `{}`, retired by an update; run from the copy", located.copy);
     Some(Failure::new(Rule::CwdRetired, message).with_next(Next::Cd(located.folder.clone())))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::ffi::OsStringExt;
+
+    use super::*;
+    use crate::commands;
+
+    #[test]
+    fn an_argument_that_is_not_utf8_is_refused_in_json_only_when_json_was_asked_for_before_the_separator() {
+        let env = Env::from_process();
+        let line = |args: &[&str]| {
+            let mut argv: Vec<OsString> = args.iter().map(OsString::from).collect();
+            argv.push(OsString::from_vec(vec![0xff]));
+            run_os(&commands::registry(), argv, &env)
+        };
+        let printed = line(&["-q", "status", "--json"]);
+        assert_eq!(printed.code, 2);
+        assert!(printed.stdout.contains(r#""rule":"usage""#), "{printed:?}");
+        let printed = line(&["status", "--", "--json"]);
+        assert_eq!((printed.code, printed.stdout.as_str()), (2, ""));
+    }
 }
