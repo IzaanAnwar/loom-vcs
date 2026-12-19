@@ -6,10 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+loom-vcs-fixtures = { path = "../loom-vcs-fixtures" }
 serde_json = "1.0.154"
 
 [dev-dependencies]
-loom-vcs-fixtures = { path = "../loom-vcs-fixtures" }
 tempfile = "3"
 
 [lints]

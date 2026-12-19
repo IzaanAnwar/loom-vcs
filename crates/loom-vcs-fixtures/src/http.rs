@@ -151,16 +151,18 @@ impl RefusingProxy {
     }
 }
 
-struct Request {
-    method: String,
-    path: String,
-    query: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+/// One HTTP request as a loopback server reads it.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
 
 impl Request {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 }
@@ -205,7 +207,8 @@ fn serve(stream: TcpStream, root: &Path, state: &Mutex<State>) -> std::io::Resul
     stream.write_all(&response.body)
 }
 
-fn read_request(reader: &mut BufReader<TcpStream>) -> std::io::Result<Request> {
+/// Reads one request, its body whole, whether sent with a length or in chunks.
+pub fn read_request(reader: &mut BufReader<TcpStream>) -> std::io::Result<Request> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let mut parts = line.split_whitespace();
@@ -249,14 +252,15 @@ fn read_chunked(reader: &mut BufReader<TcpStream>) -> std::io::Result<Vec<u8>> {
     }
 }
 
-struct Response {
-    status: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+/// A CGI program's answer: its status line, headers and body.
+pub struct Response {
+    pub status: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
 
-/// Runs `git http-backend` as a CGI program for one request.
-fn http_backend(root: &Path, request: &Request) -> std::io::Result<Response> {
+/// Runs `git http-backend` as a CGI program for one request, for the bare repositories under `root`.
+pub fn http_backend(root: &Path, request: &Request) -> std::io::Result<Response> {
     let mut cmd = crate::clean_command("git");
     cmd.arg("http-backend")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -305,7 +309,7 @@ fn http_backend(root: &Path, request: &Request) -> std::io::Result<Response> {
 }
 
 /// The user name and password of an `Authorization: Basic ...` header.
-fn basic_login(header: &str) -> Option<(String, String)> {
+pub fn basic_login(header: &str) -> Option<(String, String)> {
     let encoded = header.strip_prefix("Basic ")?.trim();
     let decoded = String::from_utf8(base64_decoded(encoded)?).ok()?;
     let (user, password) = decoded.split_once(':')?;
