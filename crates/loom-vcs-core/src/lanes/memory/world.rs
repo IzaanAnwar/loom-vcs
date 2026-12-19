@@ -310,6 +310,7 @@ impl State {
         let generation = self.generation(generation)?;
         match generation.files.get(path) {
             Some(written) => Ok(written.clone()),
+            None if generation.base_removed => Ok(None),
             None => Ok(trees.file(&generation.base, path)?.map(|file| file.bytes)),
         }
     }

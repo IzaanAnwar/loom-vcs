@@ -97,7 +97,8 @@ pub trait CopyBackend {
     /// Reads the generation through the descriptor that names it, wherever it is, in one walk: into a tree as
     /// `capture` does, its ignored files that are not caches into a backup, and every identity the read covered into
     /// the set. A file joins the set as saved only when this read put its bytes in the tree or the backup; a file
-    /// under a declared cache joins as listed, never read.
+    /// the read did not admit keeps in the tree what `since` holds; a file under a declared cache joins as listed,
+    /// never read.
     fn capture_for_prune(
         &mut self,
         trees: &mut dyn Trees,

@@ -267,7 +267,8 @@ impl CopyBackend for State {
 
     /// Reads the generation as `capture` does, its ignored files that are not caches into a backup, and lists each
     /// written file by its stamp. The backup and the stamps are taken from one look, so an ignored file saved in the
-    /// set is one the backup holds. A write during the read leaves that file out of what is removed.
+    /// set is one the backup holds. A write during the read leaves that file out of what is removed and out of what is
+    /// saved.
     fn capture_for_prune(
         &mut self,
         trees: &mut dyn Trees,
@@ -288,7 +289,7 @@ impl CopyBackend for State {
         if !read.base_removed {
             set.entries.insert(BASE.into(), Captured::Saved { ctime: 0 });
         }
-        let mut backed_up = vec![];
+        let (mut backed_up, mut not_admitted) = (vec![], vec![]);
         for path in read.files.keys() {
             // A file made during the read was never read: it stays out of the set, so the walk leaves it.
             let (Some(after), Some(seen)) = (stat_of(read, path), before.get(path)) else { continue };
@@ -298,7 +299,12 @@ impl CopyBackend for State {
                 prune::admit(&Read { before: seen.clone(), opened: seen.clone(), after, started, granule: 0 })
             };
             match captured {
-                Captured::Left(why) => set.left.push((path.clone(), why)),
+                Captured::Left(why) => {
+                    set.left.push((path.clone(), why));
+                    if why != Left::Unreadable {
+                        not_admitted.push((path.clone(), trees.file(since, path)?));
+                    }
+                }
                 Captured::Saved { ctime } => {
                     if let Some((path, _, file)) =
                         aside.iter().find(|(p, stamp, _)| p == path && i128::from(*stamp) == ctime)
@@ -309,6 +315,9 @@ impl CopyBackend for State {
             }
             set.entries.insert(path_key(path), captured);
         }
+        // What a read that was not admitted saw may be torn: the change keeps what the last capture saved, as for a
+        // file no read could open.
+        let tree = if not_admitted.is_empty() { tree } else { trees.edit(&tree, &not_admitted)? };
         let ignored = if backed_up.is_empty() {
             None
         } else {

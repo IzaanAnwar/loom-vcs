@@ -86,13 +86,15 @@ fn a_generation_a_process_uses_is_skipped_unless_held_is_given() {
     assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
 }
 
-/// A write that lands while the generation is read leaves that file for the next run, which saves the new bytes.
+/// A write that lands while the generation is read leaves that file for the next run, which saves the new bytes. What
+/// the read saw of it may be torn, so the change does not take it.
 #[test]
 fn a_file_written_during_the_read_is_left_and_saved_by_the_next_run() {
     let (mut store, copy, old) = retired_one();
     store.outside.write_during(During::Read, &old, "late.txt", Some(b"later"));
     let report = one(&mut store, copy);
     assert_eq!(left_paths(&report.disposition), [("late.txt".to_string(), Left::Unstable)]);
+    assert_eq!(store.change_file("late.txt"), None, "a read that was not admitted is not saved");
     assert_eq!(report.left.map(|left| left.bytes.n), Some(5));
     assert_eq!(store.retired(copy)[0].prune, PruneState::Removing);
 
