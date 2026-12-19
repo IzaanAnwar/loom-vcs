@@ -56,10 +56,11 @@ pub trait CopyBackend {
     /// a declared cache never hides a tracked file. A file absent now but present in `since` is a deletion only while
     /// `mode` says loom removed nothing; otherwise it is kept as it was in `since`.
     fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, mode: Capture) -> Result<TreeId>;
-    /// The copy's generations written since their last recorded capture, each with its write epoch, read before any
-    /// capture so a write during the reads leaves a later epoch. An operation captures only these retired generations.
-    /// A backend that cannot tell lists every generation it holds. Directory generations map the epoch to file system
-    /// events or modification times.
+    /// The copy's retired generations a save reads, each with its write epoch, listed before any capture so a write
+    /// during the reads leaves a later epoch. An operation captures only these. A backend that cannot tell lists every
+    /// generation it holds. The directory backend lists a retired generation only while its holder scan names a
+    /// process holding it, and until its first capture after the last holder left; a write by a process that came and
+    /// went between two scans waits in the generation for a prune, which reads every generation whole.
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>>;
     /// Records that a saved capture holds the generation's writes up to `epoch`. Called only after the save, so a
     /// process that stops before it leaves the generation listed, and its next capture saves nothing twice.

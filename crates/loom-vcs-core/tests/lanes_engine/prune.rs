@@ -684,9 +684,11 @@ fn a_prune_stopped_inside_any_step_is_finished_by_the_next_run() {
 fn a_capture_made_during_the_read_is_kept_and_the_next_run_frees_the_generation<D: Disk>() {
     let (mut store, copy, old) = retired_one::<D>();
     let paused = prune_to(&mut store, copy, PruneStep::Commit);
+    store.outside.hold(&old, HeldBy::CurrentDirectory).unwrap();
     store.outside.write(&old, "late.txt", Some(b"later")).unwrap();
     store.lanes().update(copy).unwrap();
     assert_eq!(store.change_file("late.txt").as_deref(), Some("later"));
+    store.outside.release(&old).unwrap();
 
     let report = resume(&mut store, paused).finish().unwrap();
     assert_eq!(report.generations.len(), 1, "{report:?}");

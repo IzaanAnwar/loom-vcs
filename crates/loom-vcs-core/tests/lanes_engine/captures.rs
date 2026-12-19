@@ -1,6 +1,6 @@
 //! Captures reach the change they belong to: through divergence, and from retired generations at every operation.
 
-use loom_vcs_core::lanes::backend::CopyBackend;
+use loom_vcs_core::lanes::backend::{CopyBackend, HeldBy};
 use loom_vcs_core::lanes::decide::Obstruction;
 use loom_vcs_core::lanes::engine::{self, Disposition, Kept, Op, PruneOptions, Step, Why};
 use loom_vcs_core::lanes::history::{ChangeTree, History};
@@ -35,8 +35,8 @@ fn an_edit_made_during_divergence_reaches_the_change_once_it_is_resolved<D: Disk
     assert_eq!(store.read(copy, "a.txt").as_deref(), Some("mine"));
 }
 
-/// A write into a retired generation after the update that retired it reaches the change at the next operation,
-/// even one with nothing else to publish, and even when the window capture never ran.
+/// A write into a retired generation after the update that retired it, by a process working in it, reaches the change
+/// at the next operation, even one with nothing else to publish, and even when the window capture never ran.
 fn a_late_write_into_a_retired_generation_reaches_the_change_at_the_next_update<D: Disk>() {
     for stop_before_window in [false, true] {
         let mut store = Store::<D>::with(&[("a.txt", "1")]);
@@ -52,6 +52,7 @@ fn a_late_write_into_a_retired_generation_reaches_the_change_at_the_next_update<
                 run.finish().unwrap();
             }
         }
+        store.outside.hold(&old, HeldBy::CurrentDirectory).unwrap();
         store.outside.write(&old, "late.txt", Some(b"late")).unwrap();
 
         store.lanes().update(copy).unwrap();
@@ -60,13 +61,15 @@ fn a_late_write_into_a_retired_generation_reaches_the_change_at_the_next_update<
     }
 }
 
-/// An archive carries what was written into the copy's retired generations, as it carries the copy's own edits.
+/// An archive carries what a process working in the copy's retired generations wrote there, as it carries the copy's
+/// own edits.
 fn an_archive_carries_late_writes_into_retired_generations<D: Disk>() {
     let mut store = Store::<D>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let old = store.lane(copy).live.unwrap().binding;
     store.move_change(&[("a.txt", "2")]);
     store.lanes().update(copy).unwrap();
+    store.outside.hold(&old, HeldBy::CurrentDirectory).unwrap();
     store.outside.write(&old, "late.txt", Some(b"late")).unwrap();
 
     store.lanes().archive(copy).unwrap();
@@ -117,6 +120,7 @@ fn a_late_write_a_divergent_change_could_not_take_is_captured_again_once_it_reso
     let change = store.change.clone();
 
     store.history.set_change(&change, ChangeTree::Divergent);
+    store.outside.hold(&old, HeldBy::CurrentDirectory).unwrap();
     store.outside.write(&old, "late.txt", Some(b"late")).unwrap();
     let report = store.lanes().update(copy).unwrap();
     assert_eq!(report.obstruction, Some(Obstruction::ChangeDivergent));

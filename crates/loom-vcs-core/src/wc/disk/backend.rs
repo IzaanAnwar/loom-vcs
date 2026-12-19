@@ -1,10 +1,14 @@
 //! The directory backend's protocol steps, as lane code calls them.
 
+use std::path::PathBuf;
+
 use super::DiskBackend;
 use super::binding::{self, Place};
+use super::holders::Scan;
 use super::identity::Identity;
 use super::settled;
 use super::sys;
+use super::watch;
 use crate::lanes::backend::{
     AreaItem, Capture, CopyBackend, CopyLock, Epoch, Holders, Moved, PruneCapture, RootRemoval, Size,
 };
@@ -80,24 +84,49 @@ impl CopyBackend for DiskBackend {
         self.capture_generation(trees, generation, since, mode)
     }
 
-    /// A directory cannot tell which generations were written since a capture without a walk, so it lists every
-    /// generation loom built that is still in its area, each at the same epoch: a capture of one that holds nothing
-    /// new changes nothing.
+    /// Lists the watched generations still in the area, after one holder scan of them and of the copy's name: a
+    /// generation a process holds is watched again, and the files the scan finds writable under each place wait for
+    /// that place's next capture.
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>> {
         let wanted = Place::of(place)?;
         let Some(copy) = self.copies.values().find(|c| c.place == wanted) else { return Ok(vec![]) };
-        let mut written = vec![];
+        let mut retired = vec![];
         for (generation, made) in copy.area.build_log()? {
-            let Some(made) = made else { continue };
-            if copy.area.path_of(&made, Some(generation))?.is_some() {
-                written.push((generation, Epoch(0)));
+            if let Some(made) = made
+                && let Some(at) = copy.area.path_of(&made, Some(generation))?
+            {
+                retired.push((generation, copy.area.path.join(at)));
+            }
+        }
+        let name = wanted.parent.join(&wanted.name);
+        let roots: Vec<PathBuf> = retired.iter().map(|(_, path)| path.clone()).chain([name]).collect();
+        let scan = Scan::of(&roots);
+        *self.writable.borrow_mut() = roots.iter().map(|root| (root.clone(), scan.writable(root))).collect();
+        let watches = copy.area.watches();
+        let mut written = vec![];
+        for (generation, path) in retired {
+            let io = |e| Error::io(format!("the watch on generation {generation}"))(e);
+            let sightings = watches.of(generation).map_err(io)?;
+            if !scan.holders(&path).seen.is_empty() {
+                let sightings = sightings.unwrap_or(0) + 1;
+                watches.set(generation, sightings).map_err(io)?;
+                written.push((generation, watch::epoch(sightings, true)));
+            } else if let Some(sightings) = sightings {
+                written.push((generation, watch::epoch(sightings, false)));
             }
         }
         Ok(written)
     }
 
-    /// Nothing to record: every generation stays listed.
-    fn captured(&mut self, _generation: &Gen, _epoch: Epoch) -> Result<()> {
+    /// Ends the generation's watch when the capture was listed with no holder in sight and none has been seen since.
+    fn captured(&mut self, generation: &Gen, epoch: Epoch) -> Result<()> {
+        let identity = binding::identity_of(&generation.binding)?;
+        let watches = self.copy_of(&identity)?;
+        let watches = watches.area.watches();
+        let io = |e| Error::io(format!("the watch on generation {}", generation.id))(e);
+        if watch::ends(epoch, watches.of(generation.id).map_err(io)?) {
+            watches.end(generation.id).map_err(io)?;
+        }
         Ok(())
     }
 

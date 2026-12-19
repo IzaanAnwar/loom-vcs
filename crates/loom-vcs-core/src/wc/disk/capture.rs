@@ -48,8 +48,11 @@ impl DiskBackend {
         let records = copy.area.records();
         let taken = records.start(generation.id, &self.settings.stamp)?;
         let last = records.of(generation.id, since, taken)?;
-        let writable = match (&last, copy.path_of(&super::binding::identity_of(&generation.binding)?)?) {
-            (Some(_), Some(path)) => Scan::of(std::slice::from_ref(&path)).writable(&path),
+        let path = copy.path_of(&super::binding::identity_of(&generation.binding)?)?;
+        let listed = path.as_ref().and_then(|path| self.writable.borrow_mut().remove(path));
+        let writable = match (&last, path, listed) {
+            (_, _, Some(listed)) => listed,
+            (Some(_), Some(path), None) => Scan::of(std::slice::from_ref(&path)).writable(&path),
             _ => HashSet::new(),
         };
         let tracked = Tracked::of(trees, since)?;

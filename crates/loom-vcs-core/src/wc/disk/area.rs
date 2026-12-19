@@ -14,6 +14,7 @@ use super::binding::Entry;
 use super::identity::{AreaId, Identity};
 use super::stats::Records;
 use super::sys::{self, Dir};
+use super::watch::Watches;
 use crate::lanes::backend::{AreaItem, CopyLock};
 use crate::lanes::decide::area::{AreaEntry, Logged};
 use crate::lanes::ids::{GenId, hex};
@@ -86,6 +87,18 @@ impl Area {
     /// The stat records of the copy's generations.
     pub fn records(&self) -> Records<'_> {
         Records { dir: &self.stats, boot: sys::boot_id() }
+    }
+
+    /// Which of the copy's generations a save reads.
+    pub fn watches(&self) -> Watches<'_> {
+        Watches { dir: &self.stats }
+    }
+
+    /// Removes what the area keeps about a generation, once the generation is gone.
+    pub fn forget(&self, generation: GenId) -> Result<()> {
+        let io = |e| Error::io(format!("forget generation {generation}"))(e);
+        self.records().remove(generation).map_err(io)?;
+        self.watches().end(generation).map_err(io)
     }
 
     /// The copy lock, or `Unavailable` at once if another process holds it.

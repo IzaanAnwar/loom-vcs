@@ -57,6 +57,7 @@ impl DiskBackend {
         let taken = records.start(generation, &self.settings.stamp)?;
         // A record that cannot be written costs the first save a full read, never the build its result.
         let _ = records.keep(generation, &Record { tree: target.clone(), taken, files: written });
+        copy.area.watches().set(generation, 0).map_err(Error::io(format!("watch generation {generation}")))?;
         sys::flush_volume(&copy.area.slots).map_err(Error::io("flush a build"))?;
         Ok(Some(Entry::Generation(identity).binding()))
     }

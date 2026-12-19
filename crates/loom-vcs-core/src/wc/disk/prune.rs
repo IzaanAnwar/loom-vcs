@@ -31,7 +31,7 @@ impl DiskBackend {
         let copy = self.copy(place)?;
         let identity = super::binding::identity_of(&retired.generation.binding)?;
         let Some(at) = copy.area.path_of(&identity, Some(retired.slot))? else {
-            copy.area.records().remove(retired.generation.id).map_err(Error::io("remove a stat record"))?;
+            copy.area.forget(retired.generation.id)?;
             return Ok((Location::Nowhere, String::new()));
         };
         if at.starts_with("slots/") {
@@ -213,7 +213,7 @@ impl DiskBackend {
         let io = |e| Error::io("flush the prune area")(e);
         copy.area.prune.sync().map_err(io)?;
         sys::fence(&copy.area.prune).map_err(io)?;
-        copy.area.records().remove(generation.id).map_err(Error::io("remove a stat record"))?;
+        copy.area.forget(generation.id)?;
         Ok(RootRemoval::Removed)
     }
 

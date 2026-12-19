@@ -41,6 +41,7 @@ mod recovery;
 mod scale;
 
 use loom_vcs_core::Error;
+use loom_vcs_core::lanes::backend::HeldBy;
 use loom_vcs_core::lanes::decide::Obstruction;
 use loom_vcs_core::lanes::engine::{Behind, Chain, Op, Step, Why};
 use loom_vcs_core::lanes::history::{ChangeTree, History};
@@ -136,6 +137,7 @@ fn late_writes_during_the_chained_update_are_carried_and_reported_as_behind<D: D
     store.move_change(&[("a.txt", "2")]);
 
     let outside = store.outside.clone();
+    outside.hold(&first, HeldBy::CurrentDirectory).unwrap();
     let mut lanes = store.lanes();
     let mut run = lanes.start(copy, Op::Update).unwrap();
     run_to(&mut run, Step::WindowCapture);
@@ -361,6 +363,54 @@ fn a_write_through_a_live_mapping_reaches_the_change_while_the_record_holds() {
     assert_eq!(saved_reads(&mut store, copy), 1, "only the mapped file is read");
     assert_eq!(store.change_file("a.txt").as_deref(), Some("mmmm"));
     unsafe { libc::munmap(mapped, 4) };
+}
+
+/// A save reads a retired generation only while a process holds it, and once more after the last one lets go, so what
+/// a save costs follows what is in use, not how many generations the copy has had.
+#[cfg(unix)]
+#[test]
+fn a_save_reads_a_retired_generation_only_while_a_process_holds_it_and_once_after() {
+    use loom_vcs_core::lanes::backend::CopyBackend as _;
+    let mut store = Store::<on_disk::Directory>::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let place = store.lane(copy).place;
+    let mut retired = vec![];
+    for text in ["2", "3", "4"] {
+        retired.push(store.lane(copy).live.unwrap().binding);
+        store.move_change(&[("a.txt", text)]);
+        store.lanes().update(copy).unwrap();
+    }
+    let listed = |store: &Store<on_disk::Directory>| store.backend.written(&place).unwrap().len();
+    assert_eq!(listed(&store), 0, "each was read once after it retired, and no process holds any");
+
+    store.outside.hold(&retired[0], HeldBy::CurrentDirectory).unwrap();
+    assert_eq!(listed(&store), 1, "a process holds it");
+    store.lanes().update(copy).unwrap();
+    assert_eq!(listed(&store), 1, "still held after a save read it");
+    store.outside.release(&retired[0]).unwrap();
+    assert_eq!(listed(&store), 1, "read once more after its last holder left");
+    store.lanes().update(copy).unwrap();
+    assert_eq!(listed(&store), 0);
+}
+
+/// A process that writes into a retired generation and lets go before the next save is not seen by that save: the
+/// write waits in the generation, and the prune saves it into the change before freeing it.
+#[cfg(unix)]
+#[test]
+fn a_write_by_a_process_gone_before_the_save_is_saved_by_the_prune() {
+    use loom_vcs_core::lanes::engine::{Disposition, PruneOptions, prune};
+    let mut store = Store::<on_disk::Directory>::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let old = store.lane(copy).live.unwrap().binding;
+    store.move_change(&[("a.txt", "2")]);
+    store.lanes().update(copy).unwrap();
+    store.outside.write(&old, "late.txt", Some(b"late")).unwrap();
+
+    store.lanes().update(copy).unwrap();
+    assert_eq!(store.change_file("late.txt"), None, "no save read the generation");
+    let report = prune(&mut store.history, &mut store.backend, copy, PruneOptions::default()).unwrap();
+    assert_eq!(report.generations[0].disposition, Disposition::Freed, "{report:?}");
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
 }
 
 /// On the volume's own clock a save reads at most every file, and what was written reaches the change.

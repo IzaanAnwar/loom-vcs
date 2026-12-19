@@ -18,8 +18,8 @@
 //! The residue is a write that moves no stamp: through a shared mapping (APFS moves neither time until the mapping
 //! goes; Linux only at the first write to a page since it was last written back) or through a descriptor opened with
 //! `O_NOCMTIME`. While the record holds, a save misses it, and the next update would build from a tree without it. So
-//! every capture first scans the processes of this user, and reads each file one of them can write that way, whatever
-//! the record says. What remains is a process the scan cannot see (another user's), or one that maps or opens a file
+//! the scan of this user's processes a save starts with also names each file one of them can write that way, and the
+//! capture reads those whatever the record says. What remains is a process the scan cannot see (another user's), or one that maps or opens a file
 //! after the scan, writes and lets go before the next: the update's new generation lacks that write, the one it retires
 //! keeps it, and a prune, which never trusts a record, saves it into the change.
 

@@ -29,8 +29,8 @@ pub struct Directory {
     moved: Rc<RefCell<Vec<(Binding, PathBuf)>>>,
     /// Files made unreadable: loom cannot open them, but the test still reads them as their owner would.
     unreadable: Rc<RefCell<Vec<(Binding, String)>>>,
-    /// Descriptors a holder keeps open until the test ends.
-    held: Rc<RefCell<Vec<Held>>>,
+    /// What each holder keeps open, until it lets go or the test ends.
+    held: Rc<RefCell<Vec<(Binding, Held)>>>,
 }
 
 /// 2100-01-01.
@@ -201,7 +201,12 @@ impl Disk for Directory {
             }
             _ => Held::Descriptor(std::fs::File::open(root.join(".")).unwrap()),
         };
-        self.held.borrow_mut().push(held);
+        self.held.borrow_mut().push((generation.clone(), held));
+        Ok(())
+    }
+
+    fn release(&self, generation: &Binding) -> Result<()> {
+        self.held.borrow_mut().retain(|(held, _)| held != generation);
         Ok(())
     }
 }

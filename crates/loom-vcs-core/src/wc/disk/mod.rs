@@ -12,7 +12,7 @@
 //! - `sys`: the handle-relative system calls; `identity`, `binding`: what names a generation and a place.
 //! - `area`: the private area, its build log and its locks; `settled`: what the last sweep judged.
 //! - `walk`, `read`, `capture`: reading a generation into trees; `stats`: what the last read saw, so the next reads
-//!   only what changed; `build`: making one.
+//!   only what changed; `watch`: which retired generations a save reads; `build`: making one.
 //! - `prune`: saving a retired generation and removing only what was saved; `holders`: the processes seen holding one.
 //! - `probe`: what the volume can do, tried once; `points`: where inside a step a crash test stops or acts.
 
@@ -32,8 +32,10 @@ mod settled;
 mod stats;
 mod sys;
 mod walk;
+mod watch;
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -97,11 +99,14 @@ pub struct DiskBackend {
     settings: Settings,
     /// Each copy this process has opened, by its area's id, so a generation's identity leads to its copy.
     copies: HashMap<AreaId, Rc<Copy>>,
+    /// What the last listing's holder scan found writable under each generation it looked at, by the generation's
+    /// path, each kept for that generation's next capture only.
+    writable: RefCell<HashMap<PathBuf, HashSet<String>>>,
 }
 
 impl DiskBackend {
     pub fn new(settings: Settings) -> Self {
-        Self { settings, copies: HashMap::new() }
+        Self { settings, copies: HashMap::new(), writable: RefCell::default() }
     }
 
     pub fn settings(&self) -> &Settings {

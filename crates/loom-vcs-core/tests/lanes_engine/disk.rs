@@ -43,6 +43,8 @@ pub trait Disk: Clone + Sized {
     fn replace_slot(&self, place: &Binding, generation: GenId, files: &[(&str, &[u8])]) -> Result<()>;
     /// A process starts holding the generation.
     fn hold(&self, generation: &Binding, how: HeldBy) -> Result<()>;
+    /// Every process holding the generation lets go of it.
+    fn release(&self, generation: &Binding) -> Result<()>;
 }
 
 impl Disk for Outside {
@@ -106,5 +108,9 @@ impl Disk for Outside {
 
     fn hold(&self, generation: &Binding, how: HeldBy) -> Result<()> {
         Outside::hold(self, generation, how)
+    }
+
+    fn release(&self, generation: &Binding) -> Result<()> {
+        Outside::release(self, generation)
     }
 }
