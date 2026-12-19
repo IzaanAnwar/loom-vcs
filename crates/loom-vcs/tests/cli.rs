@@ -124,7 +124,7 @@ fn every_command_has_a_schema_and_every_schema_a_command() {
 }
 
 #[test]
-fn a_debug_build_takes_its_clock_from_the_environment() {
+fn a_test_build_takes_its_clock_from_the_environment() {
     let h = Harness::default();
     let output =
         h.command(h.home(), &["help", "git", "--json"]).env("LOOM_VCS_NOW", "yesterday").output().expect("runs");
