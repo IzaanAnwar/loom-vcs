@@ -23,8 +23,8 @@ use jj_lib::settings::SignBehavior;
 use jj_lib::transaction::UnpublishedOperation;
 use jj_lib::working_copy::SnapshotOptions;
 
+use super::carry::apply_capture;
 use super::place::{self, Difference, differences, files_only, on_disk};
-use super::rewrite::apply_capture;
 use super::{Provenance, Repo, Rev, SnapshotOutcome, Writer, block_on, nested, restack, write_unique};
 use crate::engine::store_git::durable;
 use crate::error::{EngineContext as _, Error, Result};

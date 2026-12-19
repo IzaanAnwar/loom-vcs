@@ -1,6 +1,7 @@
 //! The model over any store: changes, working copies, snapshots, rebase, conflicts as data and the operation log.
 //! Everything outside the engine sees only the types declared here.
 
+mod carry;
 mod diff;
 mod invariants;
 mod landing;
@@ -36,11 +37,10 @@ use jj_lib::settings::UserSettings;
 use jj_lib::signing::{Signer, SigningBackend};
 use jj_lib::transaction::Transaction;
 
-pub(in crate::engine) use self::invariants::Immutable;
+pub(in crate::engine) use self::carry::{apply_capture, save_tree, write_backup};
+use self::carry::{restack, write_unique};
+pub(in crate::engine) use self::invariants::{Immutable, only_commit, visible_commits};
 pub(in crate::engine) use self::publisher::Writer;
-pub(in crate::engine) use self::revs::{only_commit, visible_commits};
-pub(in crate::engine) use self::rewrite::{apply_capture, save_tree, write_backup};
-use self::rewrite::{restack, write_unique};
 pub use self::settings::{Identity, StoreOptions};
 pub use self::signing::{SignCallback, SignFn};
 use super::store::{BackendKind, FsckDepth, FsckReport};
@@ -888,6 +888,16 @@ impl Repo {
             jj_lib::op_store::RefTarget::normal(commit.id().clone()),
         );
         writer.commit(tx, &format!("set bookmark {bookmark}"))?;
+        Ok(())
+    }
+
+    /// Abandons a change: its commit is hidden, and what was above it moves onto its parents.
+    pub fn abandon(&self, rev: &Rev<'_>, provenance: &Provenance) -> Result<()> {
+        let writer = self.write(provenance)?;
+        let commit = self.resolve(&writer.head, rev)?;
+        let mut tx = writer.head.start_transaction();
+        tx.repo_mut().record_abandoned_commit(&commit);
+        writer.commit(tx, &format!("abandon change {}", commit.change_id().reverse_hex()))?;
         Ok(())
     }
 
