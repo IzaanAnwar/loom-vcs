@@ -10,15 +10,16 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use loom_vcs_core::lanes::decide::prune::State as PruneState;
 use loom_vcs_core::lanes::engine::{Op as EngineOp, Paused, Report, Step as EngineStep};
-use loom_vcs_core::lanes::history::FileBytes;
+use loom_vcs_core::lanes::history::{FileBytes, History};
 use loom_vcs_core::lanes::ids::{CopyId, GenId};
 use loom_vcs_core::lanes::lane::{self, Binding, Gen, Lane as EngineLane, PendingKind};
 use loom_vcs_core::lanes::memory::{Act, AreaView, During};
 
-use super::world::{LaneState, Op, Process, Step, World};
+use super::world::{CONFLICT, LaneState, Op, Process, Step, World};
 use super::{Action, Scenario};
-use crate::fixture::Store;
+use crate::fixture::{Store, text};
 use crate::ns::{Entry, Num, Place};
 
 /// The tracked file whose value the model follows.
@@ -75,11 +76,14 @@ impl Replay {
             Scenario::Create => store.lanes().reserve("copy", &change).unwrap(),
             Scenario::Update | Scenario::Archive => store.create("copy"),
         };
+        // The model's Archive starts after an update that left the tracked file as it was; the others start from a
+        // change that moved it.
         if scenario == Scenario::Archive {
-            store.move_change(&[(FILE, "moved")]);
+            store.move_change(&[(FILE, "0"), ("other.txt", "moved")]);
             assert!(store.lanes().update(copy).unwrap().published);
+        } else {
+            store.move_change(&[(FILE, "1")]);
         }
-        store.move_change(&[(FILE, "1")]);
         let lane = store.lane(copy);
         let mut replay = Self {
             place: lane.place.clone(),
@@ -255,6 +259,32 @@ impl Replay {
         for (n, slot) in numbered {
             assert!(view.slots.contains_key(slot), "{at}: the model has slot {n}, the engine has not");
         }
+        self.check_values(model, &retired, at);
+    }
+
+    /// The bytes behind the records: the change's file, the last capture of each generation carried into it, and the
+    /// file at the name. Records can all agree while a capture or a carry saved the wrong bytes.
+    fn check_values(&self, model: &World, retired: &[lane::Retired], at: &str) {
+        let trees = self.store.history.trees();
+        let change = self.store.change_file(FILE).map(value);
+        assert_eq!(change, Some(model.lane.tree.to_string()), "{at}: the change");
+        for (n, recorded) in &model.lane.retired {
+            let id = self.numbers[n];
+            let engine = retired.iter().find(|r| r.generation.id == id).expect("compared above");
+            assert_eq!(engine.prune, PruneState::Retired, "{at}: retired {n} is not being pruned");
+            // A build never published goes to a backup whole when pruned, from what the sweep could know of it, and
+            // the model does not follow backups.
+            if !recorded.carry {
+                continue;
+            }
+            let captured = trees.file(&engine.last_capture, FILE).unwrap().map(|file| value(text(file.bytes)));
+            assert_eq!(captured, Some(recorded.seen.to_string()), "{at}: retired {n}'s last capture");
+        }
+        if let Some(Entry::Gen(g)) = model.names.at(Place::Name) {
+            let engine =
+                self.store.outside.read_at_name(trees, &self.place, FILE).unwrap().map(|bytes| value(text(bytes)));
+            assert_eq!(engine, Some(model.content[&g].value.to_string()), "{at}: the file at the name");
+        }
     }
 
     /// The model's entry for what the engine holds at a place.
@@ -386,6 +416,12 @@ fn engine_step(step: Step) -> EngineStep {
         Step::DropNext => EngineStep::DropNext,
         Step::RenameBack => EngineStep::RenameBack,
     }
+}
+
+/// The model's value for a file's text: the model writes every conflict as one value, the memory history both sides
+/// between markers.
+fn value(text: String) -> String {
+    if text.starts_with("<<<<<<< change\n") { CONFLICT.to_string() } else { text }
 }
 
 fn theirs() -> Vec<(String, FileBytes)> {
