@@ -8,6 +8,7 @@ use std::io;
 use super::DiskBackend;
 use super::area;
 use super::sys::{self, Dir, Fence};
+use crate::wc::clone::{self, At, Rung};
 use crate::{Error, Result};
 
 /// What the volume did when tried.
@@ -61,8 +62,9 @@ fn try_each(dir: &Dir) -> Result<Probe> {
         Err(e) if unsupported(&e) => false,
         Err(e) => return Err(io("exchange two probe files")(e)),
     };
-    let clone = match dir.clone_to(c"a", dir, c"c") {
-        Ok(()) => true,
+    let ladder = clone::file_ladder();
+    let clone = match clone::clone_file_at(At::new(dir, c"a"), At::new(dir, c"c"), 0o600, &ladder[..1]) {
+        Ok(rung) => rung != Rung::Copy,
         Err(e) if unsupported(&e) || e.raw_os_error() == Some(libc::EXDEV) => false,
         Err(e) => return Err(io("clone a probe file")(e)),
     };

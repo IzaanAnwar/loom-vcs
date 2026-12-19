@@ -14,6 +14,7 @@ use super::{Copy, DiskBackend, area};
 use crate::lanes::history::{File, FileKind, Trees};
 use crate::lanes::ids::{GenId, TreeId};
 use crate::lanes::lane::{Binding, Gen};
+use crate::wc::clone::{self, At};
 use crate::{Error, Result};
 
 /// The mode of a directory a build makes.
@@ -113,7 +114,7 @@ fn carry_cache(from: &Dir, writer: &mut Writer, listed: &Listed) -> Result<()> {
     let io = |e| Error::io(&listed.path)(e);
     let Some((from_dir, name)) = from.parent_of(&listed.path).map_err(io)? else { return Ok(()) };
     let (to_dir, to_name) = writer.parent(&listed.path)?;
-    match from_dir.clone_to(&name, to_dir, &to_name) {
+    match from_dir.clone_dir_to(&name, to_dir, &to_name) {
         Ok(()) => Ok(()),
         Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EXDEV | libc::EOPNOTSUPP)) => Ok(()),
         Err(e) => Err(io(e)),
@@ -126,17 +127,12 @@ fn same(now: Option<Stat>, listed: &Stat) -> bool {
     })
 }
 
-/// Clones an entry where the volume can, and copies it otherwise, keeping its mode and time so a tool sees the same
-/// file it made.
+/// Clones an entry down the file ladder, keeping its mode and time so a tool sees the same file it made.
 fn copy_entry(from: &Dir, name: &CStr, to: &Dir, to_name: &CStr, stat: &Stat) -> std::io::Result<()> {
     if stat.kind == Kind::Symlink {
         return to.symlink_at(&from.read_link_at(name)?, to_name);
     }
-    if from.clone_to(name, to, to_name).is_err() {
-        let mut source = from.open_file_at(name)?;
-        let mut copy = to.create_file_at(to_name, &[], stat.mode as libc::mode_t)?;
-        std::io::copy(&mut source, &mut copy)?;
-    }
+    clone::clone_file_at(At::new(from, name), At::new(to, to_name), stat.mode as libc::mode_t, clone::file_ladder())?;
     to.set_mtime_at(to_name, stat.mtime)
 }
 

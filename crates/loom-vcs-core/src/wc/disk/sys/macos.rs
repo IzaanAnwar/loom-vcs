@@ -20,8 +20,8 @@ fn rename(from_dir: &Dir, from: &CStr, to_dir: &Dir, to: &CStr, flags: libc::c_u
     check(unsafe { libc::renameatx_np(from_dir.fd(), from.as_ptr(), to_dir.fd(), to.as_ptr(), flags) })
 }
 
-/// One `clonefileat`: a file, or a whole directory tree, cloned item by item.
-pub fn clone(from_dir: &Dir, from: &CStr, to_dir: &Dir, to: &CStr) -> io::Result<()> {
+/// One `clonefileat` of a whole directory tree, cloned item by item.
+pub fn clone_dir(from_dir: &Dir, from: &CStr, to_dir: &Dir, to: &CStr) -> io::Result<()> {
     check(unsafe { libc::clonefileat(from_dir.fd(), from.as_ptr(), to_dir.fd(), to.as_ptr(), CLONE_NOFOLLOW) })
 }
 

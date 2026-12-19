@@ -25,6 +25,12 @@ pub struct Dir(OwnedFd);
 
 const DIR_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
+impl AsRawFd for Dir {
+    fn as_raw_fd(&self) -> libc::c_int {
+        self.0.as_raw_fd()
+    }
+}
+
 impl Dir {
     /// Opens an absolute directory path. Only the last component is protected from links: callers open their roots
     /// (the store, the copies' parent) this way and everything below through `open_at`.
@@ -185,10 +191,10 @@ impl Dir {
         platform::rename_no_replace(self, from, dir, to)
     }
 
-    /// Clones `from` here to `to` in `dir` sharing its blocks: a whole directory tree on APFS, a regular file
-    /// elsewhere. Fails where the volume cannot clone.
-    pub fn clone_to(&self, from: &CStr, dir: &Dir, to: &CStr) -> io::Result<()> {
-        platform::clone(self, from, dir, to)
+    /// Clones the directory tree `from` here to `to` in `dir`, sharing its blocks. Fails where the volume cannot
+    /// clone a directory, which is everywhere but APFS.
+    pub fn clone_dir_to(&self, from: &CStr, dir: &Dir, to: &CStr) -> io::Result<()> {
+        platform::clone_dir(self, from, dir, to)
     }
 
     /// When `name` was made, without following a link: with the inode number it names one directory for its whole

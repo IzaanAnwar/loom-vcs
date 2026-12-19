@@ -244,6 +244,32 @@ fn a_save_takes_the_publisher_lock_after_three_lost_compares_so_busy_writers_can
     }
 }
 
+/// On a volume that refuses to clone, an update carries each ignored file down the ladder to a copy, whole and with its
+/// time, so a tool sees the file it made.
+#[cfg(feature = "test-fault")]
+#[test]
+fn a_volume_that_refuses_to_clone_carries_every_file_whole_by_copying() {
+    use loom_vcs_core::wc::clone::{file_ladder, refusing};
+    let mut store = Store::<disk::Directory>::with(&[("a.txt", "1")]);
+    store.ignore("target/");
+    let copy = store.create("main");
+    let big = "x".repeat(300_000);
+    store.write(copy, "target/big", &big);
+    store.write(copy, "target/out", "built");
+    store.move_change(&[("a.txt", "2")]);
+    let at_name = loom_vcs_core::wc::disk::DiskBackend::path_of(&store.lane(copy).place).unwrap();
+    let modified = || std::fs::metadata(at_name.join("target/big")).unwrap().modified().unwrap();
+    let written = modified();
+
+    let clone_rungs = &file_ladder()[..file_ladder().len() - 1];
+    let report = refusing(clone_rungs, || store.lanes().update(copy).unwrap());
+    assert!(report.published, "{report:?}");
+    assert_eq!(store.read(copy, "a.txt").as_deref(), Some("2"));
+    assert_eq!(store.read(copy, "target/big").as_deref(), Some(big.as_str()));
+    assert_eq!(store.read(copy, "target/out").as_deref(), Some("built"));
+    assert_eq!(modified(), written, "a tool sees the file it made");
+}
+
 on_both_backends!(
     a_new_copy_shows_its_change_and_an_update_publishes_where_the_change_moved,
     edits_in_the_copy_reach_the_change_before_the_copy_moves_on,

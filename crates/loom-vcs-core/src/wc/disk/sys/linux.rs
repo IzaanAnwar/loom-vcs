@@ -1,10 +1,9 @@
-//! Linux: `renameat2` with `RENAME_EXCHANGE` and `RENAME_NOREPLACE`, `FICLONE` per file and `statx` birth times.
+//! Linux: `renameat2` with `RENAME_EXCHANGE` and `RENAME_NOREPLACE`, and `statx` birth times.
 
 use std::ffi::CStr;
 use std::io;
-use std::os::fd::AsRawFd;
 
-use super::{Dir, Fence, Kind, Time, check};
+use super::{Dir, Fence, Time, check};
 
 pub fn exchange(from_dir: &Dir, from: &CStr, to_dir: &Dir, to: &CStr) -> io::Result<()> {
     rename(from_dir, from, to_dir, to, libc::RENAME_EXCHANGE)
@@ -18,21 +17,9 @@ fn rename(from_dir: &Dir, from: &CStr, to_dir: &Dir, to: &CStr, flags: libc::c_u
     check(unsafe { libc::renameat2(from_dir.fd(), from.as_ptr(), to_dir.fd(), to.as_ptr(), flags) })
 }
 
-/// `FICLONE` of one regular file into a new file. Linux has no directory clone; a link is never cloned.
-pub fn clone(from_dir: &Dir, from: &CStr, to_dir: &Dir, to: &CStr) -> io::Result<()> {
-    match from_dir.stat_at(from)? {
-        Some(stat) if stat.kind == Kind::File => {}
-        _ => return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
-    }
-    let source = from_dir.open_file_at(from)?;
-    let target = to_dir.create_file_at(to, &[], 0o600)?;
-    if let Err(e) = check(unsafe { libc::ioctl(target.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) }) {
-        let _ = to_dir.unlink_at(to);
-        return Err(e);
-    }
-    let mode = source.metadata()?.permissions();
-    target.set_permissions(mode)?;
-    Ok(())
+/// Linux has no directory clone.
+pub fn clone_dir(_: &Dir, _: &CStr, _: &Dir, _: &CStr) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
 }
 
 /// `None` on a file system that does not report a birth time to `statx`: an inode number alone may be reused.
