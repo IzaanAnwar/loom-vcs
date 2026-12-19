@@ -30,7 +30,7 @@ pub struct Directory {
     /// Files made unreadable: loom cannot open them, but the test still reads them as their owner would.
     unreadable: Rc<RefCell<Vec<(Binding, String)>>>,
     /// Descriptors a holder keeps open until the test ends.
-    held: Rc<RefCell<Vec<std::fs::File>>>,
+    held: Rc<RefCell<Vec<Held>>>,
 }
 
 /// 2100-01-01, in nanoseconds since the Unix epoch.
@@ -184,12 +184,55 @@ impl Disk for Directory {
         Ok(())
     }
 
-    /// The test process itself holds the generation, through a descriptor whatever `how` says: it cannot change its
-    /// own directory without moving every other test's too.
-    fn hold(&self, generation: &Binding, _: HeldBy) -> Result<()> {
-        let file = std::fs::File::open(self.generation(generation).join(".")).unwrap();
-        self.held.borrow_mut().push(file);
+    /// The test process itself holds the generation: through a shared mapping of one of its files whose descriptor
+    /// is closed, or else through a descriptor, since it cannot change its own directory without moving every other
+    /// test's too.
+    fn hold(&self, generation: &Binding, how: HeldBy) -> Result<()> {
+        let root = self.generation(generation);
+        let held = match how {
+            HeldBy::Mapping => {
+                let file = std::fs::read_dir(&root)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| p.is_file())
+                    .expect("a file to map");
+                Held::Mapping(Mapping::of(&std::fs::File::open(file).unwrap()))
+            }
+            _ => Held::Descriptor(std::fs::File::open(root.join(".")).unwrap()),
+        };
+        self.held.borrow_mut().push(held);
         Ok(())
+    }
+}
+
+/// What the test process holds a generation by, until the test ends.
+enum Held {
+    Descriptor(#[allow(dead_code, reason = "held open, never read")] std::fs::File),
+    Mapping(#[allow(dead_code, reason = "held mapped, never read")] Mapping),
+}
+
+/// A shared, read-only mapping of a whole file, unmapped when dropped.
+struct Mapping {
+    at: *mut libc::c_void,
+    len: usize,
+}
+
+impl Mapping {
+    fn of(file: &std::fs::File) -> Self {
+        use std::os::fd::AsRawFd as _;
+        let len = file.metadata().unwrap().len().max(1) as usize;
+        // SAFETY: a fresh mapping of an open file, read only; the descriptor may close once it is made.
+        let at =
+            unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), 0) };
+        assert_ne!(at, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+        Self { at, len }
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: `at` and `len` are this mapping's, unmapped only here.
+        unsafe { libc::munmap(self.at, self.len) };
     }
 }
 

@@ -101,6 +101,7 @@ fn a_generation_a_process_starts_using_before_the_walk_is_kept_whole<D: Disk>() 
     let report = resume(&mut store, paused).finish().unwrap().generations.remove(0);
     assert_eq!(report.disposition, Disposition::Kept(Kept::HeldBy), "{report:?}");
     assert_eq!(report.holders.seen.len(), 1, "{report:?}");
+    assert_eq!(report.holders.seen[0].how, HeldBy::Mapping, "{report:?}");
     assert_eq!(store.read_generation(&old, "late.txt").as_deref(), Some("late"), "nothing was removed");
     assert_eq!(store.read_generation(&old, "b.txt").as_deref(), Some("b"), "nothing was removed");
 

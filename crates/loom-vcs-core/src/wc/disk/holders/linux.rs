@@ -53,9 +53,28 @@ pub fn scan(roots: &[PathBuf]) -> (Vec<Holder>, bool) {
 
 fn mapping_paths(dir: &Path) -> Vec<PathBuf> {
     let maps = std::fs::read_to_string(dir.join("maps")).unwrap_or_default();
-    maps.lines()
-        .filter_map(|line| line.split_whitespace().nth(5))
-        .filter(|p| p.starts_with('/'))
-        .map(PathBuf::from)
-        .collect()
+    maps.lines().filter_map(mapped_path).collect()
+}
+
+/// The file a line of `/proc/<pid>/maps` maps: everything after the fifth field, which may hold spaces, with the
+/// kernel's escape of a newline undone and its mark of a deleted file dropped. `None` for an anonymous mapping.
+fn mapped_path(line: &str) -> Option<PathBuf> {
+    let path = line.splitn(6, char::is_whitespace).nth(5)?.trim_start();
+    let path = path.strip_suffix(" (deleted)").unwrap_or(path);
+    path.starts_with('/').then(|| PathBuf::from(path.replace("\\012", "\n")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mapped_path_is_read_whole_with_its_spaces() {
+        let line = "7f00-7f10 rw-s 00000000 08:01 1234                       /home/u/My Projects/a b.txt";
+        assert_eq!(mapped_path(line), Some(PathBuf::from("/home/u/My Projects/a b.txt")));
+        let deleted = "7f00-7f10 r--s 00000000 08:01 1234   /tmp/x\\012y (deleted)";
+        assert_eq!(mapped_path(deleted), Some(PathBuf::from("/tmp/x\ny")));
+        assert_eq!(mapped_path("7f00-7f10 rw-p 00000000 00:00 0"), None);
+        assert_eq!(mapped_path("7f00-7f10 rw-p 00000000 00:00 0                          [heap]"), None);
+    }
 }
