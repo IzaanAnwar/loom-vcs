@@ -1,0 +1,121 @@
+//! The lane engine: creating, updating and archiving copies, recovering an interrupted publish, and reclaiming
+//! retired generations (reclaim: planned, design under review), over any `History` and `CopyBackend`.
+//!
+//! Every operation is a run of steps in the order the model checker proved (`tests/lane_model`), and every decision is
+//! one of the `decide` functions the model calls. A run can stop after any step, as a killed process does; the next
+//! operation on the copy cleans its area and recovers first.
+
+mod area;
+mod reclaim;
+mod retired;
+mod run;
+mod transact;
+
+use crate::lanes::backend::CopyBackend;
+use crate::lanes::decide::Obstruction;
+use crate::lanes::history::{ChangeTree, History};
+use crate::lanes::ids::{ChangeId, CopyId, TreeId};
+use crate::lanes::lane::{Binding, Lane, LaneState};
+use crate::lanes::name_key::NameKey;
+use crate::{Error, Result};
+
+pub use self::reclaim::{ReclaimOutcome, Reclaimed, reclaim};
+pub use self::run::{Run, Step};
+
+/// What an operation on a copy did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    /// A generation was published at the copy's name.
+    pub published: bool,
+    /// What stopped the copy, or what a finished publish found. The copy is left for a person.
+    pub obstruction: Option<Obstruction>,
+    /// Entries loom did not make, found in the copy's area: kept, captured into backups and recorded.
+    pub foreign: Vec<Binding>,
+    /// Writes into the retired generation during the publish were found and published by one more update.
+    pub chained: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Create,
+    Update,
+    Archive,
+}
+
+/// Lane operations over one history and one backend.
+pub struct Lanes<'a> {
+    history: &'a mut dyn History,
+    backend: &'a mut dyn CopyBackend,
+}
+
+impl<'a> Lanes<'a> {
+    pub fn new(history: &'a mut dyn History, backend: &'a mut dyn CopyBackend) -> Self {
+        Self { history, backend }
+    }
+
+    /// Makes a copy named `name` that follows `change`. The name is claimed first, so two copies never share one.
+    pub fn create(&mut self, name: &str, change: &ChangeId) -> Result<(CopyId, Report)> {
+        let copy = self.reserve(name, change)?;
+        let report = self.start(copy, Op::Create)?.finish()?;
+        Ok((copy, report))
+    }
+
+    /// Publishes the change's tree into the copy, after carrying the copy's own edits into the change.
+    pub fn update(&mut self, copy: CopyId) -> Result<Report> {
+        self.start(copy, Op::Update)?.finish()
+    }
+
+    /// Closes the copy: its edits are carried into the change, the copy leaves its name, and the name is free again.
+    pub fn archive(&mut self, copy: CopyId) -> Result<Report> {
+        self.start(copy, Op::Archive)?.finish()
+    }
+
+    /// An operation as single steps, for a caller that stops between them.
+    pub fn start(&mut self, copy: CopyId, op: Op) -> Result<Run<'_>> {
+        Run::start(self.history, self.backend, copy, op)
+    }
+
+    pub fn lane(&self, copy: CopyId) -> Result<Lane> {
+        lane_at(self.history, copy)
+    }
+
+    /// Claims `name` for a new copy that follows `change`. The copy is made by a `Create` run.
+    pub fn reserve(&mut self, name: &str, change: &ChangeId) -> Result<CopyId> {
+        let name_key = NameKey::of(name)?;
+        let backend = &mut *self.backend;
+        let (copy, _) = transact::save(self.history, |c| {
+            if let Some(held) = c.lanes.copy_named(c.nodes, &name_key)? {
+                return Err(Error::Refused(format!("copy {held} already has the name {name:?}")));
+            }
+            let copy = CopyId(c.lanes.allocate());
+            let place = backend.place_for(copy, name)?;
+            let lane = Lane {
+                id: copy,
+                name_key: name_key.clone(),
+                place,
+                state: LaneState::Reserved,
+                change: change.clone(),
+                live: None,
+                pending: None,
+            };
+            c.put(&lane)?;
+            Ok(copy)
+        })?;
+        Ok(copy)
+    }
+}
+
+/// The copy's lane at the head.
+pub(super) fn lane_at(history: &dyn History, copy: CopyId) -> Result<Lane> {
+    let head = history.head()?;
+    head.lanes.lane(history.nodes(), copy)?.ok_or_else(|| Error::NotFound(format!("copy {copy}")))
+}
+
+/// The tree a copy should hold: its change's one visible commit.
+pub(super) fn wanted_tree(state: ChangeTree) -> std::result::Result<TreeId, Obstruction> {
+    match state {
+        ChangeTree::One(tree) => Ok(tree),
+        ChangeTree::Divergent => Err(Obstruction::ChangeDivergent),
+        ChangeTree::Gone => Err(Obstruction::ChangeGone),
+    }
+}

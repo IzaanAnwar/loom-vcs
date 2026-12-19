@@ -1,0 +1,122 @@
+//! Captures reach the change they belong to: through divergence, and from retired generations at every operation.
+
+use loom_vcs_core::lanes::decide::Obstruction;
+use loom_vcs_core::lanes::engine::{Op, Reclaimed, Step};
+use loom_vcs_core::lanes::history::{ChangeTree, History};
+
+use super::fixture::{Store, run_to};
+
+fn change_tree(store: &Store) -> ChangeTree {
+    let head = store.history.head().unwrap();
+    store.history.change_tree(&head, &store.change).unwrap()
+}
+
+/// An edit saved while the change has several visible commits waits in the copy, and reaches the change once a person
+/// picks one, even when the pick is the tree the copy last saw.
+#[test]
+fn an_edit_made_during_divergence_reaches_the_change_once_it_is_resolved() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let original = change_tree(&store);
+    let change = store.change.clone();
+    store.history.set_change(&change, ChangeTree::Divergent);
+    store.write(copy, "a.txt", "mine");
+
+    let report = store.lanes().update(copy).unwrap();
+    assert_eq!(report.obstruction, Some(Obstruction::ChangeDivergent));
+    store.history.set_change(&change, original);
+    let report = store.lanes().update(copy).unwrap();
+    assert_eq!(report.obstruction, None);
+    assert_eq!(store.change_file("a.txt").as_deref(), Some("mine"));
+    assert_eq!(store.read(copy, "a.txt").as_deref(), Some("mine"));
+}
+
+/// A write into a retired generation after the update that retired it reaches the change at the next operation,
+/// even one with nothing else to publish, and even when the window capture never ran.
+#[test]
+fn a_late_write_into_a_retired_generation_reaches_the_change_at_the_next_update() {
+    for stop_before_window in [false, true] {
+        let mut store = Store::with(&[("a.txt", "1")]);
+        let copy = store.create("main");
+        let old = store.lane(copy).live.unwrap().binding;
+        store.move_change(&[("a.txt", "2")]);
+        {
+            let mut lanes = store.lanes();
+            let mut run = lanes.start(copy, Op::Update).unwrap();
+            if stop_before_window {
+                run_to(&mut run, Step::WindowCapture);
+            } else {
+                run.finish().unwrap();
+            }
+        }
+        store.outside.write(&old, "late.txt", Some(b"late")).unwrap();
+
+        store.lanes().update(copy).unwrap();
+        assert_eq!(store.change_file("late.txt").as_deref(), Some("late"), "stopped: {stop_before_window}");
+        assert_eq!(store.read(copy, "late.txt").as_deref(), Some("late"), "stopped: {stop_before_window}");
+    }
+}
+
+/// An archive carries what was written into the copy's retired generations, as it carries the copy's own edits.
+#[test]
+fn an_archive_carries_late_writes_into_retired_generations() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let old = store.lane(copy).live.unwrap().binding;
+    store.move_change(&[("a.txt", "2")]);
+    store.lanes().update(copy).unwrap();
+    store.outside.write(&old, "late.txt", Some(b"late")).unwrap();
+
+    store.lanes().archive(copy).unwrap();
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
+}
+
+/// A retired generation whose change is divergent is kept, and says why; once a person resolves the change, the next
+/// reclaim carries its late write and frees it.
+#[test]
+fn a_generation_is_kept_while_its_change_is_divergent_and_freed_once_it_resolves() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let old = store.lane(copy).live.unwrap().binding;
+    store.move_change(&[("a.txt", "2")]);
+    store.lanes().update(copy).unwrap();
+    let resolved = change_tree(&store);
+    let change = store.change.clone();
+    store.history.set_change(&change, ChangeTree::Divergent);
+    store.outside.write(&old, "late.txt", Some(b"late")).unwrap();
+
+    let reclaim = |store: &mut Store| {
+        let outcomes = loom_vcs_core::lanes::engine::reclaim(&mut store.history, &mut store.backend, copy).unwrap();
+        outcomes.into_iter().map(|o| o.reclaimed).collect::<Vec<_>>()
+    };
+    assert_eq!(reclaim(&mut store), [Reclaimed::Kept("kept: change divergent".into())]);
+    assert_eq!(store.read_generation(&old, "late.txt").as_deref(), Some("late"));
+
+    store.history.set_change(&change, resolved);
+    assert_eq!(reclaim(&mut store), [Reclaimed::Freed]);
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
+    store.assert_no_leak(copy);
+}
+
+/// A write into a retired generation whose capture the change could not take, because it was divergent, is captured
+/// again at later operations until the change takes it.
+#[test]
+fn a_late_write_a_divergent_change_could_not_take_is_captured_again_once_it_resolves() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let old = store.lane(copy).live.unwrap().binding;
+    store.move_change(&[("a.txt", "2")]);
+    store.lanes().update(copy).unwrap();
+    let resolved = change_tree(&store);
+    let change = store.change.clone();
+
+    store.history.set_change(&change, ChangeTree::Divergent);
+    store.outside.write(&old, "late.txt", Some(b"late")).unwrap();
+    let report = store.lanes().update(copy).unwrap();
+    assert_eq!(report.obstruction, Some(Obstruction::ChangeDivergent));
+    store.lanes().update(copy).unwrap();
+
+    store.history.set_change(&change, resolved);
+    store.lanes().update(copy).unwrap();
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
+}
