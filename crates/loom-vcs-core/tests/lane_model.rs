@@ -2,6 +2,8 @@
 //! kills, power cuts and the outside world. The full protocol must hold every property; each weakened protocol, with
 //! one guard removed, must break one, which shows the guard is needed.
 
+#[path = "lane_model/divergence.rs"]
+mod divergence;
 #[path = "lanes_engine/fixture.rs"]
 #[allow(dead_code)]
 mod fixture;
@@ -16,7 +18,7 @@ mod publish;
 
 use std::collections::BTreeSet;
 
-use loom_vcs_core::lanes::engine::PruneStep;
+use loom_vcs_core::lanes::engine::{PruneStep, Step as EngineStep};
 use stateright::{Checker, Expectation, HasDiscoveries, Model as _, Path};
 
 use self::progress::ProgressModel;
@@ -163,27 +165,35 @@ fn the_engine_follows_the_model_on_each_example() {
         (PublishModel { scenario: Scenario::Create, faults: 1, plants: 1, ..quiet }, "recovers from a fault"),
     ];
     for (model, example) in cases {
-        publish::replay(model.scenario, path_to(model, example).into_vec());
+        let path = path_to(model, example).into_vec();
+        if let Err(divergence) = publish::replay(model.scenario, &path) {
+            panic!("{:?}, {example:?}: {divergence:?}\n{}", model.scenario, publish::describe(&path));
+        }
     }
 }
 
-/// A counterexample from a model with one guard removed does not replay: the engine keeps the guard, so the two part
-/// where the guard acts.
+/// A counterexample from a model with one guard removed does not replay: the engine keeps the guard, so the two agree
+/// up to the step where the guard acts and part there, on what the guard protects.
 #[test]
 fn the_engine_does_not_follow_a_counterexample_of_a_removed_guard() {
     let cases = [
-        (Weakening::NoTargetCheck, Scenario::Update, "settles"),
-        (Weakening::NoIdentityCheck, Scenario::Update, "settles"),
-        (Weakening::PendingAfterAct, Scenario::Create, "settles"),
-        (Weakening::NoNamedBuildRule, Scenario::Update, "one role"),
-        (Weakening::NoBuildLog, Scenario::Update, "foreign kept"),
+        (Weakening::NoTargetCheck, Scenario::Update, "settles", EngineStep::WritePending, "step"),
+        (Weakening::NoIdentityCheck, Scenario::Update, "settles", EngineStep::Check, "step"),
+        (Weakening::PendingAfterAct, Scenario::Create, "settles", EngineStep::Build, "step"),
+        (Weakening::NoNamedBuildRule, Scenario::Update, "one role", EngineStep::Cleanup, "retired"),
+        (Weakening::NoBuildLog, Scenario::Update, "foreign kept", EngineStep::Cleanup, "retired"),
     ];
-    for (weakening, scenario, property) in cases {
+    let mut parted_elsewhere = vec![];
+    for (weakening, scenario, property, step, field) in cases {
         let model = PublishModel { scenario, weakening, cuts: false, ..FULL };
         let path = path_to(model, property).into_vec();
-        let replayed = std::panic::catch_unwind(|| publish::replay(scenario, path));
-        assert!(replayed.is_err(), "the engine followed {weakening:?} to break {property:?}");
+        let divergence = publish::replay(scenario, &path)
+            .expect_err(&format!("the engine followed {weakening:?} to break {property:?}"));
+        if (divergence.step, divergence.field) != (Some(step), field) {
+            parted_elsewhere.push(format!("{weakening:?}: {divergence:?}\n{}", publish::describe(&path)));
+        }
     }
+    assert!(parted_elsewhere.is_empty(), "{}", parted_elsewhere.join("\n\n"));
 }
 
 #[test]

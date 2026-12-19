@@ -9,9 +9,10 @@
 //! copy's name and in its slots.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Debug;
 
 use loom_vcs_core::lanes::decide::prune::State as PruneState;
-use loom_vcs_core::lanes::engine::{Op as EngineOp, Paused, Report, Step as EngineStep};
+use loom_vcs_core::lanes::engine::{Op as EngineOp, Paused, Step as EngineStep};
 use loom_vcs_core::lanes::history::{FileBytes, History};
 use loom_vcs_core::lanes::ids::{CopyId, GenId};
 use loom_vcs_core::lanes::lane::{self, Binding, Gen, Lane as EngineLane, PendingKind};
@@ -19,6 +20,7 @@ use loom_vcs_core::lanes::memory::{Act, AreaView, During};
 
 use super::world::{CONFLICT, LaneState, Op, Process, Step, World};
 use super::{Action, Scenario};
+use crate::divergence::{Divergence, agree};
 use crate::fixture::{Store, text};
 use crate::ns::{Entry, Num, Place};
 
@@ -26,29 +28,37 @@ use crate::ns::{Entry, Num, Place};
 const FILE: &str = "a.txt";
 const THEIRS: &str = "theirs.txt";
 
-/// Replays `path` from its first state, comparing after every step. A difference names the path's steps.
-pub fn replay(scenario: Scenario, path: Vec<(World, Option<Action>)>) {
-    let steps: Vec<String> =
-        path.iter().map(|(w, action)| format!("{:?} {action:?}", w.process.as_ref().map(|p| p.at))).collect();
-    let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay_path(scenario, &path)));
-    if let Err(cause) = replayed {
+/// Replays `path` from its first state, comparing after every step. A fault of the harness panics with the path's
+/// steps; a difference between the engine and the model is the `Divergence`.
+pub fn replay(scenario: Scenario, path: &[(World, Option<Action>)]) -> Result<(), Divergence<EngineStep>> {
+    let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay_path(scenario, path)));
+    replayed.unwrap_or_else(|cause| {
         let last = path.last().map(|(w, _)| format!("{w:?}"));
         panic!(
             "{scenario:?}: {:?}\nsteps (at, action):\n{}\nlast: {last:?}",
             cause.downcast_ref::<String>(),
-            steps.join("\n")
-        );
-    }
+            describe(path)
+        )
+    })
 }
 
-fn replay_path(scenario: Scenario, path: &[(World, Option<Action>)]) {
+/// The path's actions, each with the model step it was taken at, for a report.
+pub fn describe(path: &[(World, Option<Action>)]) -> String {
+    let lines: Vec<String> =
+        path.iter().map(|(w, action)| format!("{:?} {action:?}", w.process.as_ref().map(|p| p.at))).collect();
+    lines.join("\n")
+}
+
+fn replay_path(scenario: Scenario, path: &[(World, Option<Action>)]) -> Result<(), Divergence<EngineStep>> {
     let mut replay = Replay::new(scenario);
-    replay.check(&path[0].0, "the start");
+    replay.check(&path[0].0, "the start")?;
     for (n, pair) in path.windows(2).enumerate() {
         let [(before, Some(action)), (after, _)] = pair else { unreachable!("each state but the last has an action") };
-        replay.apply(before, *action, after);
-        replay.check(after, &format!("action {n}, {action:?}"));
+        replay.action = n;
+        replay.apply(before, *action, after)?;
+        replay.check(after, &format!("action {n}, {action:?}"))?;
     }
+    Ok(())
 }
 
 struct Replay {
@@ -66,6 +76,9 @@ struct Replay {
     /// Acts of the outside world the memory backend does only once the engine makes its next build: until then the
     /// model's area is ahead of the engine's.
     deferred: bool,
+    /// The path's action being replayed, and the engine step that ran last.
+    action: usize,
+    last: Option<EngineStep>,
 }
 
 impl Replay {
@@ -95,6 +108,8 @@ impl Replay {
             foreign: HashMap::new(),
             moves: vec![],
             deferred: false,
+            action: 0,
+            last: None,
         };
         // The model's first generations: the live one is the last made.
         let retired = replay.store.retired(copy);
@@ -105,7 +120,7 @@ impl Replay {
         replay
     }
 
-    fn apply(&mut self, before: &World, action: Action, after: &World) {
+    fn apply(&mut self, before: &World, action: Action, after: &World) -> Result<(), Divergence<EngineStep>> {
         let outside = self.store.outside.clone();
         let inside = inside_build(before);
         match action {
@@ -118,7 +133,7 @@ impl Replay {
                 };
                 self.run = Some(self.store.lanes().start(self.copy, op).unwrap().pause());
             }
-            Action::Step => self.step(before, after),
+            Action::Step => return self.step(before, after),
             Action::Kill => self.run = None,
             Action::PowerCut { .. } => panic!("the memory backend keeps every name; replay paths without power cuts"),
             Action::Write(g) => {
@@ -164,33 +179,37 @@ impl Replay {
                 Some(_) => self.moves.push(after.lane.tree),
             },
         }
+        Ok(())
     }
 
     /// One step of the model, and the engine's step it stands for: none for the parts of a build before its fence.
-    fn step(&mut self, before: &World, after: &World) {
+    fn step(&mut self, before: &World, after: &World) -> Result<(), Divergence<EngineStep>> {
         let at = before.process.as_ref().expect("a running process").at;
         if matches!(at, Step::LogBuild | Step::MakeBuild) && after.process.is_some() {
-            return;
+            return Ok(());
         }
         let paused = self.run.take().expect("the engine runs too");
         let mut lanes = self.store.lanes();
         let mut run = lanes.resume(paused);
-        assert_eq!(run.at(), engine_step(at), "the model runs {at:?}");
+        let ran = run.at();
+        if ran != engine_step(at) {
+            self.run = Some(run.pause());
+            return self.agree("step", Some(engine_step(at)), Some(ran));
+        }
         let report = run.step().unwrap();
         let paused = run.pause();
+        self.last = Some(ran);
         if let (Some(slot), Some(p)) = (paused.archive_slot(), &after.process)
             && at == Step::Save
             && p.kind == PendingKind::Archive
         {
             self.learn(p.building, slot, None);
         }
-        match (report, &after.process) {
-            (None, Some(process)) => {
-                assert_eq!(paused.at(), engine_step(process.at), "after {at:?}");
-                self.run = Some(paused);
-            }
-            (Some(report), None) => self.ended(&report, after),
-            (report, process) => panic!("after {at:?} the engine reports {report:?} and the model runs {process:?}"),
+        let engine_next = if report.is_some() { None } else { Some(paused.at()) };
+        self.agree("step", after.process.as_ref().map(|p| engine_step(p.at)), engine_next)?;
+        match report {
+            Some(report) => self.agree("outcome", after.lane.obstruction, report.obstruction)?,
+            None => self.run = Some(paused),
         }
         if at == Step::BuildFence || engine_step(at) == EngineStep::Build {
             for tree in std::mem::take(&mut self.moves) {
@@ -199,14 +218,20 @@ impl Replay {
             assert_eq!(self.store.outside.scheduled(), 0, "after {at:?}, acts the engine's build never reached");
             self.deferred = false;
         }
+        Ok(())
     }
 
-    fn ended(&mut self, report: &Report, after: &World) {
-        assert_eq!(report.obstruction, after.lane.obstruction, "the run's end: {report:?}");
+    fn agree<T: PartialEq + Debug>(
+        &self,
+        field: &'static str,
+        model: T,
+        engine: T,
+    ) -> Result<(), Divergence<EngineStep>> {
+        agree(self.action, self.last, field, model, engine)
     }
 
     /// Matches the numbers and entries that appeared, then compares the lane record and the area.
-    fn check(&mut self, model: &World, at: &str) {
+    fn check(&mut self, model: &World, at: &str) -> Result<(), Divergence<EngineStep>> {
         let lane = self.store.lane(self.copy);
         let retired = self.store.retired(self.copy);
         let view = self.store.outside.area_view(&self.place).unwrap();
@@ -220,9 +245,9 @@ impl Replay {
             LaneState::Active => lane::LaneState::Active,
             LaneState::Archived => lane::LaneState::Archived,
         };
-        assert_eq!(lane.state, state, "{at}: state");
+        self.agree("state", state, lane.state)?;
         let live = model.lane.live.map(|(g, _)| ours(&self.numbers, g));
-        assert_eq!(lane.live.as_ref().map(|g| g.id), live, "{at}: live");
+        self.agree("live", live, lane.live.as_ref().map(|g| g.id))?;
         let pending = model.lane.pending.as_ref().map(|p| {
             let (next, prior) =
                 (p.next.map(|(g, _)| ours(&self.numbers, g)), p.prior.map(|(g, _)| ours(&self.numbers, g)));
@@ -232,7 +257,7 @@ impl Replay {
             .pending
             .as_ref()
             .map(|p| (p.kind, p.slot, p.next.as_ref().map(|g| g.id), p.prior.as_ref().map(|g| g.id)));
-        assert_eq!(engine_pending, pending, "{at}: pending");
+        self.agree("pending", pending, engine_pending)?;
         let model_retired: BTreeSet<_> = model
             .lane
             .retired
@@ -241,61 +266,61 @@ impl Replay {
             .collect();
         let engine_retired: BTreeSet<_> =
             retired.iter().map(|r| (r.generation.id, r.slot, r.change.is_some())).collect();
-        assert_eq!(engine_retired, model_retired, "{at}: retired");
+        self.agree("retired", model_retired, engine_retired)?;
 
         if self.deferred {
-            return;
+            return Ok(());
         }
-        assert_eq!(self.entry(view.name.as_ref(), at), model.names.at(Place::Name), "{at}: the name");
+        self.agree("the name", model.names.at(Place::Name), self.entry(view.name.as_ref())?)?;
         let back: BTreeMap<GenId, Num> = self.numbers.iter().map(|(n, id)| (*id, *n)).collect();
         for (slot, binding) in &view.slots {
-            let n = *back.get(slot).unwrap_or_else(|| panic!("{at}: slot {slot} is not in the model"));
-            assert_eq!(self.entry(Some(binding), at), model.names.at(Place::Slot(n)), "{at}: slot {n}");
+            let Some(n) = back.get(slot) else { return self.agree("slots", None, Some(*slot)) };
+            self.agree("slots", model.names.at(Place::Slot(*n)), self.entry(Some(binding))?)?;
         }
         let numbered = model.names.now().into_keys().filter_map(|place| match place {
-            Place::Slot(n) => self.numbers.get(&n).map(|slot| (n, slot)),
+            Place::Slot(n) => self.numbers.get(&n).map(|slot| (n, *slot)),
             Place::Name | Place::Away(_) => None,
         });
         for (n, slot) in numbered {
-            assert!(view.slots.contains_key(slot), "{at}: the model has slot {n}, the engine has not");
+            self.agree("slots", Some(n), view.slots.contains_key(&slot).then_some(n))?;
         }
-        self.check_values(model, &retired, at);
+        self.check_values(model, &retired)
     }
 
     /// The bytes behind the records: the change's file, the last capture of each generation carried into it, and the
     /// file at the name. Records can all agree while a capture or a carry saved the wrong bytes.
-    fn check_values(&self, model: &World, retired: &[lane::Retired], at: &str) {
+    fn check_values(&self, model: &World, retired: &[lane::Retired]) -> Result<(), Divergence<EngineStep>> {
         let trees = self.store.history.trees();
         let change = self.store.change_file(FILE).map(value);
-        assert_eq!(change, Some(model.lane.tree.to_string()), "{at}: the change");
+        self.agree("change", Some(model.lane.tree.to_string()), change)?;
         for (n, recorded) in &model.lane.retired {
             let id = self.numbers[n];
             let engine = retired.iter().find(|r| r.generation.id == id).expect("compared above");
-            assert_eq!(engine.prune, PruneState::Retired, "{at}: retired {n} is not being pruned");
+            self.agree("prune state", PruneState::Retired, engine.prune)?;
             // A build never published goes to a backup whole when pruned, from what the sweep could know of it, and
             // the model does not follow backups.
             if !recorded.carry {
                 continue;
             }
             let captured = trees.file(&engine.last_capture, FILE).unwrap().map(|file| value(text(file.bytes)));
-            assert_eq!(captured, Some(recorded.seen.to_string()), "{at}: retired {n}'s last capture");
+            self.agree("last capture", Some(recorded.seen.to_string()), captured)?;
         }
         if let Some(Entry::Gen(g)) = model.names.at(Place::Name) {
             let engine =
                 self.store.outside.read_at_name(trees, &self.place, FILE).unwrap().map(|bytes| value(text(bytes)));
-            assert_eq!(engine, Some(model.content[&g].value.to_string()), "{at}: the file at the name");
+            self.agree("file at the name", Some(model.content[&g].value.to_string()), engine)?;
         }
+        Ok(())
     }
 
     /// The model's entry for what the engine holds at a place.
-    fn entry(&self, binding: Option<&Binding>, at: &str) -> Option<Entry> {
-        let binding = binding?;
-        let entry = match (self.gens.get(binding), self.foreign.get(binding)) {
-            (Some(g), _) => Entry::Gen(*g),
-            (None, Some(f)) => Entry::Foreign(*f),
-            (None, None) => panic!("{at}: an entry the model does not have: {binding:?}"),
-        };
-        Some(entry)
+    fn entry(&self, binding: Option<&Binding>) -> Result<Option<Entry>, Divergence<EngineStep>> {
+        let Some(binding) = binding else { return Ok(None) };
+        match (self.gens.get(binding), self.foreign.get(binding)) {
+            (Some(g), _) => Ok(Some(Entry::Gen(*g))),
+            (None, Some(f)) => Ok(Some(Entry::Foreign(*f))),
+            (None, None) => self.agree("entries", None, Some(binding)).map(|()| None),
+        }
     }
 
     /// Matches what both sides made since the last check: generations named by the lane, builds in the order both

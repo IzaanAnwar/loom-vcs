@@ -20,25 +20,16 @@ use loom_vcs_core::lanes::memory::{Act, During};
 
 use super::fs::{Bytes, Kind, Name};
 use super::{Action, Meet, NAME_A, NAME_C, NAME_D, NAME_P, Outcome, PRUNE, ROOT, SLOT, SLOTS, Scenario, Spot, State};
+use crate::divergence::{Divergence, agree};
 use crate::fixture::Store;
 
 /// The model's files by the memory backend's paths.
 const FILES: [(Name, &str); 3] = [(NAME_A, "a"), (NAME_C, "d/c"), (NAME_P, "p")];
 const THEIRS: &[u8] = b"theirs";
 
-/// Where the engine first parted from the model: the path's action, the engine step that ran last, and what differs.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Divergence {
-    pub action: usize,
-    pub step: Option<PruneStep>,
-    pub field: &'static str,
-    pub model: String,
-    pub engine: String,
-}
-
 /// Replays `path` from its first state. A harness fault, a path the replay cannot follow, panics; a difference
 /// between the engine and the model is the `Divergence`.
-pub fn replay(scenario: Scenario, path: &[(State, Option<Action>)]) -> Result<(), Divergence> {
+pub fn replay(scenario: Scenario, path: &[(State, Option<Action>)]) -> Result<(), Divergence<PruneStep>> {
     let mut replay = Replay::new(scenario);
     replay.check(&path[0].0)?;
     for (n, pair) in path.windows(2).enumerate() {
@@ -111,7 +102,7 @@ impl Replay {
         }
     }
 
-    fn apply(&mut self, before: &State, action: Action, after: &State) -> Result<(), Divergence> {
+    fn apply(&mut self, before: &State, action: Action, after: &State) -> Result<(), Divergence<PruneStep>> {
         match action {
             Action::Attempt => {
                 let options = PruneOptions::default();
@@ -129,7 +120,7 @@ impl Replay {
     }
 
     /// Runs the engine's steps until it stands where the model does: none while the model is inside one step.
-    fn step(&mut self, after: &State) -> Result<(), Divergence> {
+    fn step(&mut self, after: &State) -> Result<(), Divergence<PruneStep>> {
         let target = after.run.as_ref().map(super::Run::engine_step);
         let paused = self.run.take().expect("the engine runs too");
         let mut pruning = Pruning::resume(&mut self.store.history, &mut self.store.backend, paused);
@@ -201,7 +192,7 @@ impl Replay {
         }
     }
 
-    fn check(&mut self, model: &State) -> Result<(), Divergence> {
+    fn check(&mut self, model: &State) -> Result<(), Divergence<PruneStep>> {
         let record = self.store.retired(self.copy).into_iter().find(|r| r.generation.id == self.generation);
         self.agree("record", model.record, record.as_ref().map(|r| r.prune))?;
         let location = self.engine_location();
@@ -226,12 +217,13 @@ impl Replay {
         }
     }
 
-    fn agree<T: PartialEq + Debug>(&self, field: &'static str, model: T, engine: T) -> Result<(), Divergence> {
-        if model == engine {
-            return Ok(());
-        }
-        let (model, engine) = (format!("{model:?}"), format!("{engine:?}"));
-        Err(Divergence { action: self.action, step: self.step, field, model, engine })
+    fn agree<T: PartialEq + Debug>(
+        &self,
+        field: &'static str,
+        model: T,
+        engine: T,
+    ) -> Result<(), Divergence<PruneStep>> {
+        agree(self.action, self.step, field, model, engine)
     }
 
     fn engine_location(&mut self) -> &'static str {

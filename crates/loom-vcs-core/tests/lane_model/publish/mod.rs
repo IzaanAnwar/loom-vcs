@@ -31,7 +31,7 @@ use loom_vcs_core::lanes::decide::publish::LOST_BEFORE_LOCK;
 use loom_vcs_core::lanes::lane::PendingKind;
 use stateright::{Model, Property};
 
-pub use self::replay::replay;
+pub use self::replay::{describe, replay};
 pub use self::world::World;
 use self::world::{Content, Lane, LaneState, Op, Process, RetiredAt, Step, TORN};
 use crate::ns::{Entry, Names, Num, Place};
