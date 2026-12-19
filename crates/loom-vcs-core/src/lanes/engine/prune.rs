@@ -85,6 +85,8 @@ pub enum Kept {
     RenameDenied {
         errno: i32,
     },
+    /// The prune area is not the one loom made, so nothing is moved into it.
+    PruneAreaUnsafe,
     /// The change is divergent: its capture is in a backup, and the generation stays until a person picks a commit.
     ChangeDivergent,
     /// A lane operation captured it during this run's read: nothing was saved or removed, and the next run reads it
@@ -383,6 +385,7 @@ impl<'a> Pruning<'a> {
             Moved::Gone => Done::Finished(Disposition::Kept(Kept::Moved)),
             Moved::Unsupported => Done::Finished(Disposition::Kept(Kept::RenameUnsupported)),
             Moved::Denied { errno } => Done::Finished(Disposition::Kept(Kept::RenameDenied { errno })),
+            Moved::PruneAreaUnsafe => Done::Finished(Disposition::Kept(Kept::PruneAreaUnsafe)),
         })
     }
 

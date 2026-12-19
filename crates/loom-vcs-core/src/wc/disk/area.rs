@@ -84,6 +84,21 @@ impl Area {
         Ok(Some(Area { id, path: path.to_path_buf(), dir, slots, prune, stats }))
     }
 
+    /// Whether the prune area is the one this area was opened with, still owned by this user, open to no one else, and
+    /// on the slots' mount: a generation moved into it is then out of every other user's reach, and its removal never
+    /// crosses a mount.
+    pub fn prune_area_is_safe(&self) -> Result<bool> {
+        let io = |e| Error::io(format!("{}/prune", self.path.display()))(e);
+        let held = self.prune.stat().map_err(io)?;
+        let named = self.dir.stat_at(PRUNE).map_err(io)?;
+        let slots = self.slots.stat().map_err(io)?;
+        let owner = self.prune.owner().map_err(io)?;
+        Ok(named.is_some_and(|n| (n.ino, n.mount) == (held.ino, held.mount))
+            && owner == unsafe { libc::getuid() }
+            && held.mode & 0o777 == 0o700
+            && held.mount == slots.mount)
+    }
+
     /// The stat records of the copy's generations.
     pub fn records(&self) -> Records<'_> {
         Records { dir: &self.stats, boot: sys::boot_id() }

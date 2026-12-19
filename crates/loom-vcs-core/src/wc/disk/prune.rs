@@ -44,6 +44,9 @@ impl DiskBackend {
 
     pub(super) fn move_retired(&mut self, place: &Binding, retired: &Retired) -> Result<Moved> {
         let copy = self.copy(place)?;
+        if !copy.area.prune_area_is_safe()? {
+            return Ok(Moved::PruneAreaUnsafe);
+        }
         let identity = super::binding::identity_of(&retired.generation.binding)?;
         let (slots, slot) = copy.slot(retired.slot);
         let fresh = sys::cstring(area::random_hex()?.as_bytes())?;

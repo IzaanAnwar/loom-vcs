@@ -80,6 +80,13 @@ impl Dir {
         platform::stat_at(self, c"", true)
     }
 
+    /// The user that owns this directory.
+    pub fn owner(&self) -> io::Result<libc::uid_t> {
+        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+        check(unsafe { libc::fstat(self.fd(), &raw mut st) })?;
+        Ok(st.st_uid)
+    }
+
     /// What `name` is, without following a link. `None` when nothing is there.
     pub fn stat_at(&self, name: &CStr) -> io::Result<Option<Stat>> {
         match platform::stat_at(self, name, false) {

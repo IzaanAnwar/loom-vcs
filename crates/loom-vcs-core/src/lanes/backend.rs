@@ -156,6 +156,9 @@ pub enum Moved {
     Denied {
         errno: i32,
     },
+    /// The prune area is not the one the backend made: another owner, other permissions, another mount, or another
+    /// directory at its name. Nothing was moved into it.
+    PruneAreaUnsafe,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

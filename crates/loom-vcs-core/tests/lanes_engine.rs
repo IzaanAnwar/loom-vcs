@@ -413,6 +413,39 @@ fn a_write_by_a_process_gone_before_the_save_is_saved_by_the_prune() {
     assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
 }
 
+/// A prune area another user could reach, or that is no longer the one loom made, takes no generation: the prune keeps
+/// it and says why, and frees it once the area is safe again.
+#[cfg(unix)]
+#[test]
+fn a_prune_area_that_is_not_loom_s_own_keeps_every_generation() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use loom_vcs_core::lanes::engine::{Disposition, Kept, PruneOptions, prune};
+    use loom_vcs_core::wc::disk::DiskBackend;
+    let mut store = Store::<on_disk::Directory>::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    store.move_change(&[("a.txt", "2")]);
+    store.lanes().update(copy).unwrap();
+    let area = DiskBackend::prune_path(&store.lane(copy).place).unwrap();
+    let prune_once = |store: &mut Store<on_disk::Directory>| {
+        let report = prune(&mut store.history, &mut store.backend, copy, PruneOptions::default()).unwrap();
+        report.generations[0].disposition.clone()
+    };
+
+    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(prune_once(&mut store), Disposition::Kept(Kept::PruneAreaUnsafe), "open to other users");
+    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let away = area.with_file_name("prune-away");
+    std::fs::rename(&area, &away).unwrap();
+    std::fs::create_dir(&area).unwrap();
+    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(prune_once(&mut store), Disposition::Kept(Kept::PruneAreaUnsafe), "another directory at its name");
+    assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0, "nothing was moved into the old one");
+    std::fs::remove_dir(&area).unwrap();
+    std::fs::rename(&away, &area).unwrap();
+    assert_eq!(prune_once(&mut store), Disposition::Freed);
+}
+
 /// On the volume's own clock a save reads at most every file, and what was written reaches the change.
 #[cfg(all(unix, feature = "test-fault"))]
 #[test]

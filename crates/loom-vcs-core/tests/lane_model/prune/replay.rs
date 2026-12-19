@@ -400,6 +400,7 @@ fn engine_ended(disposition: &Disposition) -> Ended {
             EngineKept::CapturedMeanwhile => "captured meanwhile",
             EngineKept::RenameUnsupported => "rename unsupported",
             EngineKept::RenameDenied { .. } => "rename denied",
+            EngineKept::PruneAreaUnsafe => "prune area unsafe",
             EngineKept::ChangeDivergent => "change divergent",
             EngineKept::Pending => "pending",
         }),
