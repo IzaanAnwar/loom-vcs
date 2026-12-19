@@ -195,3 +195,15 @@ fn markers_in_a_path_that_was_not_conflicted_stay_text() {
         assert_eq!(trees.markers_left(&base, &edited).unwrap(), Vec::<String>::new());
     }
 }
+
+/// The marker length is the one the conflict was written with, never read from the text: a person's own longer run of
+/// `<` cannot hide the real markers.
+#[test]
+fn a_longer_marker_like_line_of_a_person_never_hides_the_real_markers() {
+    let (_dir, _repo, mut trees) = trees();
+    let tree = text_conflict(&mut trees, 2);
+    let text = text_of(&trees, &tree, "f");
+    let edited = set(&mut trees, &tree, "f", &format!("<<<<<<<<<<<<\n{text}"));
+    assert_eq!(edited.as_bytes()[0], CONFLICTED, "still a conflict");
+    assert!(text_of(&trees, &edited, "f").starts_with("<<<<<<<<<<<<\n"), "the person's line is content");
+}
