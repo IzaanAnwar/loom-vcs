@@ -41,12 +41,13 @@ depend on a host.
 
 ## Layout
 
-| Crate | Meant to hold | Today |
-|---|---|---|
-| `crates/loom-vcs-core` | The library: store, changes, operation log, working copies, git import and export | Empty |
-| `crates/loom-vcs` | The `loom-vcs` command line | Prints "no commands yet" |
-| `crates/loom-vcs-shim` | The `git` shim and the read-only git view | Empty |
-| `crates/loom-vcs-fixtures` | Test fixtures: scratch git repos and local bare remotes | Empty |
+| Crate | What it is |
+|---|---|
+| `crates/loom-vcs-core` | The library: store, changes, operation log, working copies, git import and export, publishing |
+| `crates/loom-vcs` | The `loom-vcs` command line and the local daemon that owns each store |
+| `crates/loom-vcs-shim` | The `git` shim and the read-only git view |
+| `crates/loom-vcs-fixtures` | Test fixtures: scratch git repos and local bare remotes |
+| `crates/loom-vcs-fakehub` | A fake GitHub on loopback for automated tests: pull requests, landing styles, retargeting |
 
 ## Building and testing
 
@@ -54,12 +55,13 @@ The toolchain is pinned in `rust-toolchain.toml`, and rustup installs it on firs
 
 ```sh
 cargo build --locked --workspace
-cargo test --locked --workspace
+cargo test --locked --workspace --features loom-vcs-core/test-fault
 scripts/check-no-skips.sh
 scripts/check-neutral.sh   # needs NEUTRAL_PATTERNS or $XDG_CONFIG_HOME/loom-vcs/neutral-names (default ~/.config); skips without them
 ```
 
-Tests are never to push to a real remote. They use scratch repositories and local bare remotes only.
+Tests are never to push to a real remote. They use scratch repositories, local bare remotes and the fake GitHub in
+`crates/loom-vcs-fakehub`.
 
 The neutral-names check runs in CI on pushes to `main` and on pull requests from this repository. Pull requests from
 forks get no secrets, so it skips there and runs again when the change reaches `main`.

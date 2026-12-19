@@ -1,0 +1,151 @@
+//! Moving commits in and out of a store: from and to git repositories, and between stores as bundles.
+
+use std::path::Path;
+
+use futures::StreamExt as _;
+use jj_lib::backend::CommitId;
+use jj_lib::commit::Commit;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_store::RefTarget;
+use jj_lib::ref_name::RefName;
+use jj_lib::repo::{ReadonlyRepo, Repo as _};
+use jj_lib::revset::{RevsetExpression, RevsetFilterPredicate};
+
+use super::model::{ChangeInfo, Provenance, Repo, Rev, StoreImpl, block_on};
+use super::store::{GitObjectSource, ImportRef, Store as _};
+use crate::error::{EngineContext as _, Error, Result};
+use crate::git_cmd;
+
+/// Opens a git repository for reading objects only: no hooks, no config-driven programs.
+pub(crate) fn open_git_readonly(path: &Path) -> Result<gix::Repository> {
+    let opts = gix::open::Options::isolated().strict_config(false);
+    gix::open_opts(path, opts).ctx("opening a git repository")
+}
+
+impl Repo {
+    /// Imports the commit `git_ref` names in the git repository at `git_path` (and all its ancestors), and points the
+    /// local bookmark `bookmark` at it. The source repository is only read.
+    pub fn import_git_ref(
+        &self,
+        git_path: &Path,
+        git_ref: &str,
+        bookmark: &str,
+        provenance: &Provenance,
+    ) -> Result<ChangeInfo> {
+        let import = ImportRef { source_ref: git_ref.to_string(), store_ref: format!("refs/loom/import/{bookmark}") };
+        let report = self
+            .store_impl()
+            .as_store()
+            .import_git(&GitObjectSource::Repository(git_path.to_path_buf()), std::slice::from_ref(&import))?;
+        let (_, commit_id) = report.refs.into_iter().next().ok_or_else(|| Error::NotFound(git_ref.to_string()))?;
+        let writer = self.write(provenance)?;
+        let commit = writer.head.store().get_commit(&commit_id).ctx("reading the imported commit")?;
+        let mut tx = writer.head.start_transaction();
+        block_on(tx.repo_mut().add_head(&commit)).ctx("adding the imported commit")?;
+        tx.repo_mut().set_local_bookmark_target(RefName::new(bookmark), RefTarget::normal(commit_id));
+        writer.commit(tx, &format!("import {git_ref} from git"))?;
+        self.info(&commit)
+    }
+
+    /// Writes a revision (and its ancestors) as git objects into the store's git repository; returns the git commit
+    /// id. With the git backend the commit already is a git commit. Conflicted commits are refused.
+    pub fn export_git(&self, rev: &Rev<'_>) -> Result<String> {
+        let repo = self.head()?;
+        let commit = self.resolve(&repo, rev)?;
+        if let Some(conflicted) = self.conflicted_in_history(&repo, &commit)? {
+            return Err(Error::Refused(format!(
+                "commit {conflicted} is conflicted and would reach git with this export; resolve it first"
+            )));
+        }
+        Ok(self.store_impl().as_store().export_git(commit.id())?.0)
+    }
+
+    /// The first conflicted commit that sending `commit` to git would carry along: the commit itself or any ancestor.
+    /// A clean commit on a conflicted parent would otherwise hand the engine's conflict encoding to plain git through
+    /// that parent. No ref excuses an ancestor: one that names a commit does not say that git has it.
+    pub(in crate::engine) fn conflicted_in_history(
+        &self,
+        repo: &ReadonlyRepo,
+        commit: &Commit,
+    ) -> Result<Option<String>> {
+        let conflicted = RevsetExpression::commits(vec![commit.id().clone()])
+            .ancestors()
+            .filtered(RevsetFilterPredicate::HasConflict)
+            .evaluate(repo)
+            .ctx("finding the commit's conflicted ancestors")?;
+        let first = block_on(conflicted.stream().next());
+        Ok(first.transpose().ctx("finding the commit's conflicted ancestors")?.map(|id| id.hex()))
+    }
+
+    /// Exports into any git repository (used to prove that export does not depend on the target).
+    pub fn export_git_to(&self, rev: &Rev<'_>, git_dir: &Path) -> Result<String> {
+        let repo = self.head()?;
+        let commit = self.resolve(&repo, rev)?;
+        match self.store_impl() {
+            StoreImpl::Git(_) => {
+                let _ = (commit, git_dir);
+                Err(Error::Refused("the git backend's commits already are git commits".into()))
+            }
+            #[cfg(feature = "native-store")]
+            StoreImpl::Native(native) => native.export_to(commit.id(), git_dir),
+        }
+    }
+
+    /// Writes a bundle of `rev` and its ancestors that are not ancestors of `have`, to send to another store.
+    pub fn bundle_export(&self, rev: &Rev<'_>, have: &[Rev<'_>], out: &Path) -> Result<()> {
+        let repo = self.head()?;
+        let tip = self.resolve(&repo, rev)?;
+        let have: Vec<CommitId> =
+            have.iter().map(|r| self.resolve(&repo, r).map(|c| c.id().clone())).collect::<Result<_>>()?;
+        match self.store_impl() {
+            #[cfg(feature = "native-store")]
+            StoreImpl::Native(native) => native.bundle_export(tip.id(), &have, out),
+            StoreImpl::Git(store) => {
+                let git_dir = store.git_dir();
+                let tip_ref = format!("refs/loom/bundle/{}", tip.id().hex());
+                git_cmd::run(git_dir, ["update-ref", tip_ref.as_str(), &tip.id().hex()])?;
+                let mut args: Vec<String> = vec!["bundle".into(), "create".into(), "--quiet".into()];
+                args.push(out.display().to_string());
+                args.push(tip_ref.clone());
+                args.extend(have.iter().map(|h| format!("^{}", h.hex())));
+                git_cmd::run(git_dir, &args).map(|_| ())
+            }
+        }
+    }
+
+    /// Imports a bundle from another store. Every commit in it becomes visible; a change edited on both sides shows
+    /// as one change with two commits (divergent), never as an overwrite.
+    pub fn bundle_import(&self, bundle_path: &Path, provenance: &Provenance) -> Result<Vec<ChangeInfo>> {
+        let ids: Vec<CommitId> = match self.store_impl() {
+            #[cfg(feature = "native-store")]
+            StoreImpl::Native(native) => native.bundle_import(bundle_path)?,
+            StoreImpl::Git(store) => {
+                let git_dir = store.git_dir();
+                git_cmd::run(
+                    git_dir,
+                    ["fetch", "--quiet", "--no-tags"].iter().map(std::ffi::OsStr::new).chain([
+                        bundle_path.as_os_str(),
+                        std::ffi::OsStr::new("+refs/loom/bundle/*:refs/loom/bundle-in/*"),
+                    ]),
+                )?;
+                let out = git_cmd::run(git_dir, ["bundle", "list-heads", &bundle_path.display().to_string()])?;
+                let ids: Vec<CommitId> = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter_map(|l| l.split_whitespace().next())
+                    .filter_map(CommitId::try_from_hex)
+                    .collect();
+                store.git_backend().import_head_commits(ids.iter()).ctx("recording the bundle's commits")?;
+                ids
+            }
+        };
+        let writer = self.write(provenance)?;
+        let mut tx = writer.head.start_transaction();
+        let mut commits = vec![];
+        for id in &ids {
+            commits.push(writer.head.store().get_commit(id).ctx("reading a bundled commit")?);
+        }
+        block_on(tx.repo_mut().add_heads(&commits)).ctx("adding the bundle's commits")?;
+        writer.commit(tx, "import bundle")?;
+        commits.iter().map(|c| self.info(c)).collect()
+    }
+}

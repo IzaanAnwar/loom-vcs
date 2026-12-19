@@ -1,0 +1,52 @@
+//! A child process for crash tests: runs one engine action and is killed at the kill point named in
+//! `LOOM_VCS_KILL_AT` (built only with the `test-fault` feature).
+//!
+//! Usage: loom-vcs-crash-child <git|native> <store> <wc-name> <wc-path> <action> [args...]
+//!   snapshot                  snapshot the working copy
+//!   write-snapshot <f> <text> write a file into the working copy, then snapshot
+//!   update                    bring the working copy's files up to date with its change
+//!   rebase <change> <commit>  rebase a change (and its descendants) onto a commit
+//!   describe <text>           describe the working copy's change
+//!   add [parent]              make the working copy, on a commit (the root commit when none is given)
+//!   edit <commit>             make the working copy, editing an existing change
+
+use std::path::Path;
+
+use loom_vcs_core::engine::{Identity, Provenance, Repo, Rev, StoreOptions};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let [_, _kind, store, wc, wc_path, action, rest @ ..] = args.as_slice() else {
+        eprintln!("usage: loom-vcs-crash-child <git|native> <store> <wc-name> <wc-path> <action> [args...]");
+        std::process::exit(2);
+    };
+    let opts = StoreOptions {
+        identity: Identity { name: "Crash Child".into(), email: "child@example.com".into() },
+        fixed_time: Some("2026-01-02T03:04:05Z".into()),
+        id_seed: None,
+    };
+    let store = Repo::open(Path::new(store), &opts).expect("opening the store");
+    let prov: Provenance = [("loom.via".to_string(), "crash-child".to_string())].into();
+    let wc_path = Path::new(wc_path);
+    let result = match (action.as_str(), rest) {
+        ("snapshot", []) => store.snapshot(wc, wc_path, &prov).map(|_| ()),
+        ("update", []) => store.update(wc, wc_path, &prov).map(|_| ()),
+        ("rebase", [change, onto]) => store.rebase(&Rev::Change(change), &Rev::Commit(onto), &prov).map(|_| ()),
+        ("write-snapshot", [file, text]) => {
+            std::fs::write(wc_path.join(file), text).expect("writing the file");
+            store.snapshot(wc, wc_path, &prov).map(|_| ())
+        }
+        ("describe", [text]) => store.describe(wc, text, &prov).map(|_| ()),
+        ("add", []) => store.add_working_copy(wc, wc_path, None, &prov).map(|_| ()),
+        ("add", [parent]) => store.add_working_copy(wc, wc_path, Some(&Rev::Commit(parent)), &prov).map(|_| ()),
+        ("edit", [commit]) => store.edit_working_copy(wc, wc_path, &Rev::Commit(commit), &prov).map(|_| ()),
+        _ => {
+            eprintln!("unknown action {action} {rest:?}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = result {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
