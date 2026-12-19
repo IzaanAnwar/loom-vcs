@@ -1,5 +1,5 @@
 //! A copy's private area: `slots/<generation>` for its generations, `prune/` for those a prune has moved out of their
-//! slots, the build log, the two locks and the sweep's record.
+//! slots, `stats/` for each generation's stat record, the build log, the two locks and the sweep's record.
 //!
 //! An area is made whole under a temporary name and renamed into place, so it never exists without its id. The build
 //! log gets a generation's number, flushed, before its slot is made, and the slot's identity after: a slot whose
@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use super::binding::Entry;
 use super::identity::{AreaId, Identity};
+use super::stats::Records;
 use super::sys::{self, Dir};
 use crate::lanes::backend::{AreaItem, CopyLock};
 use crate::lanes::decide::area::{AreaEntry, Logged};
@@ -20,6 +21,7 @@ use crate::{Error, Result};
 
 pub const SLOTS: &CStr = c"slots";
 pub const PRUNE: &CStr = c"prune";
+const STATS: &CStr = c"stats";
 const ID_FILE: &CStr = c"id";
 const LOCK: &CStr = c"lock";
 const PRUNE_LOCK: &CStr = c"prune.lock";
@@ -27,7 +29,7 @@ const LOG: &CStr = c"builds.log";
 pub const SETTLED: &CStr = c"settled";
 pub const SETTLED_NEXT: &CStr = c"settled.next";
 /// Loom's own entries at the top of an area.
-const OWN: [&CStr; 8] = [ID_FILE, LOCK, PRUNE_LOCK, LOG, SETTLED, SETTLED_NEXT, SLOTS, PRUNE];
+const OWN: [&CStr; 9] = [ID_FILE, LOCK, PRUNE_LOCK, LOG, SETTLED, SETTLED_NEXT, SLOTS, PRUNE, STATS];
 
 pub struct Area {
     pub id: AreaId,
@@ -35,6 +37,7 @@ pub struct Area {
     pub dir: Dir,
     pub slots: Dir,
     pub prune: Dir,
+    pub stats: Dir,
 }
 
 /// A lock on an area: an exclusive `flock` on one of its lock files, released when its descriptor closes, including
@@ -73,8 +76,13 @@ impl Area {
         };
         let id = read_id(&dir).map_err(|e| Error::Refused(format!("{} is not a loom area: {e}", path.display())))?;
         let sub = |name: &CStr| dir.open_at(name).map_err(Error::io(format!("{}/{name:?}", path.display())));
-        let (slots, prune) = (sub(SLOTS)?, sub(PRUNE)?);
-        Ok(Some(Area { id, path: path.to_path_buf(), dir, slots, prune }))
+        let (slots, prune, stats) = (sub(SLOTS)?, sub(PRUNE)?, sub(STATS)?);
+        Ok(Some(Area { id, path: path.to_path_buf(), dir, slots, prune, stats }))
+    }
+
+    /// The stat records of the copy's generations.
+    pub fn records(&self) -> Records<'_> {
+        Records { dir: &self.stats }
     }
 
     /// The copy lock, or `Unavailable` at once if another process holds it.
@@ -231,7 +239,7 @@ fn make_whole(root: &Dir, temp: &CStr) -> Result<()> {
     let io = |e| Error::io("make an area")(e);
     root.mkdir_at(temp, 0o700).map_err(io)?;
     let dir = root.open_at(temp).map_err(io)?;
-    for sub in [SLOTS, PRUNE] {
+    for sub in [SLOTS, PRUNE, STATS] {
         dir.mkdir_at(sub, 0o700).map_err(io)?;
     }
     let id = random_hex()?;

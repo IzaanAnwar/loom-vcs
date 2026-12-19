@@ -11,7 +11,6 @@ use std::io::{self, Read as _};
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 
-use super::DiskBackend;
 use super::area;
 use super::binding::Entry;
 use super::holders::holders_of;
@@ -19,6 +18,7 @@ use super::identity::Identity;
 use super::ignores::{Caches, NoIgnores};
 use super::sys::{self, Dir, Kind, Stat, Time};
 use super::walk::{Class, Rules, Tracked, join, walk_all};
+use super::{DiskBackend, GRANULE};
 use crate::lanes::backend::{Bytes, Capture, CaptureSet, Holders, Measure, Moved, PruneCapture, RootRemoval, Size};
 use crate::lanes::decide::prune::{self, Captured, Held, Left, Location, Met};
 use crate::lanes::history::{File, FileKind, Trees};
@@ -26,14 +26,12 @@ use crate::lanes::ids::TreeId;
 use crate::lanes::lane::{Binding, Gen, Retired};
 use crate::{Error, Result};
 
-/// How far apart two timestamps must be to tell a write from a read on every file system loom holds copies on.
-const GRANULE: i128 = 1_000_000_000;
-
 impl DiskBackend {
     pub(super) fn locate_retired(&mut self, place: &Binding, retired: &Retired) -> Result<(Location, String)> {
         let copy = self.copy(place)?;
         let identity = super::binding::identity_of(&retired.generation.binding)?;
         let Some(at) = copy.area.path_of(&identity, Some(retired.slot))? else {
+            copy.area.records().remove(retired.generation.id).map_err(Error::io("remove a stat record"))?;
             return Ok((Location::Nowhere, String::new()));
         };
         if at.starts_with("slots/") {
@@ -213,6 +211,7 @@ impl DiskBackend {
         let io = |e| Error::io("flush the prune area")(e);
         copy.area.prune.sync().map_err(io)?;
         sys::fence(&copy.area.prune).map_err(io)?;
+        copy.area.records().remove(generation.id).map_err(Error::io("remove a stat record"))?;
         Ok(RootRemoval::Removed)
     }
 

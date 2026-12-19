@@ -137,6 +137,13 @@ impl Dir {
         Ok(file)
     }
 
+    /// Opens the regular file `name` emptied for writing, made if missing, refusing a link.
+    pub fn truncate_at(&self, name: &CStr, mode: libc::mode_t) -> io::Result<std::fs::File> {
+        let flags = libc::O_WRONLY | libc::O_TRUNC | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        owned(unsafe { libc::openat(self.fd(), name.as_ptr(), flags, libc::c_uint::from(mode)) })
+            .map(std::fs::File::from)
+    }
+
     /// Opens the regular file `name` for appending, made if missing, refusing a link.
     pub fn append_at(&self, name: &CStr, mode: libc::mode_t) -> io::Result<std::fs::File> {
         let flags = libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;

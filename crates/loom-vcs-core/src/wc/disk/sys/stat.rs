@@ -45,14 +45,8 @@ impl Time {
 #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
 impl From<&libc::stat> for Stat {
     fn from(st: &libc::stat) -> Self {
-        let kind = match st.st_mode & libc::S_IFMT {
-            libc::S_IFDIR => Kind::Dir,
-            libc::S_IFREG => Kind::File,
-            libc::S_IFLNK => Kind::Symlink,
-            _ => Kind::Special,
-        };
         Stat {
-            kind,
+            kind: kind_of(st.st_mode),
             mode: u32::from(st.st_mode) & 0o7777,
             size: st.st_size as u64,
             ino: st.st_ino,
@@ -62,5 +56,31 @@ impl From<&libc::stat> for Stat {
             blocks: st.st_blocks as u64,
             nlink: u64::from(st.st_nlink),
         }
+    }
+}
+
+impl From<&std::fs::Metadata> for Stat {
+    fn from(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Stat {
+            kind: kind_of(m.mode() as libc::mode_t),
+            mode: m.mode() & 0o7777,
+            size: m.size(),
+            ino: m.ino(),
+            dev: m.dev(),
+            mtime: Time { sec: m.mtime(), nsec: m.mtime_nsec() },
+            ctime: Time { sec: m.ctime(), nsec: m.ctime_nsec() },
+            blocks: m.blocks(),
+            nlink: m.nlink(),
+        }
+    }
+}
+
+fn kind_of(mode: libc::mode_t) -> Kind {
+    match mode & libc::S_IFMT {
+        libc::S_IFDIR => Kind::Dir,
+        libc::S_IFREG => Kind::File,
+        libc::S_IFLNK => Kind::Symlink,
+        _ => Kind::Special,
     }
 }

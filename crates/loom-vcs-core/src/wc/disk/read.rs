@@ -16,8 +16,8 @@ const MAX_IGNORE_FILE: u64 = 1 << 20;
 /// What a read found.
 #[derive(Debug)]
 pub enum Read {
-    /// The file as read, unchanged across the read.
-    File(File),
+    /// The file as read, unchanged across the read, and its stat across it.
+    File(File, Stat),
     /// It kept changing while read, or could not be opened: its previous value stands.
     Busy,
     /// It is no longer there, or is no longer a file or a link.
@@ -44,8 +44,23 @@ pub fn read_entry(dir: &Dir, name: &CStr, listed: &Stat) -> io::Result<Read> {
     Ok(Read::Busy)
 }
 
+#[cfg(feature = "test-fault")]
+thread_local! {
+    static OPENED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` and returns, with its result, how many times it opened a regular file to read it on this thread.
+#[cfg(feature = "test-fault")]
+pub fn counting_reads<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    OPENED.with(|n| n.set(Some(0)));
+    let out = f();
+    (out, OPENED.with(|n| n.take()).unwrap_or(0))
+}
+
 /// One try at a regular file: `None` when it changed under the read.
 fn read_file(dir: &Dir, name: &CStr, expected: &Stat) -> io::Result<Option<Read>> {
+    #[cfg(feature = "test-fault")]
+    OPENED.with(|n| n.set(n.get().map(|n| n + 1)));
     let mut file = match dir.open_file_at(name) {
         Ok(file) => file,
         Err(e) if super::sys::is_missing(&e) || super::sys::is_link_or_not_dir(&e) => return Ok(None),
@@ -67,7 +82,7 @@ fn read_file(dir: &Dir, name: &CStr, expected: &Stat) -> io::Result<Option<Read>
         return Ok(None);
     }
     let kind = if after.mode() & 0o111 != 0 { FileKind::Executable } else { FileKind::Normal };
-    Ok(Some(Read::File(File { kind, bytes: bytes.into() })))
+    Ok(Some(Read::File(File { kind, bytes: bytes.into() }, Stat::from(&after))))
 }
 
 /// One try at a link: its target, read between two stats that agree.
@@ -78,7 +93,9 @@ fn read_link(dir: &Dir, name: &CStr, expected: &Stat) -> io::Result<Option<Read>
         Err(e) => return Err(e),
     };
     match dir.stat_at(name)? {
-        Some(now) if now == *expected => Ok(Some(Read::File(File { kind: FileKind::Symlink, bytes: target.into() }))),
+        Some(now) if now == *expected => {
+            Ok(Some(Read::File(File { kind: FileKind::Symlink, bytes: target.into() }, now)))
+        }
         _ => Ok(None),
     }
 }
@@ -90,7 +107,7 @@ pub fn read_small(dir: &Dir, name: &CStr) -> io::Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     match read_entry(dir, name, &stat)? {
-        Read::File(file) => Ok(Some(file.bytes.into_vec())),
+        Read::File(file, _) => Ok(Some(file.bytes.into_vec())),
         Read::Busy | Read::Gone => Ok(None),
     }
 }

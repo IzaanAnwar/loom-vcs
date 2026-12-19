@@ -274,6 +274,35 @@ fn a_volume_that_refuses_to_clone_carries_every_file_whole_by_copying() {
     assert_eq!(modified(), written, "a tool sees the file it made");
 }
 
+/// A full walk opens only the files whose stat moved since the last read. A file written within a second of that read
+/// is read again, since a later write in the same tick of its clock could leave its stat as it was.
+#[cfg(all(unix, feature = "test-fault"))]
+#[test]
+fn a_full_walk_reads_only_what_changed_since_the_last_read() {
+    use loom_vcs_core::wc::disk::counting_reads;
+    let names: Vec<String> = (0..20).map(|i| format!("f{i:02}.txt")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "same")).collect();
+    let mut store = Store::<on_disk::Directory>::with(&files);
+    let copy = store.create("main");
+    let save = |store: &mut Store<on_disk::Directory>| counting_reads(|| store.lanes().update(copy).unwrap()).1;
+    let past_the_granule = || std::thread::sleep(std::time::Duration::from_millis(1100));
+
+    assert_eq!(save(&mut store), 20, "with no record, every file is read");
+    assert_eq!(save(&mut store), 20, "files written within a second of the last read are read again");
+    past_the_granule();
+    assert_eq!(save(&mut store), 20, "the last read was still within a second of the writes");
+    assert_eq!(save(&mut store), 0, "nothing moved since a read well after the writes");
+
+    store.write(copy, "f03.txt", "diff");
+    store.write(copy, "new.txt", "mine");
+    assert_eq!(save(&mut store), 2, "only the changed file and the new one are read");
+    assert_eq!(store.change_file("f03.txt").as_deref(), Some("diff"));
+    assert_eq!(store.change_file("new.txt").as_deref(), Some("mine"));
+    past_the_granule();
+    assert_eq!(save(&mut store), 2, "the two were read within a second of their writes");
+    assert_eq!(save(&mut store), 0);
+}
+
 on_both_backends!(
     a_new_copy_shows_its_change_and_an_update_publishes_where_the_change_moved,
     edits_in_the_copy_reach_the_change_before_the_copy_moves_on,

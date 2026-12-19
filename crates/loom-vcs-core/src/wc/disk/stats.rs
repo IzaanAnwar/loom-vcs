@@ -1,0 +1,280 @@
+//! The stat record: how each file a capture read into a generation's tree looked when it was read, so the next full
+//! walk reads only the files whose stat moved since.
+//!
+//! A file is taken as unchanged only while its inode, size, modification and change times are the ones recorded, and
+//! both times are older than the record by more than the granule: a write within the same tick as the recorded times
+//! could keep them all, so such a file is read again. The times are compared with the volume's own clock, read from
+//! the record file as the capture starts it, never with the machine's. A record is trusted only against the tree it
+//! describes, so it never stands in for content it did not see. It is a cache: a record lost, torn or stale costs one
+//! full read, never a file.
+
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::io::{Read as _, Write as _};
+use std::os::fd::AsRawFd as _;
+
+use super::GRANULE;
+use super::sys::{self, Dir, Kind, Stat, Time};
+use crate::lanes::ids::{GenId, TreeId};
+use crate::{Error, Result};
+
+const MAGIC: &[u8; 8] = b"loomstat";
+const VERSION: u8 = 1;
+
+/// What a stat shows of a file that a write, a rename over it or a change of mode moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen {
+    kind: Kind,
+    ino: u64,
+    size: u64,
+    mtime: Time,
+    ctime: Time,
+}
+
+impl Seen {
+    pub fn of(stat: &Stat) -> Self {
+        Self { kind: stat.kind, ino: stat.ino, size: stat.size, mtime: stat.mtime, ctime: stat.ctime }
+    }
+}
+
+/// One generation's record: the tree its files were read into, when the reading started on the volume's clock, and
+/// how each file looked when read.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Record {
+    pub tree: TreeId,
+    pub taken: Time,
+    pub files: HashMap<String, Seen>,
+}
+
+impl Record {
+    /// Whether the file at `path`, as `stat` shows it now, still holds what was read into the record's tree.
+    pub fn holds(&self, path: &str, stat: &Stat) -> bool {
+        self.files.get(path) == Some(&Seen::of(stat))
+            && stat.mtime.max(stat.ctime).nanos() < self.taken.nanos() - GRANULE
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = MAGIC.to_vec();
+        out.push(VERSION);
+        let tree = self.tree.as_bytes();
+        out.extend((tree.len() as u32).to_le_bytes());
+        out.extend(tree);
+        put_time(&mut out, self.taken);
+        out.extend((self.files.len() as u64).to_le_bytes());
+        for (path, seen) in &self.files {
+            out.extend((path.len() as u32).to_le_bytes());
+            out.extend(path.as_bytes());
+            out.push(kind_byte(seen.kind));
+            out.extend(seen.ino.to_le_bytes());
+            out.extend(seen.size.to_le_bytes());
+            put_time(&mut out, seen.mtime);
+            put_time(&mut out, seen.ctime);
+        }
+        let crc = crc32fast::hash(&out);
+        out.extend(crc.to_le_bytes());
+        out
+    }
+
+    /// The record `bytes` hold; `None` for anything torn, foreign or of another version.
+    fn decode(bytes: &[u8]) -> Option<Record> {
+        let (body, crc) = bytes.split_at_checked(bytes.len().checked_sub(4)?)?;
+        if crc32fast::hash(body).to_le_bytes() != crc {
+            return None;
+        }
+        let mut input = Input(body);
+        if input.take(MAGIC.len())? != MAGIC || input.take(1)? != [VERSION] {
+            return None;
+        }
+        let tree_len = input.u32()? as usize;
+        let tree = TreeId::new(input.take(tree_len)?).ok()?;
+        let taken = input.time()?;
+        let count = input.u64()?;
+        let mut files = HashMap::new();
+        for _ in 0..count {
+            let path_len = input.u32()? as usize;
+            let path = String::from_utf8(input.take(path_len)?.to_vec()).ok()?;
+            let kind = kind_of_byte(input.take(1)?[0])?;
+            let seen = Seen { kind, ino: input.u64()?, size: input.u64()?, mtime: input.time()?, ctime: input.time()? };
+            files.insert(path, seen);
+        }
+        input.0.is_empty().then_some(Record { tree, taken, files })
+    }
+}
+
+/// The records of one copy's generations, one file each in its area's `stats` directory.
+pub struct Records<'a> {
+    pub dir: &'a Dir,
+}
+
+impl Records<'_> {
+    /// Starts a generation's next record and returns the volume's time as it starts: the record file's own
+    /// modification time, which the volume sets to its current time.
+    pub fn start(&self, generation: GenId) -> Result<Time> {
+        let io = |e| Error::io(format!("start the stat record of {generation}"))(e);
+        let file = self.dir.truncate_at(&next_name(generation), 0o600).map_err(io)?;
+        let now = [libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_NOW }; 2];
+        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+        let fd = file.as_raw_fd();
+        if unsafe { libc::futimens(fd, now.as_ptr()) } < 0 || unsafe { libc::fstat(fd, &raw mut st) } < 0 {
+            return Err(io(std::io::Error::last_os_error()));
+        }
+        Ok(Stat::from(&st).mtime)
+    }
+
+    /// The generation's record, if there is one and it describes `tree`.
+    pub fn of(&self, generation: GenId, tree: &TreeId) -> Result<Option<Record>> {
+        let mut bytes = vec![];
+        match self.dir.open_file_at(&name(generation)) {
+            Ok(mut file) => {
+                file.read_to_end(&mut bytes).map_err(Error::io(format!("read the stat record of {generation}")))?;
+            }
+            Err(e) if sys::is_missing(&e) => return Ok(None),
+            Err(e) => return Err(Error::io(format!("open the stat record of {generation}"))(e)),
+        }
+        Ok(Record::decode(&bytes).filter(|record| record.tree == *tree))
+    }
+
+    /// Writes the record `start` began in place of the generation's last one. It is not flushed: a record a power cut
+    /// tears fails its checksum and is not used.
+    pub fn keep(&self, generation: GenId, record: &Record) -> std::io::Result<()> {
+        let next = next_name(generation);
+        let mut file = self.dir.truncate_at(&next, 0o600)?;
+        file.write_all(&record.encode())?;
+        sys::rename_at(self.dir, &next, &name(generation))
+    }
+
+    /// Removes a generation's records, once the generation is gone.
+    pub fn remove(&self, generation: GenId) -> std::io::Result<()> {
+        for name in [name(generation), next_name(generation)] {
+            match self.dir.unlink_at(&name) {
+                Err(e) if !sys::is_missing(&e) => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn name(generation: GenId) -> CString {
+    CString::new(generation.to_string()).expect("digits hold no NUL")
+}
+
+fn next_name(generation: GenId) -> CString {
+    CString::new(format!("{generation}.next")).expect("digits hold no NUL")
+}
+
+fn kind_byte(kind: Kind) -> u8 {
+    match kind {
+        Kind::File => 0,
+        Kind::Symlink => 1,
+        Kind::Dir => 2,
+        Kind::Special => 3,
+    }
+}
+
+fn kind_of_byte(byte: u8) -> Option<Kind> {
+    [Kind::File, Kind::Symlink, Kind::Dir, Kind::Special].get(usize::from(byte)).copied()
+}
+
+fn put_time(out: &mut Vec<u8>, time: Time) {
+    out.extend(time.sec.to_le_bytes());
+    out.extend(time.nsec.to_le_bytes());
+}
+
+struct Input<'a>(&'a [u8]);
+
+impl<'a> Input<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(head)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn time(&mut self) -> Option<Time> {
+        let sec = i64::from_le_bytes(self.take(8)?.try_into().ok()?);
+        let nsec = i64::from_le_bytes(self.take(8)?.try_into().ok()?);
+        Some(Time { sec, nsec })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stat(ino: u64, size: u64, mtime: i64, ctime: i64) -> Stat {
+        Stat {
+            kind: Kind::File,
+            mode: 0o644,
+            size,
+            ino,
+            dev: 1,
+            mtime: Time { sec: mtime, nsec: 0 },
+            ctime: Time { sec: ctime, nsec: 0 },
+            blocks: 0,
+            nlink: 1,
+        }
+    }
+
+    fn record() -> Record {
+        let files = HashMap::from([("a".to_string(), Seen::of(&stat(7, 3, 100, 100)))]);
+        Record { tree: TreeId::new(b"t").unwrap(), taken: Time { sec: 102, nsec: 0 }, files }
+    }
+
+    #[test]
+    fn a_file_holds_what_was_read_only_with_the_same_stat_and_times_older_than_the_granule() {
+        let record = record();
+        assert!(record.holds("a", &stat(7, 3, 100, 100)));
+        for (moved, why) in [
+            (stat(8, 3, 100, 100), "another inode"),
+            (stat(7, 4, 100, 100), "another size"),
+            (stat(7, 3, 99, 100), "another modification time"),
+            (stat(7, 3, 100, 101), "another change time"),
+            (Stat { kind: Kind::Symlink, ..stat(7, 3, 100, 100) }, "another kind"),
+        ] {
+            assert!(!record.holds("a", &moved), "{why}");
+        }
+        assert!(!record.holds("b", &stat(7, 3, 100, 100)), "a file the record does not name");
+        let racy = Record { taken: Time { sec: 101, nsec: 0 }, ..record };
+        assert!(!racy.holds("a", &stat(7, 3, 100, 100)), "written within a granule of the read");
+    }
+
+    #[test]
+    fn a_kept_record_is_trusted_only_against_the_tree_it_describes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = Dir::open(scratch.path()).unwrap();
+        let records = Records { dir: &dir };
+        let generation = GenId(4);
+        let taken = records.start(generation).unwrap();
+        assert!(taken.sec > 0, "the volume's clock: {taken:?}");
+        let kept = Record { taken, ..record() };
+        records.keep(generation, &kept).unwrap();
+
+        assert_eq!(records.of(generation, &kept.tree).unwrap(), Some(kept));
+        assert_eq!(records.of(generation, &TreeId::new(b"other").unwrap()).unwrap(), None);
+        assert_eq!(records.of(GenId(5), &TreeId::new(b"t").unwrap()).unwrap(), None, "another generation's");
+        records.remove(generation).unwrap();
+        assert_eq!(records.of(generation, &TreeId::new(b"t").unwrap()).unwrap(), None);
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0, "nothing of it is left");
+    }
+
+    #[test]
+    fn a_record_reads_back_and_a_torn_or_foreign_one_is_refused() {
+        let record = record();
+        let bytes = record.encode();
+        assert_eq!(Record::decode(&bytes), Some(record));
+        for cut in [0, 1, bytes.len() / 2, bytes.len() - 1] {
+            assert_eq!(Record::decode(&bytes[..cut]), None, "cut at {cut}");
+        }
+        let mut flipped = bytes.clone();
+        flipped[12] ^= 1;
+        assert_eq!(Record::decode(&flipped), None);
+    }
+}

@@ -4,7 +4,7 @@
 //! A path that was busy, unreadable, or under a directory the walk could not read keeps its value in the tree the
 //! capture starts from: a capture never infers a deletion from what it could not see.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::sync::Arc;
 
@@ -12,22 +12,27 @@ use super::DiskBackend;
 use super::binding::Entry;
 use super::ignores::{Caches, NoIgnores};
 use super::read::{Read, read_entry};
+use super::stats::{Record, Seen};
 use super::sys::{Dir, Kind};
-use super::walk::{Class, Listed, Listing, Rules, Tracked, walk};
+use super::walk::{Class, Listed, Rules, Tracked, walk};
 use crate::lanes::backend::Capture;
 use crate::lanes::history::{File, Trees};
 use crate::lanes::ids::TreeId;
 use crate::lanes::lane::{Binding, Gen};
 use crate::{Error, Result};
 
-/// What a read found: the edits against the tree it started from, and the paths it saw.
+/// What a read found: the edits against the tree it started from, the paths it saw, and how each file it can vouch
+/// for looked.
 #[derive(Default)]
 struct Found {
     edits: Vec<(String, Option<File>)>,
     seen: HashSet<String>,
+    stats: HashMap<String, Seen>,
 }
 
 impl DiskBackend {
+    /// Reads the generation against `since`, opening only the files whose stat moved since the record of the last
+    /// read, and records how every file it read or vouched for looked.
     pub(super) fn capture_generation(
         &mut self,
         trees: &mut dyn Trees,
@@ -35,29 +40,24 @@ impl DiskBackend {
         since: &TreeId,
         mode: Capture,
     ) -> Result<TreeId> {
-        let Some((_, root)) = self.open_generation(&generation.binding)? else {
+        let Some((copy, root)) = self.open_generation(&generation.binding)? else {
             return Err(Error::NotFound(format!("generation {} is in none of its places", generation.id)));
         };
-        let (tree, _) = self.read_generation(trees, &root, since, mode)?;
-        Ok(tree)
-    }
-
-    /// Reads the generation under `root` against `since`, and returns the tree and the walk.
-    pub(super) fn read_generation(
-        &self,
-        trees: &mut dyn Trees,
-        root: &Dir,
-        since: &TreeId,
-        mode: Capture,
-    ) -> Result<(TreeId, Listing)> {
+        let records = copy.area.records();
+        let taken = records.start(generation.id)?;
+        let last = records.of(generation.id, since)?;
         let tracked = Tracked::of(trees, since)?;
         let rules = Rules { ignores: self.settings.ignores.clone(), caches: &self.settings.caches, tracked: &tracked };
         let mut found = Found::default();
-        let listing = walk(root, &rules, &mut |dir, name, listed| {
+        let listing = walk(&root, &rules, &mut |dir, name, listed| {
             if !matches!(listed.class, Class::Tracked | Class::Untracked) {
                 return Ok(());
             }
             found.seen.insert(listed.path.clone());
+            if last.as_ref().is_some_and(|last| last.holds(&listed.path, &listed.stat)) {
+                found.stats.insert(listed.path.clone(), Seen::of(&listed.stat));
+                return Ok(());
+            }
             read_one(trees, since, dir, name, listed, &mut found)
         })?;
         if mode == Capture::Whole {
@@ -67,7 +67,10 @@ impl DiskBackend {
                 }
             }
         }
-        Ok((trees.edit(since, &found.edits)?, listing))
+        let tree = trees.edit(since, &found.edits)?;
+        // A record that cannot be written costs the next walk a full read, never this capture its result.
+        let _ = records.keep(generation.id, &Record { tree: tree.clone(), taken, files: found.stats });
+        Ok(tree)
     }
 
     /// Reads everything an entry holds, whatever the ignore rules say, into a tree of its own. An entry that is no
@@ -123,10 +126,11 @@ fn read_one(
         return Ok(());
     }
     match read_entry(dir, name, &listed.stat).map_err(Error::io(&listed.path))? {
-        Read::File(file) => {
+        Read::File(file, stat) => {
             if trees.file(since, &listed.path)?.as_ref() != Some(&file) {
                 found.edits.push((listed.path.clone(), Some(file)));
             }
+            found.stats.insert(listed.path.clone(), Seen::of(&stat));
         }
         Read::Busy => {}
         Read::Gone => {

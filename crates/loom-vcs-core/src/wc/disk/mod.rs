@@ -11,7 +11,8 @@
 //!
 //! - `sys`: the handle-relative system calls; `identity`, `binding`: what names a generation and a place.
 //! - `area`: the private area, its build log and its locks; `settled`: what the last sweep judged.
-//! - `walk`, `read`, `capture`: reading a generation into trees; `build`: making one.
+//! - `walk`, `read`, `capture`: reading a generation into trees; `stats`: what the last read saw, so the next reads
+//!   only what changed; `build`: making one.
 //! - `prune`: saving a retired generation and removing only what was saved; `holders`: the processes seen holding one.
 //! - `probe`: what the volume can do, tried once.
 
@@ -27,6 +28,7 @@ mod probe;
 mod prune;
 mod read;
 mod settled;
+mod stats;
 mod sys;
 mod walk;
 
@@ -40,11 +42,16 @@ use self::binding::Place;
 use self::identity::{AreaId, Identity};
 use self::ignores::{Caches, IgnoreRules};
 pub use self::probe::Probe;
+#[cfg(feature = "test-fault")]
+pub use self::read::counting_reads;
 use self::sys::Dir;
 pub use self::sys::Fence;
 use crate::lanes::ids::GenId;
 use crate::lanes::lane::Binding;
 use crate::{Error, Result};
+
+/// How far apart two timestamps must be to tell a write from a read on every file system loom holds copies on.
+const GRANULE: i128 = 1_000_000_000;
 
 /// Where copies live, and how they are read.
 #[derive(Clone)]
