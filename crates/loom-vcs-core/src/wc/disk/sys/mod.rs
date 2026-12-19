@@ -255,6 +255,17 @@ pub fn fence_reach(dir: &Dir) -> io::Result<Fence> {
     platform::fence(dir)
 }
 
+/// Starts making a file's written bytes durable, ahead of the `flush_volume` that finishes it.
+pub fn flush_file(file: &std::fs::File) -> io::Result<()> {
+    platform::flush_file(file)
+}
+
+/// Makes everything written to `dir`'s volume before it durable, the drive's cache included where the volume allows:
+/// the one barrier a build waits on, after a `flush_file` of each file it wrote.
+pub fn flush_volume(dir: &Dir) -> io::Result<()> {
+    platform::flush_volume(dir)
+}
+
 /// Raises the soft limit on open descriptors to the hard one: a walk holds one per level, and macOS starts at 256.
 pub fn raise_descriptor_limit() {
     let mut limit = unsafe { std::mem::zeroed::<libc::rlimit>() };

@@ -63,3 +63,14 @@ pub fn fence(dir: &Dir) -> io::Result<Fence> {
         Err(e) => Err(e),
     }
 }
+
+/// A plain `fsync`: the file's bytes reach the drive, and on APFS the volume's metadata with them, directory entries
+/// included, so no directory needs one of its own. The drive's cache is flushed once for every file by `flush_volume`.
+pub fn flush_file(file: &std::fs::File) -> io::Result<()> {
+    check(unsafe { libc::fsync(std::os::fd::AsRawFd::as_raw_fd(file)) })
+}
+
+/// One `F_FULLFSYNC`, after each file's `fsync`.
+pub fn flush_volume(dir: &Dir) -> io::Result<()> {
+    fence(dir).map(drop)
+}

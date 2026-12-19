@@ -1,6 +1,6 @@
 //! Building a generation privately in its slot. The number is logged before the slot exists and the identity after;
-//! the target tree is written, the previous generation's untracked and ignored files carried, and every file and
-//! directory flushed before the build is returned. Nothing here is ever at the copy's name.
+//! the target tree is written, the previous generation's untracked and ignored files carried, and the build made
+//! durable before it is returned, with one barrier on the volume. Nothing here is ever at the copy's name.
 //!
 //! The build also writes the generation's stat record: loom wrote every tracked file from known content, and nothing
 //! else writes the slot before the exchange, so a record stamped after the last write vouches for the target tree
@@ -11,7 +11,6 @@ use std::ffi::{CStr, CString};
 
 use super::binding::Entry;
 use super::identity::Identity;
-use super::ignores::Caches;
 use super::stats::{Record, Seen};
 use super::sys::{self, Dir, Kind, Stat};
 use super::walk::{Class, Listed, Rules, Tracked, walk};
@@ -58,9 +57,7 @@ impl DiskBackend {
         let taken = records.start(generation, &self.settings.stamp)?;
         // A record that cannot be written costs the first save a full read, never the build its result.
         let _ = records.keep(generation, &Record { tree: target.clone(), taken, files: written });
-        flush(&root, &self.settings.caches)?;
-        copy.area.slots.sync().map_err(Error::io("flush the slots"))?;
-        sys::fence(&copy.area.slots).map_err(Error::io("flush the drive"))?;
+        sys::flush_volume(&copy.area.slots).map_err(Error::io("flush a build"))?;
         Ok(Some(Entry::Generation(identity).binding()))
     }
 }
@@ -118,7 +115,10 @@ fn carry_file(from: &Dir, writer: &mut Writer, listed: &Listed) -> Result<()> {
     let (to_dir, to_name) = writer.parent(&listed.path)?;
     copy_entry(&from_dir, &name, to_dir, &to_name, &listed.stat).map_err(io)?;
     if !same(from_dir.stat_at(&name).map_err(io)?, &listed.stat) {
-        to_dir.unlink_at(&to_name).map_err(io)?;
+        return to_dir.unlink_at(&to_name).map_err(io);
+    }
+    if listed.stat.kind == Kind::File {
+        to_dir.open_file_at(&to_name).and_then(|file| sys::flush_file(&file)).map_err(io)?;
     }
     Ok(())
 }
@@ -173,6 +173,7 @@ impl<'a> Writer<'a> {
             FileKind::Normal | FileKind::Executable => {
                 let mode = if file.kind == FileKind::Executable { 0o755 } else { 0o644 };
                 let made = dir.create_file_at(&name, &file.bytes, mode).map_err(io)?;
+                sys::flush_file(&made).map_err(io)?;
                 Some(Stat::from(&made.metadata().map_err(io)?))
             }
         };
@@ -218,29 +219,4 @@ impl<'a> Writer<'a> {
         self.open.insert(dir.to_string(), opened);
         Ok(())
     }
-}
-
-/// Makes a build durable before a record names it: every file and directory flushed. Files inside declared caches
-/// are not flushed one by one: a cache lost to a power cut is rebuilt by its tool.
-fn flush(root: &Dir, caches: &Caches) -> Result<()> {
-    let tracked = Tracked::default();
-    let rules = Rules { ignores: std::sync::Arc::new(super::ignores::NoIgnores), caches, tracked: &tracked };
-    let mut dirs = vec![];
-    walk(root, &rules, &mut |dir, name, listed| {
-        if listed.stat.kind == Kind::File && !caches.contains(&listed.path) {
-            let file = dir.open_file_at(name).map_err(Error::io(&listed.path))?;
-            file.sync_all().map_err(Error::io(&listed.path))?;
-        }
-        Ok(())
-    })?
-    .entries
-    .iter()
-    .filter(|e| e.stat.kind == Kind::Dir && !caches.contains(&e.path))
-    .for_each(|e| dirs.push(e.path.clone()));
-    for path in dirs {
-        if let Some((parent, name)) = root.parent_of(&path).map_err(Error::io(&path))? {
-            parent.open_at(&name).and_then(|dir| dir.sync()).map_err(Error::io(&path))?;
-        }
-    }
-    root.sync().map_err(Error::io("flush a build"))
 }

@@ -1,4 +1,4 @@
-//! Linux: `renameat2` with `RENAME_EXCHANGE` and `RENAME_NOREPLACE`, and `statx` birth times.
+//! Linux: `renameat2` with `RENAME_EXCHANGE` and `RENAME_NOREPLACE`, `statx` birth times and `syncfs`.
 
 use std::ffi::CStr;
 use std::io;
@@ -41,4 +41,15 @@ pub fn birth_at(dir: &Dir, name: &CStr) -> io::Result<Option<Time>> {
 /// A directory's `fsync` reaches permanent storage on Linux, the drive's cache included.
 pub fn fence(dir: &Dir) -> io::Result<Fence> {
     dir.sync().map(|()| Fence::Stable)
+}
+
+/// Nothing: `flush_volume` writes every dirty buffer of the volume in one journal commit, where a flush per file would
+/// commit the journal once per file.
+pub fn flush_file(_: &std::fs::File) -> io::Result<()> {
+    Ok(())
+}
+
+/// One `syncfs`: every file and directory written on the volume, and the drive's cache where the volume uses barriers.
+pub fn flush_volume(dir: &Dir) -> io::Result<()> {
+    check(unsafe { libc::syncfs(dir.fd()) })
 }
