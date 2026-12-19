@@ -28,6 +28,9 @@ const PRUNE_LOCK: &CStr = c"prune.lock";
 const LOG: &CStr = c"builds.log";
 pub const SETTLED: &CStr = c"settled";
 pub const SETTLED_NEXT: &CStr = c"settled.next";
+/// The waits, in milliseconds, before each try at a lock: about a tenth of a second in all, far longer than a child takes to start its
+/// program, and short enough that a lock another process really holds is reported at once.
+const LOCK_WAITS_MS: [u64; 8] = [0, 1, 2, 4, 8, 16, 32, 64];
 /// Loom's own entries at the top of an area.
 const OWN: [&CStr; 9] = [ID_FILE, LOCK, PRUNE_LOCK, LOG, SETTLED, SETTLED_NEXT, SLOTS, PRUNE, STATS];
 
@@ -95,11 +98,17 @@ impl Area {
         self.take(PRUNE_LOCK, "a prune of the copy")
     }
 
+    /// Takes a lock, waiting a little for one held only for an instant: a lock goes with the last descriptor of the
+    /// open file, and a child that another thread of this process is starting holds a copy of each descriptor until
+    /// it runs its program, so a lock this process just let go of can still be held for that long.
     fn take(&self, name: &CStr, what: &str) -> Result<AreaLock> {
-        match sys::try_lock(&self.dir, name).map_err(Error::io(format!("lock {what}")))? {
-            Some(file) => Ok(AreaLock { _file: file }),
-            None => Err(Error::Unavailable(format!("another process holds {what} at {}", self.path.display()))),
+        for wait in LOCK_WAITS_MS {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            if let Some(file) = sys::try_lock(&self.dir, name).map_err(Error::io(format!("lock {what}")))? {
+                return Ok(AreaLock { _file: file });
+            }
         }
+        Err(Error::Unavailable(format!("another process holds {what} at {}", self.path.display())))
     }
 
     /// Appends a generation's number, or its number and the identity its slot was made with, and flushes the log.
@@ -288,6 +297,33 @@ mod tests {
         for name in [c"012", c"+12", c"12 ", c"x", c""] {
             assert_eq!(generation_named(name), None, "{name:?}");
         }
+    }
+
+    #[test]
+    fn a_lock_a_starting_child_still_holds_is_taken_once_the_child_lets_go() {
+        let scratch = tempfile::tempdir().unwrap();
+        let area = Area::open_or_make(&scratch.path().join("area")).unwrap();
+        let lock = area.lock().unwrap();
+        let mut pipe = [0; 2];
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        // The child holds a copy of the lock's descriptor, as one between its start and its program does, until the
+        // pipe closes.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            unsafe {
+                libc::close(pipe[1]);
+                libc::read(pipe[0], [0u8; 1].as_mut_ptr().cast(), 1);
+                libc::_exit(0);
+            }
+        }
+        unsafe { libc::close(pipe[0]) };
+        drop(lock);
+        assert!(sys::try_lock(&area.dir, LOCK).unwrap().is_none(), "the child still holds it");
+        let release = std::thread::spawn(move || unsafe { libc::close(pipe[1]) });
+        let taken = area.lock();
+        release.join().unwrap();
+        unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
+        assert!(taken.is_ok(), "{:?}", taken.err());
     }
 
     #[test]
