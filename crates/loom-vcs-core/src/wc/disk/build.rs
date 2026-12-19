@@ -1,13 +1,18 @@
 //! Building a generation privately in its slot. The number is logged before the slot exists and the identity after;
 //! the target tree is written, the previous generation's untracked and ignored files carried, and every file and
 //! directory flushed before the build is returned. Nothing here is ever at the copy's name.
+//!
+//! The build also writes the generation's stat record: loom wrote every tracked file from known content, and nothing
+//! else writes the slot before the exchange, so a record stamped after the last write vouches for the target tree
+//! without reading it back. Carried files are not in it: the first save reads them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
 
 use super::binding::Entry;
 use super::identity::Identity;
 use super::ignores::Caches;
+use super::stats::{Record, Seen};
 use super::sys::{self, Dir, Kind, Stat};
 use super::walk::{Class, Listed, Rules, Tracked, walk};
 use super::{Copy, DiskBackend, area, points};
@@ -46,8 +51,13 @@ impl DiskBackend {
             let seen = Tracked::of(trees, &from.seen)?;
             carry(&from_root, &mut writer, &seen, &tracked, &self.settings)?;
         }
+        let written = std::mem::take(&mut writer.written);
         drop(writer);
         points::at(points::BUILD_WRITTEN);
+        let records = copy.area.records();
+        let taken = records.start(generation)?;
+        // A record that cannot be written costs the first save a full read, never the build its result.
+        let _ = records.keep(generation, &Record { tree: target.clone(), taken, files: written });
         flush(&root, &self.settings.caches)?;
         copy.area.slots.sync().map_err(Error::io("flush the slots"))?;
         sys::fence(&copy.area.slots).map_err(Error::io("flush the drive"))?;
@@ -142,26 +152,34 @@ fn copy_entry(from: &Dir, name: &CStr, to: &Dir, to_name: &CStr, stat: &Stat) ->
     to.set_mtime_at(to_name, stat.mtime)
 }
 
-/// A build's root, and the directories opened under it while writing.
+/// A build's root, the directories opened under it while writing, and how each tree file looked once written.
 struct Writer<'a> {
     root: &'a Dir,
     open: BTreeMap<String, Dir>,
+    written: HashMap<String, Seen>,
 }
 
 impl<'a> Writer<'a> {
     fn new(root: &'a Dir) -> Self {
-        Self { root, open: BTreeMap::new() }
+        Self { root, open: BTreeMap::new(), written: HashMap::new() }
     }
 
     /// Writes one file of the tree, making its parent directories.
     fn write(&mut self, path: &str, file: &File) -> Result<()> {
         let (dir, name) = self.parent(path)?;
         let io = |e| Error::io(format!("write {path}"))(e);
-        match file.kind {
-            FileKind::Symlink => dir.symlink_at(&file.bytes, &name).map_err(io),
-            FileKind::Normal => dir.create_file_at(&name, &file.bytes, 0o644).map(drop).map_err(io),
-            FileKind::Executable => dir.create_file_at(&name, &file.bytes, 0o755).map(drop).map_err(io),
+        let stat = match file.kind {
+            FileKind::Symlink => dir.symlink_at(&file.bytes, &name).and_then(|()| dir.stat_at(&name)).map_err(io)?,
+            FileKind::Normal | FileKind::Executable => {
+                let mode = if file.kind == FileKind::Executable { 0o755 } else { 0o644 };
+                let made = dir.create_file_at(&name, &file.bytes, mode).map_err(io)?;
+                Some(Stat::from(&made.metadata().map_err(io)?))
+            }
+        };
+        if let Some(stat) = stat {
+            self.written.insert(path.to_string(), Seen::of(&stat));
         }
+        Ok(())
     }
 
     /// The open directory holding `path`, made with its parents if missing, and the final name.

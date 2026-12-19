@@ -45,7 +45,7 @@ impl DiskBackend {
         };
         let records = copy.area.records();
         let taken = records.start(generation.id)?;
-        let last = records.of(generation.id, since)?;
+        let last = records.of(generation.id, since, taken)?;
         let tracked = Tracked::of(trees, since)?;
         let rules = Rules { ignores: self.settings.ignores.clone(), caches: &self.settings.caches, tracked: &tracked };
         let mut found = Found::default();

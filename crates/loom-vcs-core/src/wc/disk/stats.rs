@@ -2,19 +2,25 @@
 //! walk reads only the files whose stat moved since.
 //!
 //! A file is taken as unchanged only while its inode, size, modification and change times are the ones recorded, and
-//! both times are older than the record by more than the granule: a write within the same tick as the recorded times
-//! could keep them all, so such a file is read again. The times are compared with the volume's own clock, read from
-//! the record file as the capture starts it, never with the machine's. A record is trusted only against the tree it
-//! describes, so it never stands in for content it did not see, and only in the boot that wrote it: a power cut can
-//! leave a file's new bytes on disk with its old stat, since a data flush need not write the times. It is a cache: a
-//! record lost, torn, stale or from another boot costs one full read, never a file.
+//! both times are strictly older than the record's `taken`. `taken` is the volume's own stamp, put on the record file
+//! after every write the record vouches for, so it comes from the clock and the granularity that stamp the files: a
+//! later write is stamped at or after it, and a write in its own tick, which could leave every recorded time as it
+//! was, is stamped equal to it and read again. No margin is added for another clock's drift, since none is compared. A
+//! capture stamps `taken` as it starts. A build stamps it after its last write and before the exchange puts the
+//! generation at the name, recording what it wrote, so the first save after an update reads only what was written
+//! since. A record stamped later than the volume's clock now reads was made before the clock went back, and is not
+//! trusted.
+//!
+//! A record is trusted only against the tree it describes, so it never stands in for content it did not see, and only
+//! in the boot that wrote it: a power cut can leave a file's new bytes on disk with its old stat, since a data flush
+//! need not write the times. It is a cache: a record lost, torn, stale or from another boot costs one full read, never
+//! a file.
 
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::{Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
 
-use super::GRANULE;
 use super::sys::{self, Dir, Kind, Stat, Time};
 use crate::lanes::ids::{GenId, TreeId};
 use crate::{Error, Result};
@@ -50,8 +56,7 @@ pub struct Record {
 impl Record {
     /// Whether the file at `path`, as `stat` shows it now, still holds what was read into the record's tree.
     pub fn holds(&self, path: &str, stat: &Stat) -> bool {
-        self.files.get(path) == Some(&Seen::of(stat))
-            && stat.mtime.max(stat.ctime).nanos() < self.taken.nanos() - GRANULE
+        self.files.get(path) == Some(&Seen::of(stat)) && stat.mtime.max(stat.ctime) < self.taken
     }
 
     fn encode(&self, boot: &[u8]) -> Vec<u8> {
@@ -114,8 +119,8 @@ pub struct Records<'a> {
 }
 
 impl Records<'_> {
-    /// Starts a generation's next record and returns the volume's time as it starts: the record file's own
-    /// modification time, which the volume sets to its current time.
+    /// Starts a generation's next record and returns the volume's time now: the record file's own modification time,
+    /// which the volume sets to its current time.
     pub fn start(&self, generation: GenId) -> Result<Time> {
         let io = |e| Error::io(format!("start the stat record of {generation}"))(e);
         let file = self.dir.truncate_at(&next_name(generation), 0o600).map_err(io)?;
@@ -128,8 +133,9 @@ impl Records<'_> {
         Ok(Stat::from(&st).mtime)
     }
 
-    /// The generation's record, if there is one, this boot wrote it, and it describes `tree`.
-    pub fn of(&self, generation: GenId, tree: &TreeId) -> Result<Option<Record>> {
+    /// The generation's record, if there is one, this boot wrote it, it describes `tree`, and it was not stamped later
+    /// than `now` on the volume's clock.
+    pub fn of(&self, generation: GenId, tree: &TreeId, now: Time) -> Result<Option<Record>> {
         let Some(boot) = self.boot else { return Ok(None) };
         let mut bytes = vec![];
         match self.dir.open_file_at(&name(generation)) {
@@ -139,10 +145,11 @@ impl Records<'_> {
             Err(e) if sys::is_missing(&e) => return Ok(None),
             Err(e) => return Err(Error::io(format!("open the stat record of {generation}"))(e)),
         }
-        Ok(Record::decode(&bytes).filter(|(by, record)| by == boot && record.tree == *tree).map(|(_, record)| record))
+        let trusted = |(by, record): &(Vec<u8>, Record)| by == boot && record.tree == *tree && record.taken <= now;
+        Ok(Record::decode(&bytes).filter(trusted).map(|(_, record)| record))
     }
 
-    /// Writes the record `start` began in place of the generation's last one. It is not flushed: a record a power cut
+    /// Writes a record `start` began in place of the generation's last one. It is not flushed: a record a power cut
     /// tears fails its checksum and is not used.
     pub fn keep(&self, generation: GenId, record: &Record) -> std::io::Result<()> {
         let Some(boot) = self.boot else { return Ok(()) };
@@ -238,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_holds_what_was_read_only_with_the_same_stat_and_times_older_than_the_granule() {
+    fn a_file_holds_what_was_read_only_with_the_same_stat_and_times_older_than_the_stamp() {
         let record = record();
         assert!(record.holds("a", &stat(7, 3, 100, 100)));
         for (moved, why) in [
@@ -251,8 +258,11 @@ mod tests {
             assert!(!record.holds("a", &moved), "{why}");
         }
         assert!(!record.holds("b", &stat(7, 3, 100, 100)), "a file the record does not name");
-        let racy = Record { taken: Time { sec: 101, nsec: 0 }, ..record };
-        assert!(!racy.holds("a", &stat(7, 3, 100, 100)), "written within a granule of the read");
+        let just_after = Record { taken: Time { sec: 100, nsec: 1 }, ..record };
+        assert!(just_after.holds("a", &stat(7, 3, 100, 100)), "stamped a nanosecond before the record");
+        let same_tick = Record { taken: Time { sec: 100, nsec: 0 }, ..just_after };
+        assert!(!same_tick.holds("a", &stat(7, 3, 100, 100)), "stamped in the record's own tick");
+        assert!(!same_tick.holds("a", &stat(7, 3, 99, 100)), "changed in the record's own tick");
     }
 
     #[test]
@@ -267,15 +277,17 @@ mod tests {
         records.keep(generation, &kept).unwrap();
 
         let tree = kept.tree.clone();
-        assert_eq!(records.of(generation, &tree).unwrap(), Some(kept));
-        assert_eq!(records.of(generation, &TreeId::new(b"other").unwrap()).unwrap(), None);
-        assert_eq!(records.of(GenId(5), &TreeId::new(b"t").unwrap()).unwrap(), None, "another generation's");
+        assert_eq!(records.of(generation, &tree, taken).unwrap(), Some(kept));
+        assert_eq!(records.of(generation, &TreeId::new(b"other").unwrap(), taken).unwrap(), None);
+        assert_eq!(records.of(GenId(5), &tree, taken).unwrap(), None, "another generation's");
+        let before = Time { sec: taken.sec - 1, ..taken };
+        assert_eq!(records.of(generation, &tree, before).unwrap(), None, "stamped before the volume's clock went back");
         let after_a_reboot = Records { dir: &dir, boot: Some(b"next boot") };
-        assert_eq!(after_a_reboot.of(generation, &tree).unwrap(), None, "another boot's");
+        assert_eq!(after_a_reboot.of(generation, &tree, taken).unwrap(), None, "another boot's");
         let no_boot_id = Records { dir: &dir, boot: None };
-        assert_eq!(no_boot_id.of(generation, &tree).unwrap(), None, "a boot that cannot be told apart");
+        assert_eq!(no_boot_id.of(generation, &tree, taken).unwrap(), None, "a boot that cannot be told apart");
         records.remove(generation).unwrap();
-        assert_eq!(records.of(generation, &TreeId::new(b"t").unwrap()).unwrap(), None);
+        assert_eq!(records.of(generation, &tree, taken).unwrap(), None);
         assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0, "nothing of it is left");
     }
 

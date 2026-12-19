@@ -18,7 +18,7 @@ use super::identity::Identity;
 use super::ignores::{Caches, NoIgnores};
 use super::sys::{self, Dir, Kind, Stat, Time};
 use super::walk::{Class, Rules, Tracked, join, walk_all};
-use super::{DiskBackend, GRANULE, points};
+use super::{DiskBackend, points};
 use crate::lanes::backend::{Bytes, Capture, CaptureSet, Holders, Measure, Moved, PruneCapture, RootRemoval, Size};
 use crate::lanes::decide::prune::{self, Captured, Held, Left, Location, Met};
 use crate::lanes::history::{File, FileKind, Trees};
@@ -234,6 +234,10 @@ impl DiskBackend {
         Ok(size)
     }
 }
+
+/// How far from the read's start a file's stamps must be for the prune to tell a write from the read. The start comes
+/// from the machine's clock and the stamps from the volume's, which a network or external volume can drift from.
+const GRANULE: i128 = 1_000_000_000;
 
 /// An entry's key in a capture set: its inode number and birth time, which name one file for its whole life.
 fn key(ino: u64, birth: Time) -> Box<[u8]> {

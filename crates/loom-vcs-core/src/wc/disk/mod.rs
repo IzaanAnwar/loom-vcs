@@ -51,9 +51,6 @@ use crate::lanes::ids::GenId;
 use crate::lanes::lane::Binding;
 use crate::{Error, Result};
 
-/// How far apart two timestamps must be to tell a write from a read on every file system loom holds copies on.
-const GRANULE: i128 = 1_000_000_000;
-
 /// Where copies live, and how they are read.
 #[derive(Clone)]
 pub struct Settings {
@@ -65,8 +62,8 @@ pub struct Settings {
     /// The ignore rules in force at a copy's root, before its own ignore files.
     pub ignores: Arc<dyn IgnoreRules>,
     pub caches: Caches,
-    /// Nanoseconds since the Unix epoch: when a prune's read starts, against which a file written too recently to
-    /// tell apart is left for the next run.
+    /// Nanoseconds since the Unix epoch on the machine's clock: when a prune's read starts, against which a file
+    /// written too recently to tell apart is left for the next run.
     pub now: Arc<dyn Fn() -> i128 + Send + Sync>,
 }
 
