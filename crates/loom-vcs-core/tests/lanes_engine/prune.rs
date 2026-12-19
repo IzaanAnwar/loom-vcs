@@ -2,15 +2,15 @@
 //! changed since is removed, every run resumes from what it finds, and a close never prunes a copy it did not mean.
 
 use loom_vcs_core::Error;
-use loom_vcs_core::lanes::backend::{CopyBackend, HeldBy, Measure};
+use loom_vcs_core::lanes::backend::{CopyBackend, HeldBy, Measure, PruneCapture};
 use loom_vcs_core::lanes::decide::Obstruction;
 use loom_vcs_core::lanes::decide::area::AreaEntry;
-use loom_vcs_core::lanes::decide::prune::{Left, Location, State as PruneState};
+use loom_vcs_core::lanes::decide::prune::{Capture, Left, Location, State as PruneState};
 use loom_vcs_core::lanes::engine::{
     ArchiveOutcome, CloseTarget, Disposition, GenerationReport, Kept, Op, PausedPrune, PruneOptions, PruneReport,
     PruneStep, Pruning, Step, Why, close, close_target, costs, prune,
 };
-use loom_vcs_core::lanes::history::{Edit, History, Published};
+use loom_vcs_core::lanes::history::{Edit, File, History, Published};
 use loom_vcs_core::lanes::ids::{CopyId, GenId};
 use loom_vcs_core::lanes::lane::{Binding, Pending, PendingKind, Retired};
 use loom_vcs_core::lanes::lane_store::LaneRoot;
@@ -374,6 +374,36 @@ fn a_carried_ignored_file_is_backed_up_before_its_generation_is_freed() {
         b.why == Why::Ignored && trees.file(&b.tree, "notes/n.txt").unwrap().is_some_and(|f| &*f.bytes == b"mine")
     });
     assert!(kept, "the carried bytes are in its backup: {report:?}");
+}
+
+/// A sound read is not enough to remove a file: the walk leaves every file whose bytes what the commit saved does not
+/// hold, as when the backup misses an ignored file the read admitted, or the saved tree holds other bytes at its path.
+#[test]
+fn a_file_the_committed_trees_do_not_hold_is_left_in_place() {
+    type Tamper = fn(&mut Store, PruneCapture) -> PruneCapture;
+    let no_backup: Tamper = |_, honest| PruneCapture { ignored: None, ..honest };
+    let other_bytes: Tamper = |store, honest| {
+        let edit = [("late.txt".to_string(), Some(File::normal(&b"other"[..])))];
+        PruneCapture { tree: store.history.trees_mut().edit(&honest.tree, &edit).unwrap(), ..honest }
+    };
+    for (tamper, path) in [(no_backup, "notes/n.txt"), (other_bytes, "late.txt")] {
+        let (mut store, copy, old) = retired_one();
+        store.backend.ignore("notes/");
+        store.outside.write(&old, "notes/n.txt", Some(b"mine")).unwrap();
+        let retired = store.retired(copy).remove(0);
+        let since = &retired.last_capture;
+        let honest = store
+            .backend
+            .capture_for_prune(store.history.trees_mut(), &retired.generation, since, Capture::Whole)
+            .unwrap();
+        assert!(honest.set.left.is_empty(), "every read was admitted: {honest:?}");
+        let committed = tamper(&mut store, honest);
+
+        let left = store.backend.remove_captured(store.history.trees(), &retired.generation, &committed).unwrap();
+        assert_eq!(left, vec![(path.to_string(), Left::NotSaved)], "only {path} is not held");
+        let kept = if path == "late.txt" { "late" } else { "mine" };
+        assert_eq!(store.read_generation(&old, path).as_deref(), Some(kept), "{path} is still in place");
+    }
 }
 
 /// Lane operations take the copy lock as usual while a prune holds its own lock for its long reads and removals.
