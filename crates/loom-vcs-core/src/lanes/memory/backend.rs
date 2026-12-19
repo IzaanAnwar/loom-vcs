@@ -131,19 +131,6 @@ impl CopyBackend for State {
         Ok(())
     }
 
-    fn archive_ignored(&mut self, trees: &mut dyn Trees, generation: &Gen) -> Result<Option<TreeId>> {
-        let edits: Vec<(String, Option<File>)> = self
-            .kept_aside(trees, &generation.binding)?
-            .into_iter()
-            .map(|(path, _, file)| (path, Some(file)))
-            .collect();
-        if edits.is_empty() {
-            return Ok(None);
-        }
-        let empty = trees.empty_tree()?;
-        trees.edit(&empty, &edits).map(Some)
-    }
-
     /// A backup keeps every file the entry holds, ignored ones too.
     fn capture_entry(&mut self, trees: &mut dyn Trees, entry: &Binding) -> Result<TreeId> {
         let Ok(read) = self.generation(entry) else { return trees.empty_tree() };
@@ -265,10 +252,10 @@ impl CopyBackend for State {
         self.run_scheduled(During::Fence)
     }
 
-    /// Reads the generation as `capture` does, its ignored files that are not caches into a backup, and lists each
-    /// written file by its stamp. The backup and the stamps are taken from one look, so an ignored file saved in the
-    /// set is one the backup holds. A write during the read leaves that file out of what is removed and out of what is
-    /// saved.
+    /// Reads the generation as `capture` does, and lists each written file by its stamp. An ignored file that is not a
+    /// cache's goes into the backup from the same read that admits it to the set, so a file saved in the set is one
+    /// the backup holds, whether a process wrote it or the build carried it in. A write during the read leaves that
+    /// file out of what is removed and out of what is saved.
     fn capture_for_prune(
         &mut self,
         trees: &mut dyn Trees,
@@ -282,7 +269,6 @@ impl CopyBackend for State {
             read.files.keys().filter_map(|path| stat_of(read, path).map(|stat| (path.clone(), stat))).collect()
         };
         let tree = self.read_into(trees, &generation.binding, since, mode)?;
-        let aside = self.kept_aside(trees, &generation.binding)?;
         self.run_scheduled(During::Read)?;
         let read = self.generation(&generation.binding)?;
         let mut set = CaptureSet::default();
@@ -305,11 +291,9 @@ impl CopyBackend for State {
                         not_admitted.push((path.clone(), trees.file(since, path)?));
                     }
                 }
-                Captured::Saved { ctime } => {
-                    if let Some((path, _, file)) =
-                        aside.iter().find(|(p, stamp, _)| p == path && i128::from(*stamp) == ctime)
-                    {
-                        backed_up.push((path.clone(), Some(file.clone())));
+                Captured::Saved { .. } => {
+                    if self.backs_up(trees, read, path)? {
+                        backed_up.push((path.clone(), as_written(trees, &read.base, path, &read.files[path])?));
                     }
                 }
             }
@@ -443,22 +427,9 @@ impl State {
         trees.edit(from, &edits)
     }
 
-    /// The generation's ignored files that are not caches and that its base does not track, each with its stamp and
-    /// its content as read now.
-    fn kept_aside(&self, trees: &dyn Trees, entry: &Binding) -> Result<Vec<(String, u64, File)>> {
-        let read = self.generation(entry)?;
-        let mut aside = vec![];
-        for (path, bytes) in &read.files {
-            let kept = self.is_ignored(path) && !self.is_cache(path) && !read.unreadable.contains(path);
-            if !kept || trees.file(&read.base, path)?.is_some() {
-                continue;
-            }
-            let (Some(file), Some(stamp)) = (as_written(trees, &read.base, path, bytes)?, read.stamps.get(path)) else {
-                continue;
-            };
-            aside.push((path.clone(), *stamp, file));
-        }
-        Ok(aside)
+    /// Whether a file's bytes go into the prune's backup: it is ignored, not a cache's, and its base does not track it.
+    fn backs_up(&self, trees: &dyn Trees, read: &Generation, path: &str) -> Result<bool> {
+        Ok(self.is_ignored(path) && !self.is_cache(path) && trees.file(&read.base, path)?.is_none())
     }
 
     /// What keeps a written file's bytes once the walk removes it: the committed change or backup, holding exactly the

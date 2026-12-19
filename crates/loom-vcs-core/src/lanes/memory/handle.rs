@@ -205,10 +205,6 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().captured(generation, epoch)
     }
 
-    fn archive_ignored(&mut self, trees: &mut dyn Trees, generation: &Gen) -> Result<Option<TreeId>> {
-        self.state.borrow_mut().archive_ignored(trees, generation)
-    }
-
     fn capture_entry(&mut self, trees: &mut dyn Trees, entry: &Binding) -> Result<TreeId> {
         self.state.borrow_mut().capture_entry(trees, entry)
     }

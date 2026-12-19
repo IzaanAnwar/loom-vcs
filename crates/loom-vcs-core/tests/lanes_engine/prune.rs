@@ -316,10 +316,10 @@ fn an_ignored_file_written_after_removal_began_is_backed_up_before_it_is_removed
     assert_eq!(store.change_file("notes/secret.txt"), None, "ignored files never enter the change");
 }
 
-/// A file carried into a generation at its build was never written there. However the read judged it, the walk
-/// removes it only while what the commit saved holds its bytes.
+/// A file carried into a generation at its build was never written there, so no write stamped it. The read that
+/// admits it also puts it in the backup, so its generation is freed with its bytes kept.
 #[test]
-fn a_file_is_removed_only_while_what_the_prune_saved_holds_its_bytes() {
+fn a_carried_ignored_file_is_backed_up_before_its_generation_is_freed() {
     let mut store = Store::with(&[("a.txt", "1")]);
     store.backend.ignore("notes/");
     let copy = store.create("main");
@@ -335,12 +335,12 @@ fn a_file_is_removed_only_while_what_the_prune_saved_holds_its_bytes() {
 
     let report = run(&mut store, copy, false);
     let of_carried = report.generations.iter().find(|g| g.generation == carried.id).expect("the carried generation");
-    assert_eq!(
-        of_carried.disposition,
-        Disposition::Partial { left: vec![("notes/n.txt".to_string(), Left::NotSaved)] },
-        "{report:?}"
-    );
-    assert_eq!(store.read_generation(&carried.binding, "notes/n.txt").as_deref(), Some("mine"));
+    assert_eq!(of_carried.disposition, Disposition::Freed, "{report:?}");
+    let trees = store.history.trees();
+    let kept = of_carried.backups.iter().any(|b| {
+        b.why == Why::Ignored && trees.file(&b.tree, "notes/n.txt").unwrap().is_some_and(|f| &*f.bytes == b"mine")
+    });
+    assert!(kept, "the carried bytes are in its backup: {report:?}");
 }
 
 /// Lane operations take the copy lock as usual while a prune holds its own lock for its long reads and removals.

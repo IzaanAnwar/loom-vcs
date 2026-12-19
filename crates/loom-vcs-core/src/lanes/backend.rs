@@ -56,9 +56,6 @@ pub trait CopyBackend {
     /// a declared cache never hides a tracked file. A file absent now but present in `since` is a deletion only while
     /// `mode` says loom removed nothing; otherwise it is kept as it was in `since`.
     fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, mode: Capture) -> Result<TreeId>;
-    /// Reads a generation's untracked ignored files that are not declared caches into a tree of their own, so nothing
-    /// written into a generation is lost when it is unlinked. `None` when it has none.
-    fn archive_ignored(&mut self, trees: &mut dyn Trees, generation: &Gen) -> Result<Option<TreeId>>;
     /// The copy's generations written since their last recorded capture, each with its write epoch, read before any
     /// capture so a write during the reads leaves a later epoch. An operation captures only these retired generations.
     /// A backend that cannot tell lists every generation it holds. Directory generations map the epoch to file system
