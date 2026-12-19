@@ -1,7 +1,7 @@
 //! The envelope's shared fields, which every command reports about the copy it ran in. Each provider owns its own
 //! fields; a field a provider does not know yet is `null`.
 
-mod changes;
+pub mod changes;
 mod copy;
 mod stack;
 

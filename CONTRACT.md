@@ -31,6 +31,10 @@ present only when `ok` is true. When `ok` is false, `error` replaces it:
 - `needs_owner` says only the owner, present at the machine, can take the step that clears it.
 - `report` is the path of the bug report, for `bug` only.
 
+`conflicts` lists every conflict in the copy's stack as `{"change", "path", "kind"}`: `kind` is `file` (with its
+`path`), `description` or `parent` (with `path` null). `backups` lists `{"id", "why"}`, with `why` one of `foreign`,
+`ignored`, `change-gone`, `change-divergent` or `never-published`.
+
 `crates/loom-vcs/schemas/` holds the JSON Schema of the envelope and of each command's `data`, and the tests check every
 object the binary prints against them.
 

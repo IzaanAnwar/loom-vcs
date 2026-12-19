@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 use common::{Harness, schema_name};
 use loom_vcs::commands::{self, git_map};
+use loom_vcs::facts::changes::{Backup, ChangeFacts, Conflict, ConflictKind};
+use loom_vcs_core::lanes::engine::Why;
+use serde_json::Value;
 
 #[test]
 fn every_command_answers_with_one_json_object_that_matches_its_schemas() {
@@ -187,4 +190,30 @@ fn a_current_directory_that_was_removed_is_answered_as_a_retired_one() {
 fn the_fake_host_serves_on_loopback_only() {
     let h = Harness::default();
     assert!(h.hub().base_url().starts_with("http://127.0.0.1:"), "{}", h.hub().base_url());
+}
+
+#[test]
+fn conflicts_and_backups_are_objects_the_envelope_schema_takes() {
+    let facts = loom_vcs::facts::Facts {
+        changes: ChangeFacts {
+            conflicts: Some(vec![
+                Conflict { change: "kztm".into(), path: Some("src/a.rs".into()), kind: ConflictKind::File },
+                Conflict { change: "kztm".into(), path: None, kind: ConflictKind::Parent },
+            ]),
+            backups: Some(vec![Backup { id: "b1".into(), why: Why::ChangeGone }]),
+            ..ChangeFacts::default()
+        },
+        ..loom_vcs::facts::Facts::default()
+    };
+    let mut json = serde_json::to_value(&facts).expect("serializes");
+    let object = json.as_object_mut().expect("object");
+    for (key, value) in [("v", 1.into()), ("ok", true.into()), ("op", Value::Null), ("data", serde_json::json!({}))] {
+        object.insert(key.into(), value);
+    }
+    for key in ["warnings", "next", "options"] {
+        object.insert(key.into(), serde_json::json!([]));
+    }
+    common::check_envelope(&format!("{json}\n"));
+    assert_eq!(json["conflicts"][1], serde_json::json!({"change": "kztm", "path": null, "kind": "parent"}));
+    assert_eq!(json["backups"][0], serde_json::json!({"id": "b1", "why": "change-gone"}));
 }
