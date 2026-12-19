@@ -68,15 +68,15 @@ const DROPPED: &[Dropped] = &[
     },
     Dropped {
         git: "checkout",
-        instead: "copy new",
-        why: "each piece of work gets its own copy; there is nothing to switch",
-        replace: |_| Replacement::steps(&[&["copy", "new"]]),
+        instead: "restore <paths> (-- <paths>, .), or copy new [<name>] [--at <rev>]",
+        why: "each piece of work gets its own copy; there is nothing to switch, and restore discards edits to paths",
+        replace: checkout,
     },
     Dropped {
         git: "switch",
-        instead: "copy new",
+        instead: "copy new [<name>] [--at <rev>]",
         why: "each piece of work gets its own copy; there is nothing to switch",
-        replace: |_| Replacement::steps(&[&["copy", "new"]]),
+        replace: |args| copy_new(args, &["-c", "-C", "--create", "--force-create"]),
     },
     Dropped {
         git: "worktree",
@@ -223,6 +223,34 @@ fn cherry_pick(args: &[String]) -> Replacement {
         None => Replacement::steps(&[&["help", "git"]]),
         Some(rev) => Replacement::steps(&[&["new", "@"], &["restore", "--from", rev, "--base", &format!("{rev}-")]]),
     }
+}
+
+/// `checkout` of paths discards their edits, which `restore` does; any other checkout starts other work.
+fn checkout(args: &[String]) -> Replacement {
+    if let Some(at) = args.iter().position(|a| a == "--") {
+        let paths: Vec<&str> = args[at + 1..].iter().map(String::as_str).collect();
+        return Replacement::steps(&[&[&["restore"][..], &paths].concat()]);
+    }
+    if args.iter().any(|a| a == ".") {
+        return Replacement::steps(&[&["restore"]]);
+    }
+    copy_new(args, &["-b", "-B"])
+}
+
+/// A new copy, named by the flag in `create` that git would have named a branch with, at the revision given.
+fn copy_new(args: &[String], create: &[&str]) -> Replacement {
+    let name_at = args.iter().position(|a| create.contains(&a.as_str())).map(|i| i + 1);
+    let name = name_at.and_then(|i| args.get(i));
+    let rest: Vec<String> =
+        args.iter().enumerate().filter(|(i, _)| Some(*i) != name_at).map(|(_, a)| a.clone()).collect();
+    let at = match translated(&rest) {
+        Ok(revisions) => revisions.into_iter().next(),
+        Err(replacement) => return replacement,
+    };
+    let mut line = vec!["copy".to_owned(), "new".to_owned()];
+    line.extend(name.cloned());
+    line.extend(at.into_iter().flat_map(|at| ["--at".to_owned(), at]));
+    Replacement { next: vec![Next::LoomVcs(line)], ..Replacement::default() }
 }
 
 /// `merge` of trunk, or of nothing, which git takes as the upstream, catches up: `sync` restacks onto the new trunk and
@@ -376,6 +404,18 @@ mod tests {
             next("cherry-pick HEAD~2"),
             [vec!["loom-vcs", "new", "@"], vec!["loom-vcs", "restore", "--from", "@--", "--base", "@---"]]
         );
+    }
+
+    #[test]
+    fn checkout_of_paths_is_restore_and_of_a_branch_is_a_new_copy() {
+        assert_eq!(next("checkout -- src/a.rs b.rs"), [["loom-vcs", "restore", "src/a.rs", "b.rs"]]);
+        assert_eq!(next("checkout ."), [["loom-vcs", "restore"]]);
+        assert_eq!(next("checkout -b fix"), [["loom-vcs", "copy", "new", "fix"]]);
+        assert_eq!(next("checkout -b fix origin/main"), [["loom-vcs", "copy", "new", "fix", "--at", "trunk"]]);
+        assert_eq!(next("checkout origin/feature"), [["loom-vcs", "copy", "new", "--at", "feature@origin"]]);
+        assert_eq!(next("switch -c fix"), [["loom-vcs", "copy", "new", "fix"]]);
+        assert_eq!(next("switch main"), [["loom-vcs", "copy", "new", "--at", "trunk"]]);
+        assert_eq!(next("switch"), [["loom-vcs", "copy", "new"]]);
     }
 
     #[test]
