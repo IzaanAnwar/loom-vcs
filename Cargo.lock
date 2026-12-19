@@ -1855,6 +1855,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "blake2",
+ "crc32fast",
  "flate2",
  "futures",
  "gix",

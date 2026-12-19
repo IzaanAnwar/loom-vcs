@@ -120,21 +120,15 @@ impl Repo {
             #[cfg(feature = "native-store")]
             StoreImpl::Native(native) => native.bundle_import(bundle_path)?,
             StoreImpl::Git(store) => {
-                let git_dir = store.git_dir();
-                git_cmd::run(
-                    git_dir,
-                    ["fetch", "--quiet", "--no-tags"].iter().map(std::ffi::OsStr::new).chain([
-                        bundle_path.as_os_str(),
-                        std::ffi::OsStr::new("+refs/loom/bundle/*:refs/loom/bundle-in/*"),
-                    ]),
-                )?;
-                let out = git_cmd::run(git_dir, ["bundle", "list-heads", &bundle_path.display().to_string()])?;
+                // Only the objects: refs to them are made once all of them are known to be there.
+                let bundle = bundle_path.display().to_string();
+                let out = git_cmd::run(store.git_dir(), ["bundle", "unbundle", &bundle])?;
                 let ids: Vec<CommitId> = String::from_utf8_lossy(&out.stdout)
                     .lines()
-                    .filter_map(|l| l.split_whitespace().next())
-                    .filter_map(CommitId::try_from_hex)
+                    .filter_map(|l| CommitId::try_from_hex(l.split_once(' ')?.0))
                     .collect();
-                store.git_backend().import_head_commits(ids.iter()).ctx("recording the bundle's commits")?;
+                store.check_history(&ids)?;
+                store.keep_imported(&ids)?;
                 ids
             }
         };

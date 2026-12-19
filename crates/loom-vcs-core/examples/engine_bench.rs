@@ -19,6 +19,11 @@
 //!   engine_bench readspeed <git|native> <synthetic-repo> <workdir>
 //!     threshold 4: import it, then time an ancestors revset (count) and a 1,000-entry log, cold and warm.
 //!
+//!   engine_bench foldfetch <workdir> <keep-refs> [snapshots]
+//!     the keep-ref fetch gate: a git-backend store gets K keep refs in packed-refs (as after K snapshots), fetch
+//!     from a local bare remote is timed, the store folds its keep refs into the archive chain, fetch is timed again,
+//!     then S one-file snapshots are timed with the store's durable publishes and the store is checked.
+//!
 //! The source clone is only read. Everything is written under <workdir>, which must not exist.
 
 use std::path::{Path, PathBuf};
@@ -32,6 +37,7 @@ fn opts() -> StoreOptions {
         identity: Identity { name: "Bench".into(), email: "bench@example.com".into() },
         fixed_time: None,
         id_seed: None,
+        keep: Default::default(),
     }
 }
 
@@ -727,6 +733,89 @@ fn readspeed(kind_arg: &str, source: &Path, work: &Path) {
     measure("log of 1,000 entries, each commit read", &|s| s.log(&Rev::Bookmark("trunk"), 1000).unwrap().len());
 }
 
+fn foldfetch(work: &Path, keep_refs: usize, snaps: usize) {
+    std::fs::create_dir_all(work).unwrap();
+    let remote = work.join("remote.git");
+    Command::new("git").args(["init", "--quiet", "--bare"]).arg(&remote).status().unwrap();
+    let empty = String::from_utf8(
+        Command::new("git")
+            .arg("--git-dir")
+            .arg(&remote)
+            .args(["hash-object", "-t", "tree", "-w", "--stdin"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    let base = git_text(&remote, &["commit-tree", &empty, "-m", "base"]);
+    git_in(&remote, &["update-ref", "refs/heads/main", &base]);
+    git_in(&remote, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let store = Store::init(&work.join("store"), BackendKind::Git, &opts()).unwrap();
+    let git = store.git_dir();
+    timed_fetch(&git, &remote, true);
+    let t = Instant::now();
+    add_keep_refs(&git, &base, keep_refs);
+    println!(
+        "| git | {keep_refs} keep refs written (fast-import + packed-refs) | {:.1} s | packed-refs {:.1} MB |",
+        t.elapsed().as_secs_f64(),
+        mb(std::fs::metadata(git.join("packed-refs")).map(|m| m.len()).unwrap_or(0))
+    );
+    let store = Store::open(&work.join("store"), &opts()).unwrap();
+    let fetches = |label: &str| {
+        let tips: Vec<String> = (0..3).map(|_| format!("{:.0}", timed_fetch(&git, &remote, true))).collect();
+        let all: Vec<String> = (0..3).map(|_| format!("{:.0}", timed_fetch(&git, &remote, false))).collect();
+        println!(
+            "| git | {label} | fetch ms with negotiation tips {} | without {} | keep refs {} |",
+            tips.join(" / "),
+            all.join(" / "),
+            store.keep_ref_count().unwrap()
+        );
+    };
+    fetches("before fold");
+    let t = Instant::now();
+    let report = store.fold_keep_refs().unwrap();
+    println!(
+        "| git | fold | {:.1} s | {} keep refs into {} archive commits | packed-refs {:.1} MB |",
+        t.elapsed().as_secs_f64(),
+        report.folded,
+        report.archive_commits,
+        mb(std::fs::metadata(git.join("packed-refs")).map(|m| m.len()).unwrap_or(0))
+    );
+    fetches("after fold");
+    let t = Instant::now();
+    let fsck = store.fsck(loom_vcs_core::engine::FsckDepth::Sample).unwrap();
+    println!(
+        "| git | fsck sample after fold | {:.1} s | commits {} | problems {} |",
+        t.elapsed().as_secs_f64(),
+        fsck.commits,
+        fsck.problems.len()
+    );
+    if snaps > 0 {
+        let wc = work.join("wc");
+        std::fs::create_dir_all(&wc).unwrap();
+        store.add_working_copy("w", &wc, None, &prov("bench")).unwrap();
+        let mut times = vec![];
+        for i in 0..snaps {
+            std::fs::write(wc.join("f.txt"), format!("{i}\n")).unwrap();
+            let t = Instant::now();
+            store.snapshot("w", &wc, &prov("bench")).unwrap();
+            times.push(t.elapsed());
+        }
+        times.sort();
+        let mean = times.iter().map(|d| ms(*d)).sum::<f64>() / times.len() as f64;
+        println!(
+            "| git | {snaps} one-file snapshots, durable publish | mean {mean:.1} ms | p50 {:.1} | p95 {:.1} | p99 {:.1} | max {:.1} |",
+            percentile(&times, 0.50),
+            percentile(&times, 0.95),
+            percentile(&times, 0.99),
+            ms(*times.last().unwrap())
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -753,6 +842,9 @@ fn main() {
         Some("replay") => replay(&args[2], Path::new(&args[3]), Path::new(&args[4]), args[5].parse().unwrap()),
         Some("synth") => synth(Path::new(&args[2]), args[3].parse().unwrap()),
         Some("readspeed") => readspeed(&args[2], Path::new(&args[3]), Path::new(&args[4])),
+        Some("foldfetch") => {
+            foldfetch(Path::new(&args[2]), args[3].parse().unwrap(), args.get(4).map_or(0, |n| n.parse().unwrap()))
+        }
         Some("crash") => crash_child(&args[2], Path::new(&args[3]), &args[4], Path::new(&args[5])),
         _ => {
             eprintln!(

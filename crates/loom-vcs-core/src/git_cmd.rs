@@ -22,6 +22,11 @@ const HARDENING: &[&str] = &[
     "protocol.ext.allow=never",
     "gc.auto=0",
     "maintenance.auto=false",
+    // Everything git writes is flushed before it gets its name.
+    "core.fsync=all",
+    "core.fsyncMethod=fsync",
+    // What it receives is kept as a pack, never unpacked into loose objects.
+    "transfer.unpackLimit=1",
 ];
 
 /// Settings that run a program or pull in more configuration; a store whose own config names any is refused.
@@ -57,12 +62,38 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_with_input(git_dir, args, b"")
+}
+
+/// Like `run`, with `input` on the command's standard input.
+pub fn run_with_input<I, S>(git_dir: &Path, args: I, input: &[u8]) -> Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    crate::fault::journal_git(git_dir, || output(git_dir, args, input))
+}
+
+fn output<I, S>(git_dir: &Path, args: I, input: &[u8]) -> Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let mut cmd = command(git_dir)?;
     cmd.args(args);
     crate::fault::note_git_call(|| {
         cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
     });
-    let out = cmd.output().map_err(Error::io("running git"))?;
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(Error::io("running git"))?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    // Written from its own thread: git may fill its output pipe before it has read all of a long input.
+    let out = std::thread::scope(|scope| {
+        // A git that stops reading early reports why on stderr, which is the error worth returning.
+        scope.spawn(move || std::io::Write::write_all(&mut stdin, input));
+        child.wait_with_output()
+    })
+    .map_err(Error::io("running git"))?;
     if !out.status.success() {
         return Err(Error::Engine {
             context: "git".into(),

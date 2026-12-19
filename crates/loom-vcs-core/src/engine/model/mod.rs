@@ -15,6 +15,7 @@ use jj_lib::backend::{ChangeId, CommitId, MillisSinceEpoch, TreeValue};
 use jj_lib::commit::Commit;
 use jj_lib::commit_builder::DetachedCommitBuilder;
 use jj_lib::lock::FileLock;
+use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
@@ -29,8 +30,9 @@ use jj_lib::signing::Signer;
 use jj_lib::transaction::{Transaction, UnpublishedOperation};
 
 pub use self::settings::{Identity, StoreOptions};
-use super::store::{BackendKind, Store};
-use super::store_git::{self, GitStore, durable};
+use super::op_context::{self, ContextGuard, OperationContext};
+use super::store::{BackendKind, FsckDepth, FsckReport, Store};
+use super::store_git::{self, FoldReport, GitStore, RecoveryReport, durable};
 #[cfg(feature = "native-store")]
 use super::store_native::{NativeBackend, NativeStore};
 use crate::error::{EngineContext as _, Error, Result};
@@ -81,6 +83,14 @@ pub struct SnapshotOutcome {
     /// Directories holding their own repository. Files the change did not have before are not part of it (as in git),
     /// and are saved in a hidden backup commit (`nested_backup`).
     pub nested_repos: Vec<String>,
+}
+
+/// One file for an archive commit.
+#[derive(Clone, Copy, Debug)]
+pub struct ArchiveFile<'a> {
+    pub path: &'a str,
+    pub bytes: &'a [u8],
+    pub executable: bool,
 }
 
 /// Size and shape of a store on disk.
@@ -148,11 +158,12 @@ pub struct Repo {
 /// built on an operation that is no longer the newest would undo, for the files of a working copy, what came after it.
 /// Reading files and talking to others stays outside.
 pub(in crate::engine) struct Writer<'a> {
-    #[cfg(feature = "native-store")]
     repo: &'a Repo,
     provenance: &'a Provenance,
     pub(in crate::engine) head: Arc<ReadonlyRepo>,
     _lock: FileLock,
+    /// Every commit written meanwhile records this provenance, also those jj restacks on its own.
+    _context: ContextGuard,
 }
 
 impl Writer<'_> {
@@ -180,6 +191,13 @@ impl Writer<'_> {
         kill_point("tx.publish.before");
         let repo = block_on(operation.publish()).ctx("publishing the operation")?;
         kill_point("tx.publish.after");
+        let store = &self.repo.store;
+        drop(self);
+        match store {
+            StoreImpl::Git(store) => store.after_publish(),
+            #[cfg(feature = "native-store")]
+            StoreImpl::Native(_) => {}
+        }
         Ok(repo)
     }
 }
@@ -218,16 +236,31 @@ pub(crate) fn to_hex(id: &CommitId) -> String {
 impl Repo {
     /// Creates a new store in `root`, which must not exist yet.
     pub fn init(root: &Path, kind: BackendKind, opts: &StoreOptions) -> Result<Self> {
+        let already_exists = || Error::Refused(format!("{} already exists", root.display()));
         if root.exists() {
-            return Err(Error::Refused(format!("{} already exists", root.display())));
+            return Err(already_exists());
         }
-        std::fs::create_dir_all(root.join("wc")).map_err(Error::io(root.display()))?;
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent).map_err(Error::io(parent.display()))?;
+        }
+        // Made beside `root` and moved there whole, so one cut short is nobody's store and blocks no other attempt.
+        let stage = place::stage_of_its_own(root, "init")?;
+        std::fs::create_dir(stage.join("wc")).map_err(Error::io(stage.display()))?;
         let settings = settings::user_settings(opts)?;
         match kind {
-            BackendKind::Git => GitStore::init(root, &settings)?,
+            BackendKind::Git => GitStore::init(&stage, &settings)?,
             #[cfg(feature = "native-store")]
-            BackendKind::Native => NativeStore::init(root, &settings)?,
+            BackendKind::Native => NativeStore::init(&stage, &settings)?,
         }
+        kill_point("store.init.before");
+        // Another process may have been faster. What a rename replaces is an empty directory at most.
+        if let Err(e) = std::fs::rename(&stage, root) {
+            std::fs::remove_dir_all(&stage).map_err(Error::io(stage.display()))?;
+            return Err(if root.exists() { already_exists() } else { Error::io(root.display())(e) });
+        }
+        durable::sync_parents(root)?;
+        durable::barrier(root)?;
+        kill_point("store.init.after");
         Self::open(root, opts)
     }
 
@@ -235,7 +268,7 @@ impl Repo {
     pub fn open(root: &Path, opts: &StoreOptions) -> Result<Self> {
         let settings = settings::user_settings(opts)?;
         let store = match store_git::recorded_backend(root)?.as_str() {
-            "git" => StoreImpl::Git(Arc::new(GitStore::open(root, &settings)?)),
+            "git" => StoreImpl::Git(Arc::new(GitStore::open(root, &settings, opts.keep)?)),
             #[cfg(feature = "native-store")]
             NativeBackend::NAME => StoreImpl::Native(Arc::new(NativeStore::open(root)?)),
             other => {
@@ -281,6 +314,13 @@ impl Repo {
     }
 
     pub(in crate::engine) fn head(&self) -> Result<Arc<ReadonlyRepo>> {
+        // Loading merges divergent operation heads, which can restack commits. A caller that only reads has set no
+        // context, so the merge gets its own and its commits still record who wrote them.
+        let _reconcile = op_context::current().is_none().then(|| {
+            op_context::enter(OperationContext {
+                attributes: [("loom.via".to_string(), "reconcile".to_string())].into(),
+            })
+        });
         block_on(self.loader.load_at_head(None)).ctx("loading the store")
     }
 
@@ -294,14 +334,64 @@ impl Repo {
 
     /// Takes the right to publish an operation, the only way to do it.
     pub(in crate::engine) fn write<'a>(&'a self, provenance: &'a Provenance) -> Result<Writer<'a>> {
-        let lock = self.lock("operations")?;
-        Ok(Writer {
+        let _lock = self.lock("operations")?;
+        let _context = op_context::enter(OperationContext { attributes: provenance.clone() });
+        Ok(Writer { repo: self, provenance, head: self.head()?, _lock, _context })
+    }
+
+    fn git_store(&self, what: &str) -> Result<&GitStore> {
+        let _ = what;
+        match &self.store {
+            StoreImpl::Git(store) => Ok(store),
             #[cfg(feature = "native-store")]
-            repo: self,
-            provenance,
-            head: self.head()?,
-            _lock: lock,
-        })
+            StoreImpl::Native(_) => Err(Error::Unavailable(format!("{what} is not available on the native store"))),
+        }
+    }
+
+    /// The provenance recorded when a revision's commit was written (empty for commits imported from git).
+    pub fn provenance(&self, rev: &Rev<'_>) -> Result<Provenance> {
+        let repo = self.head()?;
+        let commit = self.resolve(&repo, rev)?;
+        self.store.as_store().provenance(commit.id())
+    }
+
+    /// Checks the store's consistency; an empty `problems` list means it is consistent.
+    pub fn fsck(&self, depth: FsckDepth) -> Result<FsckReport> {
+        let report = self.store.as_store().fsck(depth)?;
+        if depth == FsckDepth::Reindex {
+            // Rebuilt now, so a rebuild error is reported here and the next caller does not pay for it.
+            self.head()?;
+        }
+        Ok(report)
+    }
+
+    /// Recovery for the store's owner when it starts: torn tails and locks left by dead processes are set aside.
+    pub fn recover(&self) -> Result<RecoveryReport> {
+        self.git_store("recovery")?.recover()
+    }
+
+    /// Folds keep refs past the bound into the archive chain and packs loose objects. Nothing is pruned.
+    pub fn maintain(&self) -> Result<FoldReport> {
+        self.git_store("maintenance")?.maintain()
+    }
+
+    /// Folds every keep ref into the archive chain now.
+    pub fn fold_keep_refs(&self) -> Result<FoldReport> {
+        self.git_store("folding keep refs")?.fold_keep_refs()
+    }
+
+    /// The number of keep refs (one per commit written since the last fold).
+    pub fn keep_ref_count(&self) -> Result<usize> {
+        self.git_store("keep refs")?.keep_ref_count()
+    }
+
+    /// The last error from maintenance run after an operation, if the last run failed.
+    pub fn maintenance_error(&self) -> Option<String> {
+        match &self.store {
+            StoreImpl::Git(store) => store.maintenance_error(),
+            #[cfg(feature = "native-store")]
+            StoreImpl::Native(_) => None,
+        }
     }
 
     pub(in crate::engine) fn resolve(&self, repo: &ReadonlyRepo, rev: &Rev<'_>) -> Result<Commit> {
@@ -337,6 +427,10 @@ impl Repo {
                 .cloned()
                 .ok_or_else(|| Error::NotFound(format!("bookmark {name}")))?,
         };
+        // Whoever wrote a commit that no operation names may have been killed first, and what it lacks is not known.
+        if matches!(rev, Rev::Commit(_)) && !block_on(repo.index().has_id(&id)).ctx("looking up a commit")? {
+            return Err(Error::NotFound(format!("commit {}", id.hex())));
+        }
         store.get_commit(&id).ctx("reading a commit")
     }
 
@@ -571,7 +665,7 @@ impl Repo {
         std::fs::create_dir(&state).map_err(Error::io(state.display()))?;
         durable::write_atomic(&state.join(WC_PATH_FILE), target.as_os_str().as_encoded_bytes())?;
         let mut files = self.write_files(&state, &stage, &files_of.tree())?;
-        working_copy::save_state(&mut files, &state)?;
+        self.save_state(&mut files, &state)?;
         durable::sync_tree(&stage)?;
 
         let writer = self.write(provenance)?;
@@ -580,6 +674,7 @@ impl Repo {
         let operation = writer.write_operation(tx, description)?;
         durable::write_atomic(&state.join(WC_OP_FILE), operation.operation().id().hex().as_bytes())?;
         durable::sync_dir(&self.root.join("wc"))?;
+        durable::order(&stage)?;
         // Only a rename on Unix replaces an empty directory; neither way replaces one that holds anything. The directory
         // is gone already when an interrupted copy's files were set aside with it.
         #[cfg(windows)]
@@ -703,6 +798,53 @@ impl Repo {
         block_on(tx.repo_mut().index_commits(std::slice::from_ref(&backup))).ctx("indexing the nested backup")?;
         tx.repo_mut().set_git_ref_target(&ref_name, jj_lib::op_store::RefTarget::normal(backup.id().clone()));
         Ok(())
+    }
+
+    /// Writes an archive commit for a working copy that is closing: a hidden commit on top of `parent` whose tree
+    /// holds exactly `files` (the ignored files worth keeping, by path relative to the working copy). It is kept by
+    /// the ref `refs/loom/archive/<name>` in the operation log, never shown as a head, and an earlier archive of the
+    /// same working copy stays its second parent, so no archive is ever dropped.
+    pub fn write_archive(
+        &self,
+        name: &str,
+        parent: &Rev<'_>,
+        files: &[ArchiveFile<'_>],
+        provenance: &Provenance,
+    ) -> Result<String> {
+        let writer = self.write(provenance)?;
+        let parent = self.resolve(&writer.head, parent)?;
+        let store = self.loader.store();
+        let empty = MergedTree::resolved(store.clone(), store.empty_tree_id().clone());
+        let mut builder = MergedTreeBuilder::new(empty);
+        for file in files {
+            let path = RepoPathBuf::from_internal_string(file.path).ctx("parsing a path")?;
+            let id = block_on(store.write_file(&path, &mut futures::io::Cursor::new(file.bytes.to_vec())))
+                .ctx("archiving a file")?;
+            let value =
+                TreeValue::File { id, executable: file.executable, copy_id: jj_lib::backend::CopyId::placeholder() };
+            builder.set_or_remove(path, Some(value));
+        }
+        let tree = block_on(builder.write_tree()).ctx("writing the archive tree")?;
+        let ref_name = GitRefNameBuf::from(format!("refs/loom/archive/{name}"));
+        let mut parents = vec![parent.id().clone()];
+        if let Some(previous) = writer.head.view().get_git_ref(&ref_name).as_normal() {
+            parents.push(previous.clone());
+        }
+        let mut tx = writer.head.start_transaction();
+        let message = format!("loom vcs: archived files of working copy {name}");
+        let builder = tx.repo_mut().new_commit(parents, tree).set_description(message).detach();
+        let archive = block_on(builder.write_hidden()).ctx("writing the archive commit")?;
+        block_on(tx.repo_mut().index_commits(std::slice::from_ref(&archive))).ctx("indexing the archive commit")?;
+        tx.repo_mut().set_git_ref_target(&ref_name, jj_lib::op_store::RefTarget::normal(archive.id().clone()));
+        writer.commit(tx, &format!("archive working copy {name}"))?;
+        Ok(to_hex(archive.id()))
+    }
+
+    /// The newest archive commit of a working copy, if it was archived.
+    pub fn archive(&self, name: &str) -> Result<Option<String>> {
+        let repo = self.head()?;
+        let ref_name = GitRefNameBuf::from(format!("refs/loom/archive/{name}"));
+        Ok(repo.view().get_git_ref(&ref_name).as_normal().map(to_hex))
     }
 
     /// The hidden commit holding the files of nested repositories in a working copy, if any were found.
@@ -939,9 +1081,18 @@ impl Repo {
         Ok(out)
     }
 
+    /// A published operation: one the operation log holds. A killed writer leaves others in the store.
     fn load_op(&self, hex: &str) -> Result<Operation> {
         let id = OperationId::try_from_hex(hex).ok_or_else(|| Error::NotFound(format!("operation {hex}")))?;
-        block_on(self.loader.load_operation(&id)).map_err(|_| Error::NotFound(format!("operation {hex}")))
+        let head = self.head()?;
+        let mut log = Box::pin(jj_lib::op_walk::walk_ancestors(std::slice::from_ref(head.operation())));
+        while let Some(operation) = block_on(log.next()) {
+            let operation = operation.ctx("reading the operation log")?;
+            if *operation.id() == id {
+                return Ok(operation);
+            }
+        }
+        Err(Error::NotFound(format!("operation {hex}")))
     }
 
     /// Reverts one operation, keeping every operation after it. The files of the working copies follow with their next
@@ -988,5 +1139,84 @@ impl Repo {
         let mut heads: Vec<String> = repo.view().heads().iter().map(to_hex).collect();
         heads.sort();
         Ok(heads)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, Repo) {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = StoreOptions {
+            identity: Identity { name: "T".into(), email: "t@example.com".into() },
+            fixed_time: Some("2026-01-02T03:04:05Z".into()),
+            id_seed: Some(3),
+            keep: Default::default(),
+        };
+        let repo = Repo::init(&dir.path().join("store"), BackendKind::Git, &opts).unwrap();
+        (dir, repo)
+    }
+
+    fn prov() -> Provenance {
+        [("loom.via".to_string(), "test".to_string())].into()
+    }
+
+    #[test]
+    fn a_read_that_merges_divergent_operations_can_restack_commits() {
+        let (_dir, store) = store();
+        let p = prov();
+        let a = store.write_change(&Rev::Commit(&store.root_commit_id()), &[("f", Some(b"a"))], "a", &p).unwrap();
+        let b = store.write_change(&Rev::Commit(&a.commit_id), &[("g", Some(b"b"))], "b", &p).unwrap();
+        let base = store.head().unwrap();
+        let c_change = {
+            // One operation rewrites `a`; a sibling operation from the same starting point adds a child of `b`.
+            let writer = store.write(&p).unwrap();
+            let mut tx = base.start_transaction();
+            let a_commit = store.resolve(&base, &Rev::Change(&a.change_id)).unwrap();
+            let builder = block_on(tx.repo_mut().rewrite_commit(&a_commit)).set_description("a2").detach();
+            block_on(write_unique(tx.repo_mut(), builder)).unwrap();
+            writer.commit(tx, "rewrite a").unwrap();
+            let writer = store.write(&p).unwrap();
+            let mut tx = base.start_transaction();
+            let b_commit = store.resolve(&base, &Rev::Change(&b.change_id)).unwrap();
+            let builder =
+                tx.repo_mut().new_commit(vec![b_commit.id().clone()], b_commit.tree()).set_description("c").detach();
+            let c = block_on(write_unique(tx.repo_mut(), builder)).unwrap();
+            writer.commit(tx, "add c").unwrap();
+            c.change_id().reverse_hex()
+        };
+        assert_eq!(store.op_heads().unwrap().len(), 2);
+        // No context here: the merge restacks `c` onto the rewritten `b` on its own.
+        let c = store.show(&Rev::Change(&c_change)).unwrap();
+        assert_ne!(c.parent_commit_ids, vec![b.commit_id.clone()], "restacked onto the rewritten b");
+        assert_eq!(store.op_heads().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_consistency_check_covers_commits_only_an_operation_names_as_predecessors() {
+        let (_dir, store) = store();
+        let p = prov();
+        let repo = store.head().unwrap();
+        let middle = {
+            let writer = store.write(&p).unwrap();
+            // Written and rewritten twice within one transaction: the middle commit is in no view.
+            let mut tx = repo.start_transaction();
+            let tree = block_on(repo.store().root_commit()).tree();
+            let root = repo.store().root_commit_id().clone();
+            let first = tx.repo_mut().new_commit(vec![root], tree).set_description("1").detach();
+            let first = block_on(write_unique(tx.repo_mut(), first)).unwrap();
+            let middle = block_on(tx.repo_mut().rewrite_commit(&first)).set_description("2").detach();
+            let middle = block_on(write_unique(tx.repo_mut(), middle)).unwrap();
+            let last = block_on(tx.repo_mut().rewrite_commit(&middle)).set_description("3").detach();
+            block_on(write_unique(tx.repo_mut(), last)).unwrap();
+            writer.commit(tx, "write three times").unwrap();
+            middle.id().hex()
+        };
+        let report = store.fsck(FsckDepth::Full).unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        crate::git_cmd::run(&store.git_dir(), ["update-ref", "-d", &format!("refs/jj/keep/{middle}")]).unwrap();
+        let report = store.fsck(FsckDepth::Full).unwrap();
+        assert!(report.problems.iter().any(|p| p.contains(&middle)), "{:?}", report.problems);
     }
 }
