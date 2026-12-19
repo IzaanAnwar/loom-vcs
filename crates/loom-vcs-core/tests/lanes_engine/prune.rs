@@ -145,7 +145,32 @@ fn an_unreadable_file_is_left_and_named_and_the_rest_is_freed() {
         assert_eq!(left_paths(&report.disposition), [("late.txt".to_string(), Left::Unreadable)]);
     }
     assert_eq!(store.read_generation(&old, "late.txt").as_deref(), Some("late"), "never removed");
+    assert_eq!(store.change_file("late.txt"), None, "bytes no read could open are not saved");
     assert_eq!(store.retired(copy)[0].prune, PruneState::Removing, "the record stays while anything is left");
+}
+
+/// A file carried into a generation at its build is judged like any other: unreadable, it is left.
+#[test]
+fn a_carried_file_that_cannot_be_read_is_left() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    store.backend.ignore("notes/");
+    let copy = store.create("main");
+    store.write(copy, "notes/n.txt", "mine");
+    store.move_change(&[("a.txt", "2")]);
+    store.lanes().update(copy).unwrap();
+    let carried = store.lane(copy).live.unwrap().binding;
+    store.move_change(&[("a.txt", "3")]);
+    store.lanes().update(copy).unwrap();
+    store.outside.make_unreadable(&carried, "notes/n.txt").unwrap();
+
+    let report = run(&mut store, copy, false);
+    let unreadable = ("notes/n.txt".to_string(), Left::Unreadable);
+    let left_it = report
+        .generations
+        .iter()
+        .any(|g| matches!(&g.disposition, Disposition::Partial { left } if left.contains(&unreadable)));
+    assert!(left_it, "the carried file is left, with why: {report:?}");
+    assert_eq!(store.read_generation(&carried, "notes/n.txt").as_deref(), Some("mine"));
 }
 
 /// Another process puts its own entry in the slot between the look and the move: loom moves it, sees by identity

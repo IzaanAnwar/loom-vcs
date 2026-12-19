@@ -12,7 +12,7 @@ use crate::lanes::backend::{
 };
 use crate::lanes::decide::Found;
 use crate::lanes::decide::area::{AreaEntry, Logged};
-use crate::lanes::decide::prune::{Captured, Left, Location};
+use crate::lanes::decide::prune::{self, Captured, Left, Location, Met, Read, Stat};
 use crate::lanes::decide::recovery::Evidence;
 use crate::lanes::history::{File, FileBytes, FileKind, Trees};
 use crate::lanes::ids::{CopyId, GenId, TreeId};
@@ -271,7 +271,11 @@ impl CopyBackend for State {
         since: &TreeId,
         mode: Capture,
     ) -> Result<PruneCapture> {
-        let before = self.generation(&generation.binding)?.stamps.clone();
+        let started = i128::from(self.writes);
+        let before: BTreeMap<String, Stat<String>> = {
+            let read = self.generation(&generation.binding)?;
+            read.files.keys().filter_map(|path| stat_of(read, path).map(|stat| (path.clone(), stat))).collect()
+        };
         let tree = self.read_into(trees, &generation.binding, since, mode)?;
         let aside = self.kept_aside(trees, &generation.binding)?;
         self.run_scheduled(During::Read)?;
@@ -281,28 +285,25 @@ impl CopyBackend for State {
             set.entries.insert(BASE.into(), Captured::Saved { ctime: 0 });
         }
         let mut backed_up = vec![];
-        for (path, bytes) in &read.files {
-            let Some(stamp) = read.stamps.get(path).copied() else { continue };
-            if bytes.is_none() {
-                continue;
-            }
-            let ignored = aside.iter().find(|(p, _, _)| p == path);
+        for path in read.files.keys() {
+            // A file made during the read was never read: it stays out of the set, so the walk leaves it.
+            let (Some(after), Some(seen)) = (stat_of(read, path), before.get(path)) else { continue };
             let captured = if read.unreadable.contains(path) {
                 Captured::Left(Left::Unreadable)
-            } else if before.get(path) != Some(&stamp) {
-                Captured::Left(Left::Unstable)
             } else {
-                Captured::Saved { ctime: i128::from(stamp) }
+                prune::admit(&Read { before: seen.clone(), opened: seen.clone(), after, started, granule: 0 })
             };
             match captured {
                 Captured::Left(why) => set.left.push((path.clone(), why)),
-                Captured::Saved { .. } => {
-                    if let Some((path, _, file)) = ignored {
+                Captured::Saved { ctime } => {
+                    if let Some((path, _, file)) =
+                        aside.iter().find(|(p, stamp, _)| p == path && i128::from(*stamp) == ctime)
+                    {
                         backed_up.push((path.clone(), Some(file.clone())));
                     }
                 }
             }
-            set.entries.insert(file_key(path, stamp), captured);
+            set.entries.insert(path_key(path), captured);
         }
         let ignored = if backed_up.is_empty() {
             None
@@ -319,28 +320,23 @@ impl CopyBackend for State {
         let mut left = vec![];
         let mut removed = vec![];
         for (path, bytes) in &read.files {
-            let Some(stamp) = read.stamps.get(path).copied() else {
-                removed.push(path.clone());
-                continue;
-            };
             if bytes.is_none() {
                 removed.push(path.clone());
                 continue;
             }
-            match set.entries.get(&file_key(path, stamp)) {
-                Some(Captured::Saved { .. }) => removed.push(path.clone()),
-                Some(Captured::Left(why)) => left.push((path.clone(), *why)),
-                None if set.entries.keys().any(|key| key.starts_with(&path_prefix(path))) => {
-                    left.push((path.clone(), Left::ChangedAfterCapture));
-                }
-                None => left.push((path.clone(), Left::UnknownIdentity)),
+            let ctime = i128::from(read.stamps.get(path).copied().unwrap_or(0));
+            let met = Met { directory: false, same_mount: true, ctime };
+            match prune::may_remove(met, set.entries.get(path_key(path).as_ref()).copied()) {
+                Ok(()) => removed.push(path.clone()),
+                Err(why) => left.push((path.clone(), why)),
             }
         }
         for path in removed {
             read.files.remove(&path);
             read.stamps.remove(&path);
         }
-        if set.entries.contains_key(BASE) {
+        let base = Met { directory: true, same_mount: true, ctime: 0 };
+        if prune::may_remove(base, set.entries.get(BASE).copied()).is_ok() {
             read.base_removed = true;
         }
         Ok(left)
@@ -377,17 +373,20 @@ fn as_written(trees: &dyn Trees, base: &TreeId, path: &str, bytes: &Option<FileB
 }
 
 /// A file's identity in a memory capture: its path and its stamp.
-fn file_key(path: &str, stamp: u64) -> Box<[u8]> {
-    let mut key = path_prefix(path);
-    key.extend(stamp.to_be_bytes());
+/// A written file's key in a capture set. A memory file has one name for its life, so its path is its identity, and
+/// its stamp, which every write changes, is its ctime.
+fn path_key(path: &str) -> Box<[u8]> {
+    let mut key = b"file:".to_vec();
+    key.extend(path.as_bytes());
     key.into()
 }
 
-fn path_prefix(path: &str) -> Vec<u8> {
-    let mut key = b"file:".to_vec();
-    key.extend(path.as_bytes());
-    key.push(0);
-    key
+/// What a `stat` of a written file shows; a file carried into the generation at its build has stamp 0. `None` for a
+/// path the generation deleted.
+fn stat_of(generation: &Generation, path: &str) -> Option<Stat<String>> {
+    let bytes = generation.files.get(path)?.as_ref()?;
+    let stamp = i128::from(generation.stamps.get(path).copied().unwrap_or(0));
+    Some(Stat { identity: path.to_string(), size: bytes.len() as u64, mtime: stamp, ctime: stamp })
 }
 
 fn take_lock(locked: &Rc<RefCell<BTreeSet<u64>>>, number: u64, what: &str) -> Result<Box<dyn CopyLock>> {
@@ -411,6 +410,11 @@ impl State {
             if mode == Capture::AfterRemovalBegan && bytes.is_none() {
                 continue;
             }
+            // No read opens it, so it stays as the last capture saved it.
+            if read.unreadable.contains(path) {
+                edits.push((path.clone(), trees.file(since, path)?));
+                continue;
+            }
             edits.push((path.clone(), as_written(trees, &read.base, path, bytes)?));
         }
         let from = if mode == Capture::AfterRemovalBegan { since } else { &read.base };
@@ -423,7 +427,8 @@ impl State {
         let read = self.generation(entry)?;
         let mut aside = vec![];
         for (path, bytes) in &read.files {
-            if !self.is_ignored(path) || self.is_cache(path) || trees.file(&read.base, path)?.is_some() {
+            let kept = self.is_ignored(path) && !self.is_cache(path) && !read.unreadable.contains(path);
+            if !kept || trees.file(&read.base, path)?.is_some() {
                 continue;
             }
             let (Some(file), Some(stamp)) = (as_written(trees, &read.base, path, bytes)?, read.stamps.get(path)) else {
