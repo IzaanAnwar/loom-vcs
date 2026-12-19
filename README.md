@@ -1,56 +1,64 @@
 # loom-vcs
 
-Version control built for coding agents, that speaks plain git to everyone else.
-
-git worktrees were made for people switching branches by hand. Agents need something else: a fresh, isolated working
-copy in under a second, with dependencies already in place; every edit saved, so deleting a copy never loses work;
-undo for every operation; rebases that record conflicts instead of stopping; and stacks of changes that keep
-themselves current. loom-vcs gives agents all of that and still pushes ordinary commits, branches and pull requests,
-so a team where one person uses loom-vcs and everyone else uses plain git works normally.
-
-## What it does
-
-- **Instant working copies.** Copy-on-write clones of a prepared seed (tracked files plus declared caches such as
-  `node_modules` or `target`). No per-copy installs, no duplicated disk blocks, no `.git` pointer inside the copy.
-- **Changes, not branches.** A change keeps its id while it is rewritten. Branch names are assigned once, at the first
-  publish.
-- **Nothing is lost.** Every save is an operation in the operation log, and every operation can be undone.
-- **Conflicts are data.** Rebases and syncs always finish. A conflicted change is marked and cannot be published until
-  it is resolved.
-- **Plain git outside.** Lossless adopt of an existing git clone and lossless detach back to it. Pushed commits are
-  real git commits, and the same change always exports to the same commit id. Force pushes are only ever
-  `--force-with-lease` against the head loom-vcs last published, on branches it created, and the old head is kept.
-- **A `git` shim for agent harnesses.** Reads go to a read-only git view of the working copy; writes become loom-vcs
-  operations.
-
-loom-vcs is standalone. It is built on [jj-lib](https://github.com/jj-vcs/jj) (Apache-2.0). Hosts such as loom plug
-in through extension traits (provenance, leases, sync, policy and events); loom-vcs never depends on a host.
+Version control for coding agents that speaks plain git to everyone else.
 
 ## Status
 
-Early development. Spikes and the core library are being built; nothing here is ready to use on real work yet.
+**Pre-release. Nothing here is usable yet.** `main` holds only the workspace: four crates with no engine code, and a
+`loom-vcs` binary that prints "no commands yet" and exits. The engine is being built in a stack of open pull requests
+and lands on `main` once it is reviewed. Commands, formats and APIs will change without notice until a first release.
+
+## What it is meant to be
+
+git worktrees were made for people switching branches by hand. Agents need something else:
+
+- a fresh, isolated working copy in under a second;
+- every edit saved, so removing a copy never loses work;
+- undo for every operation;
+- rebases that record conflicts instead of stopping;
+- stacks of changes that keep themselves current.
+
+loom-vcs aims to give agents all of that while still pushing ordinary commits, branches and pull requests. A team
+where one person uses loom-vcs and everyone else uses plain git should work normally.
+
+Everything in this section is **planned, not built**:
+
+- **Working copies that are cheap to create.** Copy-on-write clones where the filesystem supports them, plain copies
+  where it doesn't, with the cost shown.
+- **Changes, not branches.** A change keeps its id while it is rewritten. A branch name is assigned when the change is
+  first published.
+- **Nothing is lost.** Every save is an operation in an operation log, and every operation can be undone.
+- **Conflicts are data.** Rebases always finish. A conflicted change is marked, and it can't be published until it is
+  resolved.
+- **Plain git outside.** Adopting an existing git clone and detaching back to it, both without loss. Pushed commits are
+  real git commits, and force pushes are only ever `--force-with-lease`, on branches loom-vcs created.
+- **A `git` shim for agent tools.** Reads go to a read-only git view of the working copy, and writes become loom-vcs
+  operations.
+
+loom-vcs is meant to be standalone. It is built on [jj-lib](https://github.com/jj-vcs/jj) (Apache-2.0). Host tools are
+meant to plug in through extension traits, and loom-vcs is never to depend on a host.
 
 ## Layout
 
-| Crate | What it is |
-|---|---|
-| `crates/loom-vcs-core` | The library: store, changes, operation log, working copies, git import and export, publishing |
-| `crates/loom-vcs` | The `loom-vcs` command line and the local daemon that owns each store |
-| `crates/loom-vcs-shim` | The `git` shim and the read-only git view |
-| `crates/loom-vcs-fixtures` | Test fixtures: scratch git repos, local bare remotes and a fake GitHub |
+| Crate | Meant to hold | Today |
+|---|---|---|
+| `crates/loom-vcs-core` | The library: store, changes, operation log, working copies, git import and export | Empty |
+| `crates/loom-vcs` | The `loom-vcs` command line | Prints "no commands yet" |
+| `crates/loom-vcs-shim` | The `git` shim and the read-only git view | Empty |
+| `crates/loom-vcs-fixtures` | Test fixtures: scratch git repos and local bare remotes | Empty |
 
 ## Building and testing
 
-The toolchain is pinned in `rust-toolchain.toml` to jj-lib's minimum supported Rust.
+The toolchain is pinned in `rust-toolchain.toml`, and rustup installs it on first use.
 
 ```sh
+cargo build --locked --workspace
 cargo test --locked --workspace
-scripts/check-neutral.sh
 scripts/check-no-skips.sh
+scripts/check-neutral.sh   # needs NEUTRAL_PATTERNS or ~/.config/loom-vcs/neutral-names; skips without them
 ```
 
-Tests never push to a real GitHub repository: they use local bare remotes and the fake GitHub in
-`crates/loom-vcs-fixtures`.
+Tests are never to push to a real remote. They use scratch repositories and local bare remotes only.
 
 ## License
 

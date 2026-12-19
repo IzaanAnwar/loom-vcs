@@ -1,1 +1,1 @@
-//! Test fixtures shared by the loom vcs crates: scratch git repos, local bare remotes and a fake GitHub.
+//! Test fixtures shared by the loom vcs crates. Planned: scratch git repos and local bare remotes. Empty for now.
