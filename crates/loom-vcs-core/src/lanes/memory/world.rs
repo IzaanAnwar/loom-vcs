@@ -176,6 +176,8 @@ pub enum During {
     Allocate,
     /// A build is in its slot, and not yet returned.
     Occupy,
+    /// A capture is saved, and not yet acknowledged to the backend.
+    Captured,
     Locate,
     Move,
     Fence,
@@ -219,6 +221,8 @@ pub enum Act {
         place: Binding,
         files: Vec<(String, FileBytes)>,
     },
+    /// Loom's process stops here: the call fails, and the run ends with it.
+    Stop,
 }
 
 pub(super) struct Scheduled {
@@ -366,6 +370,7 @@ impl State {
                     let identity = self.foreign_entry_owned(files);
                     self.area_of_mut(&place)?.slots.insert(building()?, Entry::Foreign(identity));
                 }
+                Act::Stop => return Err(Error::Unavailable("the process stopped".into())),
                 Act::TakeName { place, files } => {
                     let identity = self.foreign_entry_owned(files);
                     self.area_of_mut(&place)?.name = Some(Entry::Foreign(identity));

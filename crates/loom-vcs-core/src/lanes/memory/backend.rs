@@ -120,6 +120,7 @@ impl CopyBackend for State {
     }
 
     fn captured(&mut self, generation: &Gen, epoch: Epoch) -> Result<()> {
+        self.run_scheduled(During::Captured)?;
         let identity = number_of(&generation.binding)?;
         let generation = self.generation_mut(&generation.binding)?;
         generation.captured = generation.captured.max(epoch);
