@@ -86,6 +86,8 @@ struct WorkingCopy {
     seen: Vec<Seen>,
     /// What was at each path before, to be put back.
     earlier: Vec<(String, Option<Entry>)>,
+    /// A save that died before it published, and nothing of this copy ran since: its state names that save until then.
+    unpublished: bool,
 }
 
 impl WorkingCopy {
@@ -155,6 +157,8 @@ struct World {
     fixed: HashSet<String>,
     commits: HashMap<String, Cells>,
     steps: Vec<String>,
+    /// A bare repository to push to, made on the first push.
+    remote: Option<PathBuf>,
 }
 
 impl World {
@@ -172,6 +176,7 @@ impl World {
             trunk,
             commits: HashMap::new(),
             steps: vec![],
+            remote: None,
         };
         for n in 0..1 + world.random.below(3) {
             world.add_copy(n);
@@ -192,7 +197,7 @@ impl World {
         .unwrap();
         self.steps.push(format!("{name} is made beside {on:?}"));
         let of = self.change(&name);
-        let copy = WorkingCopy { name, path, seen: vec![], earlier: vec![] };
+        let copy = WorkingCopy { name, path, seen: vec![], earlier: vec![], unpublished: false };
         self.copies.push(WorkingCopy { seen: vec![Seen { disk: copy.disk(), of }], ..copy });
     }
 
@@ -330,6 +335,7 @@ impl World {
             panic!("a save changed files: {disk:?}\nare now {moved:?}");
         }
         let killed = matches!(end, Outcome::Killed);
+        self.copies[n].unpublished = killed && !published;
         self.check_the_others(&commits, Some(n));
         self.check_saved(n, &commits[n].0, &disk, killed && !published && moved == disk);
         self.note_moves(n, &disk, &moved);
@@ -505,6 +511,7 @@ impl World {
             }
         };
         self.steps.push(format!("  {end:?}"));
+        self.copies[n].unpublished = false;
         let only_order = self.check_end(n, true, end, &edited);
         assert!(!only_order, "an update says nothing about being behind");
     }
@@ -617,6 +624,52 @@ impl World {
         self.check_the_others(&commits, None);
     }
 
+    /// Pushes a copy's change, or the one below it. Only a change that is on some disk as it is may go out.
+    fn push(&mut self) {
+        let remote = self.remote.get_or_insert_with(|| {
+            let remote = self.env.dir.path().join("remote.git");
+            loom_vcs_fixtures::git::Repo::init_bare(&remote);
+            self.env.store.authorize_local_remote(&remote).unwrap();
+            remote
+        });
+        let remote = remote.display().to_string();
+        let n = self.random.below(self.copies.len());
+        let commits = self.commits_of_all();
+        let (mut pushed, parents) = commits[n].clone();
+        if self.random.one_in(2) && !self.fixed.contains(&parents[0]) {
+            pushed = parents[0].clone();
+        }
+        let done = self.env.reopen().push("origin", &remote, &format!("b{n}"), &Rev::Commit(&pushed), &[], &prov("a"));
+        self.steps.push(format!("push {pushed} (w{n}): {done:?}"));
+        let mut has = vec![];
+        conflicts_in("", &self.commit(&pushed), &mut has);
+        let editors: Vec<usize> =
+            (0..self.copies.len()).filter(|n| commits[*n].0 == pushed || commits[*n].1.contains(&pushed)).collect();
+        let mut tried = vec![];
+        for n in &editors {
+            let change = self.commit(&commits[*n].0.clone());
+            tried.push(self.copies[*n].seen.iter().map(|seen| agree_all(&seen.of, &change)).collect::<Vec<_>>());
+        }
+        match done.map_err(|e| e.to_string()) {
+            Ok(_) if !has.is_empty() => panic!("a conflicted change was pushed"),
+            Ok(_) => assert!(editors.is_empty() || tried.iter().any(|seen| seen.contains(&true)), "pushed untried"),
+            // A commit below the pushed one, which would reach the remote too, may be the conflicted one.
+            Err(e) if e.contains("is conflicted") => {
+                let id = e.split_once("commit ").and_then(|(_, rest)| rest.split(' ').next()).expect("a commit");
+                let mut its = vec![];
+                conflicts_in("", &self.commit(id), &mut its);
+                assert!(!its.is_empty(), "{e}");
+            }
+            // A copy whose save died before it published is asked about with that save's state until it runs again.
+            Err(e) => {
+                assert!(e.contains("nobody has tried it"), "{e}");
+                let sure =
+                    editors.iter().zip(&tried).any(|(n, seen)| !self.copies[*n].unpublished && !seen.contains(&false));
+                assert!(!editors.is_empty() && !sure, "refused: {e}");
+            }
+        }
+    }
+
     fn undo(&mut self) {
         let store = self.env.reopen();
         let recent = store.oplog(3).unwrap();
@@ -660,6 +713,7 @@ impl World {
                 let (before, after) = (self.commit(&commits[n].0), self.change(&format!("w{n}")));
                 assert_eq!(before, after);
             }
+            97 => self.push(),
             _ => self.undo(),
         }
     }

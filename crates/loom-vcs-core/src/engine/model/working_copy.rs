@@ -17,12 +17,14 @@ use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::repo_path::RepoPathBuf;
+use jj_lib::settings::SignBehavior;
 use jj_lib::transaction::UnpublishedOperation;
 use jj_lib::working_copy::SnapshotOptions;
 
 use super::place::{self, Difference, differences, on_disk};
-use super::{Provenance, Repo, Rev, SnapshotOutcome, StoreImpl, Writer, block_on, nested, write_unique};
+use super::{Provenance, Repo, Rev, SnapshotOutcome, Writer, block_on, nested, restack, write_unique};
 use crate::engine::store_git::durable;
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
@@ -31,7 +33,7 @@ use crate::fault::kill_point;
 /// which files were moved, so a stopped update is never guessed at from what they hold. If somebody deletes the stage
 /// of a stopped update, its files count as not moved: they then read as edits, so a change they undo can come back and
 /// markers can be saved as text.
-const UPDATING_FILE: &str = "loom-wc-updating";
+const UPDATING_FILE: &str = "loom-vcs-updating";
 
 /// In the state directory while a save is published: the state before it, named after the operation that publishes it.
 const STATE_BEFORE: &str = "tree_state.before-";
@@ -160,8 +162,15 @@ impl Repo {
         let mut tx = writer.head.start_transaction();
         let mut change = current.clone();
         if tree.tree_ids() != current.tree().tree_ids() {
-            let builder = block_on(tx.repo_mut().rewrite_commit(&current)).set_tree(tree).detach();
+            // Never signed: signing happens when a change is sealed.
+            let builder = block_on(tx.repo_mut().rewrite_commit(&current))
+                .set_tree(tree)
+                .set_sign_behavior(SignBehavior::Drop)
+                .detach();
             change = block_on(write_unique(tx.repo_mut(), builder)).ctx("writing the snapshot")?;
+            // Nor are descendants restacked onto it: saving never waits on a signing key.
+            block_on(restack(tx.repo_mut(), vec![current.id().clone()], |_| SignBehavior::Drop))
+                .ctx("restacking descendants")?;
         }
         self.back_up_nested(&mut tx, name, &change, &nested)?;
         let mut operation = None;
@@ -213,14 +222,35 @@ impl Repo {
         }
     }
 
+    /// Refuses a change that is on no disk as it is now: the store put it together, and nobody could try it. Asked of
+    /// the copies that edit it or the change `new_change` started on it. A change further down a stack is not asked
+    /// about: its copy may be gone for good, and the push would then be refused for ever.
+    pub(in crate::engine) fn check_on_disk(&self, repo: &ReadonlyRepo, change: &Commit) -> Result<()> {
+        let mut behind = vec![];
+        for (name, id) in repo.view().wc_commit_ids() {
+            let edited = repo.store().get_commit(id).ctx("reading a working copy's change")?;
+            if id == change.id() || edited.parent_ids().contains(change.id()) {
+                let state = self.wc_state_path(name.as_str())?;
+                if self.files(&state, &state)?.current_tree().tree_ids() == edited.tree().tree_ids() {
+                    return Ok(());
+                }
+                behind.push(name.as_str());
+            }
+        }
+        if behind.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Refused(format!(
+            "The change has moved since the files of working copy {} were brought up to date, so nobody has tried it \
+             as it is now. Run `loom-vcs update` there, then push",
+            behind.join(", ")
+        )))
+    }
+
     /// Makes the state durable, after the files it names and before anything that relies on it is removed. Nothing else
     /// puts those files into the store when there was nothing to publish.
     pub(super) fn save_state(&self, files: &mut TreeState, state: &Path) -> Result<()> {
-        match self.store_impl() {
-            StoreImpl::Git(store) => store.settle()?,
-            #[cfg(feature = "native-store")]
-            StoreImpl::Native(store) => store.native().sync().ctx("syncing objects to disk")?,
-        }
+        self.git_store().settle()?;
         kill_point("wc.finish.before");
         files.save().ctx("saving the working copy's state")?;
         durable::sync_dir(state)?;

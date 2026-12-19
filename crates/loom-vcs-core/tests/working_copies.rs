@@ -5,13 +5,14 @@
 
 mod common;
 
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::Path;
-use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+#[cfg(unix)]
+use std::process::Command;
 
+use common::other::Other;
 use common::{Env, file, prov};
 use loom_vcs_core::engine::{BackendKind, ChangeInfo, Repo, Rev};
-use loom_vcs_core::fault::{KILLED_AT, PAUSED_AT};
+use loom_vcs_core::fault::KILLED_AT;
 use loom_vcs_fixtures::write;
 
 /// Every point a process can die at before the operation that registers a new working copy is published.
@@ -23,66 +24,6 @@ const BEFORE_IT_EXISTS: &[&str] = &[
     "wc.finish.before",
     "tx.publish.before",
 ];
-
-/// One engine action in another process.
-struct Other {
-    child: Child,
-    stderr: BufReader<ChildStderr>,
-}
-
-impl Other {
-    fn run(env: &Env, name: &str, wc: &Path, action: &[&str], faults: &[(&str, &str)]) -> Self {
-        Self::run_in(env.store.root(), name, wc, action, faults)
-    }
-
-    fn run_in(store: &Path, name: &str, wc: &Path, action: &[&str], faults: &[(&str, &str)]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_loom-vcs-crash-child"))
-            .args(["git", &store.display().to_string(), name, &wc.display().to_string()])
-            .args(action)
-            .envs(faults.iter().copied())
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("running the crash child");
-        let stderr = BufReader::new(child.stderr.take().unwrap());
-        Self { child, stderr }
-    }
-
-    /// Starts an action and returns once it waits at `point`.
-    fn paused(env: &Env, name: &str, wc: &Path, action: &[&str], point: &str, kill_at: Option<&str>) -> Self {
-        Self::paused_in(env.store.root(), name, wc, action, point, kill_at)
-    }
-
-    fn paused_in(store: &Path, name: &str, wc: &Path, action: &[&str], point: &str, kill_at: Option<&str>) -> Self {
-        let mut faults = vec![("LOOM_VCS_PAUSE_AT", point)];
-        faults.extend(kill_at.map(|at| ("LOOM_VCS_KILL_AT", at)));
-        let mut other = Self::run_in(store, name, wc, action, &faults);
-        let mut line = String::new();
-        other.stderr.read_line(&mut line).unwrap();
-        assert_eq!(line, format!("{PAUSED_AT}{point}\n"));
-        other
-    }
-
-    fn go_on(&mut self) {
-        let _ = self.child.stdin.take().unwrap().write_all(b"\n");
-    }
-
-    fn end(mut self) -> (ExitStatus, String) {
-        let mut said = String::new();
-        self.stderr.read_to_string(&mut said).unwrap();
-        (self.child.wait().unwrap(), said)
-    }
-
-    /// Gives a process that may have to wait for another one time to finish first.
-    fn settle(&mut self) {
-        for _ in 0..40 {
-            if self.child.try_wait().unwrap().is_some() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
-}
 
 fn kill(env: &Env, name: &str, wc: &Path, action: &[&str], point: &str) {
     let (status, said) = Other::run(env, name, wc, action, &[("LOOM_VCS_KILL_AT", point)]).end();
@@ -771,7 +712,7 @@ fn files_a_stopped_update_never_wrote_are_not_taken_for_its_own_when_its_stage_i
     let (env, wc) = behind_by_eight_files();
     let moved = change(&env);
     kill(&env, "w", &wc, &["update"], "wc.placed#1");
-    let stage = env.dir.path().join("copies").join(".w.loom-update");
+    let stage = env.dir.path().join("copies").join(".w.loom-vcs-update");
     std::fs::remove_dir_all(&stage).unwrap();
     // Files the update had not written yet are trunk's. One it had taken away now reads as deleted by the agent.
     let saved = env.store.snapshot("w", &wc, &prov("a")).unwrap();

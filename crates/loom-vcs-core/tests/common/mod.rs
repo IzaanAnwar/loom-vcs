@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
 #[cfg(feature = "test-fault")]
+pub mod other;
+#[cfg(feature = "test-fault")]
 pub mod power;
 
 use std::path::{Path, PathBuf};
@@ -15,11 +17,12 @@ pub fn opts(seed: u64) -> StoreOptions {
         fixed_time: Some(TIME.into()),
         id_seed: Some(seed),
         keep: Default::default(),
+        signer: None,
     }
 }
 
 pub fn prov(agent: &str) -> Provenance {
-    [("loom.agent".to_string(), agent.to_string()), ("loom.via".to_string(), "test".to_string())].into()
+    [("loom-vcs.agent".to_string(), agent.to_string()), ("loom-vcs.via".to_string(), "test".to_string())].into()
 }
 
 /// A store plus one working-copy directory in a scratch directory.
@@ -56,9 +59,9 @@ pub fn file(root: &Path, rel: &str) -> Option<String> {
     std::fs::read_to_string(root.join(rel)).ok()
 }
 
-/// Runs `$body` once for the git backend and, with the `native-store` feature, once for the frozen native store.
+/// Runs `$body` as a test on the git-backend store; a new commit store would add its own test here.
 #[macro_export]
-macro_rules! both_backends {
+macro_rules! store_test {
     ($name:ident, |$kind:ident| $body:block) => {
         mod $name {
             use super::*;
@@ -66,11 +69,6 @@ macro_rules! both_backends {
             #[test]
             fn git() {
                 run(loom_vcs_core::engine::BackendKind::Git)
-            }
-            #[cfg(feature = "native-store")]
-            #[test]
-            fn native() {
-                run(loom_vcs_core::engine::BackendKind::Native)
             }
         }
     };

@@ -1,4 +1,4 @@
-//! Test fixtures shared by the loom vcs crates: scratch git repos and local bare remotes.
+//! Test fixtures shared by the loom-vcs crates: scratch git repos and local bare remotes.
 //!
 //! Every git command here runs with system and global configuration ignored and fixed dates, so fixtures are the
 //! same on every machine and never touch the person's own configuration or repositories.

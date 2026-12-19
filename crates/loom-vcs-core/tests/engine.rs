@@ -7,7 +7,7 @@ use common::{Env, file, prov};
 use loom_vcs_core::engine::Rev;
 use loom_vcs_fixtures::{list_files, write};
 
-both_backends!(working_copy_holds_only_files_and_its_state_lives_in_the_store, |kind| {
+store_test!(working_copy_holds_only_files_and_its_state_lives_in_the_store, |kind| {
     let env = Env::new(kind);
     let wc = env.wc_path("w1");
     env.store.add_working_copy("w1", &wc, None, &prov("a")).unwrap();
@@ -20,7 +20,7 @@ both_backends!(working_copy_holds_only_files_and_its_state_lives_in_the_store, |
     assert_eq!(env.store.read_file(&Rev::WorkingCopy("w1"), "src/a.txt").unwrap().unwrap(), b"hello\n");
 });
 
-both_backends!(a_snapshot_without_edits_records_nothing, |kind| {
+store_test!(a_snapshot_without_edits_records_nothing, |kind| {
     let env = Env::new(kind);
     let wc = env.wc_path("w1");
     env.store.add_working_copy("w1", &wc, None, &prov("a")).unwrap();
@@ -32,7 +32,7 @@ both_backends!(a_snapshot_without_edits_records_nothing, |kind| {
     assert_eq!(env.store.oplog(100).unwrap().len(), ops);
 });
 
-both_backends!(a_deleted_working_copy_loses_nothing, |kind| {
+store_test!(a_deleted_working_copy_loses_nothing, |kind| {
     let env = Env::new(kind);
     let wc = env.wc_path("w1");
     env.store.add_working_copy("w1", &wc, None, &prov("a")).unwrap();
@@ -48,7 +48,7 @@ both_backends!(a_deleted_working_copy_loses_nothing, |kind| {
     assert_eq!(file(&rebuilt, "a.txt").unwrap(), "kept\n");
 });
 
-both_backends!(a_git_dir_an_agent_makes_is_never_saved_and_nested_repo_files_are_still_kept, |kind| {
+store_test!(a_git_dir_an_agent_makes_is_never_saved_and_nested_repo_files_are_still_kept, |kind| {
     let env = Env::new(kind);
     let wc = env.wc_path("w1");
     env.store.add_working_copy("w1", &wc, None, &prov("a")).unwrap();
@@ -82,7 +82,7 @@ both_backends!(a_git_dir_an_agent_makes_is_never_saved_and_nested_repo_files_are
     assert_eq!(env.store.read_file(&Rev::Commit(&edited), "nested/c.txt").unwrap().unwrap(), b"edited\n");
 });
 
-both_backends!(provenance_is_on_every_operation_and_queryable_per_agent, |kind| {
+store_test!(provenance_is_on_every_operation_and_queryable_per_agent, |kind| {
     let env = Env::new(kind);
     let (w1, w2) = (env.wc_path("w1"), env.wc_path("w2"));
     env.store.add_working_copy("w1", &w1, None, &prov("agent-1")).unwrap();
@@ -94,14 +94,15 @@ both_backends!(provenance_is_on_every_operation_and_queryable_per_agent, |kind| 
     write(&w2, "y.txt", "y\n");
     env.store.snapshot("w2", &w2, &prov("agent-2")).unwrap();
     let ops = env.reopen().oplog(1000).unwrap();
-    let by =
-        |agent: &str| ops.iter().filter(|o| o.attributes.get("loom.agent").map(String::as_str) == Some(agent)).count();
+    let by = |agent: &str| {
+        ops.iter().filter(|o| o.attributes.get("loom-vcs.agent").map(String::as_str) == Some(agent)).count()
+    };
     assert_eq!(by("agent-1"), 4, "one add plus three snapshots");
     assert_eq!(by("agent-2"), 2, "one add plus one snapshot");
-    assert!(ops.iter().filter(|o| o.is_snapshot).all(|o| o.attributes.contains_key("loom.via")));
+    assert!(ops.iter().filter(|o| o.is_snapshot).all(|o| o.attributes.contains_key("loom-vcs.via")));
 });
 
-both_backends!(stack_rebase_records_conflicts_resolve_clears_and_undo_reaches_every_state, |kind| {
+store_test!(stack_rebase_records_conflicts_resolve_clears_and_undo_reaches_every_state, |kind| {
     let env = Env::new(kind);
     let p = prov("a");
     let trunk0 = env
@@ -169,7 +170,7 @@ both_backends!(stack_rebase_records_conflicts_resolve_clears_and_undo_reaches_ev
     assert_eq!(file(&wc, "g.txt").unwrap(), "two\n");
 });
 
-both_backends!(unsaved_edits_survive_their_change_moving_underneath, |kind| {
+store_test!(unsaved_edits_survive_their_change_moving_underneath, |kind| {
     let env = Env::new(kind);
     let p = prov("a");
     let base = env
@@ -197,7 +198,7 @@ both_backends!(unsaved_edits_survive_their_change_moving_underneath, |kind| {
     assert_eq!(env.store.read_file(&rev, "t.txt").unwrap().unwrap(), b"t1\n");
 });
 
-both_backends!(a_bundle_keeps_change_ids_and_a_change_edited_on_both_sides_is_divergent, |kind| {
+store_test!(a_bundle_keeps_change_ids_and_a_change_edited_on_both_sides_is_divergent, |kind| {
     let a = Env::with_seed(kind, 1);
     let b = Env::with_seed(kind, 2);
     let p = prov("a");
@@ -226,7 +227,7 @@ both_backends!(a_bundle_keeps_change_ids_and_a_change_edited_on_both_sides_is_di
     assert_eq!(commits.len(), 2, "two versions of one change, neither overwritten: {commits:?}");
 });
 
-both_backends!(an_edit_reverted_and_redone_within_one_second_is_saved_every_time, |kind| {
+store_test!(an_edit_reverted_and_redone_within_one_second_is_saved_every_time, |kind| {
     // The store's clock is fixed, so every version below has the same timestamp: the worst case for commit ids.
     let env = Env::new(kind);
     let wc = env.wc_path("w");
@@ -246,7 +247,7 @@ both_backends!(an_edit_reverted_and_redone_within_one_second_is_saved_every_time
     assert_ne!(again.commit_id, msg.commit_id, "a new version of the change, never an old commit reused");
 });
 
-both_backends!(a_stack_rebased_away_and_back_within_one_second_gets_new_commits, |kind| {
+store_test!(a_stack_rebased_away_and_back_within_one_second_gets_new_commits, |kind| {
     // The store's clock is fixed, so moving a stack back onto its old parent recreates its old commits byte for byte.
     let env = Env::new(kind);
     let p = prov("a");
@@ -292,7 +293,7 @@ both_backends!(a_stack_rebased_away_and_back_within_one_second_gets_new_commits,
     assert_eq!(file(&wc, "x.txt"), None);
 });
 
-both_backends!(ancestors_are_counted_and_the_log_reads_newest_first, |kind| {
+store_test!(ancestors_are_counted_and_the_log_reads_newest_first, |kind| {
     let env = Env::new(kind);
     let p = prov("a");
     let mut tip = env.store.root_commit_id();

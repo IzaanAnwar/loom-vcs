@@ -4,6 +4,7 @@
 mod nested;
 mod place;
 pub(crate) mod settings;
+pub(crate) mod signing;
 mod working_copy;
 
 use std::collections::BTreeMap;
@@ -25,23 +26,23 @@ use jj_lib::repo::{MutableRepo, ReadonlyRepo, Repo as _, RepoLoader};
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::revset::RevsetExpression;
 use jj_lib::rewrite::{CommitRewriter, RewriteRefsOptions};
+use jj_lib::settings::SignBehavior;
 use jj_lib::settings::UserSettings;
-use jj_lib::signing::Signer;
+use jj_lib::signing::{Signer, SigningBackend};
 use jj_lib::transaction::{Transaction, UnpublishedOperation};
 
 pub use self::settings::{Identity, StoreOptions};
+pub use self::signing::{SignCallback, SignFn};
 use super::op_context::{self, ContextGuard, OperationContext};
-use super::store::{BackendKind, FsckDepth, FsckReport, Store};
+use super::store::{BackendKind, FsckDepth, FsckReport};
 use super::store_git::{self, FoldReport, GitStore, RecoveryReport, durable};
-#[cfg(feature = "native-store")]
-use super::store_native::{NativeBackend, NativeStore};
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
 
 /// In a working copy's state directory: the canonical path of the directory the state belongs to.
-const WC_PATH_FILE: &str = "loom-wc-path";
+const WC_PATH_FILE: &str = "loom-vcs-path";
 /// In a working copy's state directory: the operation that made the working copy.
-const WC_OP_FILE: &str = "loom-wc-op";
+const WC_OP_FILE: &str = "loom-vcs-op";
 
 /// Who and what caused an operation. Recorded on the operation, never in a commit.
 pub type Provenance = BTreeMap<String, String>;
@@ -102,17 +103,6 @@ pub struct StoreStats {
     pub git_loose_objects: u64,
     pub git_pack_files: u64,
     pub op_store_files: u64,
-    pub native_objects: Option<u64>,
-}
-
-/// Imported git objects the native store keeps byte for byte instead of re-encoding them (see
-/// `Store::verbatim_git_objects`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VerbatimObjects {
-    /// The commit itself.
-    pub commit: bool,
-    /// Trees reachable from the commit's root tree.
-    pub trees: usize,
 }
 
 /// A revision named by the caller.
@@ -128,35 +118,19 @@ pub enum Rev<'a> {
     Bookmark(&'a str),
 }
 
-/// The commit store under a repository, by kind, for the few operations that differ between stores.
-#[derive(Clone, Debug)]
-pub(crate) enum StoreImpl {
-    Git(Arc<GitStore>),
-    #[cfg(feature = "native-store")]
-    Native(Arc<NativeStore>),
-}
-
-impl StoreImpl {
-    pub(crate) fn as_store(&self) -> &dyn Store {
-        match self {
-            StoreImpl::Git(s) => s.as_ref(),
-            #[cfg(feature = "native-store")]
-            StoreImpl::Native(s) => s.as_ref(),
-        }
-    }
-}
-
 /// One repository's history on this device: a store plus the model operations on it.
 pub struct Repo {
     root: PathBuf,
     settings: UserSettings,
-    store: StoreImpl,
+    store: GitStore,
     loader: RepoLoader,
+    /// Whether the person's signing callback is set: then sealed changes are signed.
+    signs: bool,
 }
 
 /// The right to publish an operation, held by one process at a time from reading the newest one to publishing: what is
 /// built on an operation that is no longer the newest would undo, for the files of a working copy, what came after it.
-/// Reading files and talking to others stays outside.
+/// Reading files and talking to remotes stays outside.
 pub(in crate::engine) struct Writer<'a> {
     repo: &'a Repo,
     provenance: &'a Provenance,
@@ -184,26 +158,36 @@ impl Writer<'_> {
     }
 
     fn publish(self, operation: UnpublishedOperation) -> Result<Arc<ReadonlyRepo>> {
-        #[cfg(feature = "native-store")]
-        if let Some(native) = self.repo.native() {
-            native.sync().ctx("syncing objects to disk")?;
-        }
         kill_point("tx.publish.before");
         let repo = block_on(operation.publish()).ctx("publishing the operation")?;
         kill_point("tx.publish.after");
         let store = &self.repo.store;
         drop(self);
-        match store {
-            StoreImpl::Git(store) => store.after_publish(),
-            #[cfg(feature = "native-store")]
-            StoreImpl::Native(_) => {}
-        }
+        store.after_publish();
         Ok(repo)
     }
 }
 
 pub(crate) fn block_on<F: std::future::Future>(f: F) -> F::Output {
     pollster::block_on(f)
+}
+
+/// Restacks the descendants of `roots` (commits this transaction rewrote) onto their new parents, each signed as
+/// `sign` decides from the commit it replaces.
+async fn restack(
+    mut_repo: &mut MutableRepo,
+    roots: Vec<CommitId>,
+    sign: impl Fn(&Commit) -> SignBehavior,
+) -> jj_lib::backend::BackendResult<()> {
+    mut_repo
+        .transform_descendants(roots, async |rewriter| {
+            if rewriter.parents_changed() {
+                let behavior = sign(rewriter.old_commit());
+                rewriter.rebase().await?.set_sign_behavior(behavior).write().await?;
+            }
+            Ok(())
+        })
+        .await
 }
 
 /// Writes a new commit and makes it visible, never reusing an existing commit id. A change rewritten back to an
@@ -249,8 +233,6 @@ impl Repo {
         let settings = settings::user_settings(opts)?;
         match kind {
             BackendKind::Git => GitStore::init(&stage, &settings)?,
-            #[cfg(feature = "native-store")]
-            BackendKind::Native => NativeStore::init(&stage, &settings)?,
         }
         kill_point("store.init.before");
         // Another process may have been faster. What a rename replaces is an empty directory at most.
@@ -264,13 +246,12 @@ impl Repo {
         Self::open(root, opts)
     }
 
-    /// Opens an existing store.
+    /// Opens an existing store. A copy of a store's directory replaces the original: both are the same writer to a
+    /// remote, so either may drop what the other pushed.
     pub fn open(root: &Path, opts: &StoreOptions) -> Result<Self> {
         let settings = settings::user_settings(opts)?;
         let store = match store_git::recorded_backend(root)?.as_str() {
-            "git" => StoreImpl::Git(Arc::new(GitStore::open(root, &settings, opts.keep)?)),
-            #[cfg(feature = "native-store")]
-            NativeBackend::NAME => StoreImpl::Native(Arc::new(NativeStore::open(root)?)),
+            "git" => GitStore::open(root, &settings, opts.keep)?,
             other => {
                 return Err(Error::Refused(format!(
                     "{} uses the commit store {other:?}, which this build does not include",
@@ -278,26 +259,28 @@ impl Repo {
                 )));
             }
         };
-        let s = store.as_store();
         let jj_store = jj_lib::store::Store::new(
-            s.backend(),
-            Signer::new(None, vec![]),
+            store.backend(),
+            Signer::new(
+                opts.signer.clone().map(|f| Box::new(signing::CallbackSigner::new(f)) as Box<dyn SigningBackend>),
+                vec![],
+            ),
             settings.merge_options().ctx("reading merge options")?,
         );
         let loader = RepoLoader::new(
             settings.clone(),
             jj_store,
-            s.workspace_store(),
-            s.op_store(),
-            s.op_heads_store(),
-            s.index_store(),
-            s.submodule_store(),
+            store.workspace_store(),
+            store.op_store(),
+            store.op_heads_store(),
+            store.index_store(),
+            store.submodule_store(),
         );
-        Ok(Self { root: root.to_path_buf(), settings, store, loader })
+        Ok(Self { root: root.to_path_buf(), settings, store, loader, signs: opts.signer.is_some() })
     }
 
     pub fn kind(&self) -> BackendKind {
-        self.store.as_store().kind()
+        BackendKind::Git
     }
 
     pub fn root(&self) -> &Path {
@@ -306,11 +289,7 @@ impl Repo {
 
     /// The bare git repository of the store.
     pub fn git_dir(&self) -> PathBuf {
-        self.store.as_store().git_dir().to_path_buf()
-    }
-
-    pub(crate) fn store_impl(&self) -> &StoreImpl {
-        &self.store
+        self.store.git_dir().to_path_buf()
     }
 
     pub(in crate::engine) fn head(&self) -> Result<Arc<ReadonlyRepo>> {
@@ -318,18 +297,10 @@ impl Repo {
         // context, so the merge gets its own and its commits still record who wrote them.
         let _reconcile = op_context::current().is_none().then(|| {
             op_context::enter(OperationContext {
-                attributes: [("loom.via".to_string(), "reconcile".to_string())].into(),
+                attributes: [("loom-vcs.via".to_string(), "reconcile".to_string())].into(),
             })
         });
         block_on(self.loader.load_at_head(None)).ctx("loading the store")
-    }
-
-    #[cfg(feature = "native-store")]
-    pub(crate) fn native(&self) -> Option<&NativeBackend> {
-        match &self.store {
-            StoreImpl::Native(s) => Some(s.native()),
-            StoreImpl::Git(_) => None,
-        }
     }
 
     /// Takes the right to publish an operation, the only way to do it.
@@ -339,25 +310,20 @@ impl Repo {
         Ok(Writer { repo: self, provenance, head: self.head()?, _lock, _context })
     }
 
-    fn git_store(&self, what: &str) -> Result<&GitStore> {
-        let _ = what;
-        match &self.store {
-            StoreImpl::Git(store) => Ok(store),
-            #[cfg(feature = "native-store")]
-            StoreImpl::Native(_) => Err(Error::Unavailable(format!("{what} is not available on the native store"))),
-        }
+    pub(in crate::engine) fn git_store(&self) -> &GitStore {
+        &self.store
     }
 
     /// The provenance recorded when a revision's commit was written (empty for commits imported from git).
     pub fn provenance(&self, rev: &Rev<'_>) -> Result<Provenance> {
         let repo = self.head()?;
         let commit = self.resolve(&repo, rev)?;
-        self.store.as_store().provenance(commit.id())
+        self.store.provenance(commit.id())
     }
 
     /// Checks the store's consistency; an empty `problems` list means it is consistent.
     pub fn fsck(&self, depth: FsckDepth) -> Result<FsckReport> {
-        let report = self.store.as_store().fsck(depth)?;
+        let report = self.store.fsck(depth)?;
         if depth == FsckDepth::Reindex {
             // Rebuilt now, so a rebuild error is reported here and the next caller does not pay for it.
             self.head()?;
@@ -367,37 +333,42 @@ impl Repo {
 
     /// Recovery for the store's owner when it starts: torn tails and locks left by dead processes are set aside.
     pub fn recover(&self) -> Result<RecoveryReport> {
-        self.git_store("recovery")?.recover()
+        self.store.recover()
     }
 
     /// Folds keep refs past the bound into the archive chain and packs loose objects. Nothing is pruned.
     pub fn maintain(&self) -> Result<FoldReport> {
-        self.git_store("maintenance")?.maintain()
+        self.store.maintain()
     }
 
     /// Folds every keep ref into the archive chain now.
     pub fn fold_keep_refs(&self) -> Result<FoldReport> {
-        self.git_store("folding keep refs")?.fold_keep_refs()
+        self.store.fold_keep_refs()
     }
 
     /// The number of keep refs (one per commit written since the last fold).
     pub fn keep_ref_count(&self) -> Result<usize> {
-        self.git_store("keep refs")?.keep_ref_count()
+        self.store.keep_ref_count()
     }
 
     /// The last error from maintenance run after an operation, if the last run failed.
     pub fn maintenance_error(&self) -> Option<String> {
-        match &self.store {
-            StoreImpl::Git(store) => store.maintenance_error(),
-            #[cfg(feature = "native-store")]
-            StoreImpl::Native(_) => None,
-        }
+        self.store.maintenance_error()
     }
 
     pub(in crate::engine) fn resolve(&self, repo: &ReadonlyRepo, rev: &Rev<'_>) -> Result<Commit> {
         let store = repo.store();
         let id = match rev {
-            Rev::Commit(hex) => CommitId::try_from_hex(hex).ok_or_else(|| Error::NotFound(format!("commit {hex}")))?,
+            Rev::Commit(hex) => {
+                let id = CommitId::try_from_hex(hex).ok_or_else(|| Error::NotFound(format!("commit {hex}")))?;
+                // The bridge also holds commits the engine never took in: a refused import keeps its objects, and
+                // their trees may be ones jj cannot read. Whoever wrote a commit that no operation names may have been
+                // killed first, and what it lacks is not known. Only commits in the engine's history resolve.
+                if !block_on(repo.index().has_id(&id)).ctx("looking up a commit")? {
+                    return Err(Error::NotFound(format!("commit {hex} is not in this store's history")));
+                }
+                id
+            }
             Rev::Change(letters) => {
                 let change = ChangeId::try_from_reverse_hex(letters)
                     .ok_or_else(|| Error::NotFound(format!("change {letters}")))?;
@@ -427,10 +398,6 @@ impl Repo {
                 .cloned()
                 .ok_or_else(|| Error::NotFound(format!("bookmark {name}")))?,
         };
-        // Whoever wrote a commit that no operation names may have been killed first, and what it lacks is not known.
-        if matches!(rev, Rev::Commit(_)) && !block_on(repo.index().has_id(&id)).ctx("looking up a commit")? {
-            return Err(Error::NotFound(format!("commit {}", id.hex())));
-        }
         store.get_commit(&id).ctx("reading a commit")
     }
 
@@ -503,40 +470,6 @@ impl Repo {
             out.push(self.info(&commit)?);
         }
         Ok(out)
-    }
-
-    /// For the native store: whether a commit, and how many trees under it, are kept as their original git bytes
-    /// because re-encoding them from the engine's fields would not give the same git id. `None` for the git backend,
-    /// whose objects always are the original git objects.
-    pub fn verbatim_git_objects(&self, rev: &Rev<'_>) -> Result<Option<VerbatimObjects>> {
-        #[cfg(feature = "native-store")]
-        if let Some(native) = self.native() {
-            return self.native_verbatim(native, rev).map(Some);
-        }
-        let _ = rev;
-        Ok(None)
-    }
-
-    #[cfg(feature = "native-store")]
-    fn native_verbatim(&self, native: &NativeBackend, rev: &Rev<'_>) -> Result<VerbatimObjects> {
-        let repo = self.head()?;
-        let commit = self.resolve(&repo, rev)?;
-        let stored = native.read_stored_commit(commit.id()).ctx("reading a native commit")?;
-        let mut trees = 0;
-        let mut seen = std::collections::HashSet::new();
-        let mut stack: Vec<jj_lib::backend::TreeId> = stored.commit.root_tree.iter().cloned().collect();
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            let tree = native.read_stored_tree(&id).ctx("reading a native tree")?;
-            trees += usize::from(tree.git_raw.is_some());
-            stack.extend(tree.tree.entries().filter_map(|e| match e.value() {
-                TreeValue::Tree(sub) => Some(sub.clone()),
-                _ => None,
-            }));
-        }
-        Ok(VerbatimObjects { commit: stored.git_raw.is_some(), trees })
     }
 
     /// Reads a file of a revision. `None` when the path is absent; an error when it is conflicted.
@@ -782,7 +715,7 @@ impl Repo {
             builder.set_or_remove_merge(path.clone(), value.clone()).ctx("adding a nested file")?;
         }
         let tree = block_on(builder.write_tree()).ctx("writing the nested backup tree")?;
-        let ref_name = GitRefNameBuf::from(format!("refs/loom/nested/{name}"));
+        let ref_name = GitRefNameBuf::from(format!("refs/loom-vcs/nested/{name}"));
         let previous = tx.repo().view().get_git_ref(&ref_name).as_normal().cloned();
         if let Some(previous) = previous {
             let previous = tx.repo().store().get_commit(&previous).ctx("reading the last nested backup")?;
@@ -790,7 +723,7 @@ impl Repo {
                 return Ok(());
             }
         }
-        let message = format!("loom vcs: files of nested repositories ({})", nested.dirs.join(", "));
+        let message = format!("loom-vcs: files of nested repositories ({})", nested.dirs.join(", "));
         let backup = block_on(
             tx.repo_mut().new_commit(vec![on.id().clone()], tree).set_description(message).detach().write_hidden(),
         )
@@ -802,8 +735,8 @@ impl Repo {
 
     /// Writes an archive commit for a working copy that is closing: a hidden commit on top of `parent` whose tree
     /// holds exactly `files` (the ignored files worth keeping, by path relative to the working copy). It is kept by
-    /// the ref `refs/loom/archive/<name>` in the operation log, never shown as a head, and an earlier archive of the
-    /// same working copy stays its second parent, so no archive is ever dropped.
+    /// the ref `refs/loom-vcs/archive/<name>` in the operation log, never shown as a head, and an earlier archive of
+    /// the same working copy stays its second parent, so no archive is ever dropped.
     pub fn write_archive(
         &self,
         name: &str,
@@ -825,13 +758,13 @@ impl Repo {
             builder.set_or_remove(path, Some(value));
         }
         let tree = block_on(builder.write_tree()).ctx("writing the archive tree")?;
-        let ref_name = GitRefNameBuf::from(format!("refs/loom/archive/{name}"));
+        let ref_name = GitRefNameBuf::from(format!("refs/loom-vcs/archive/{name}"));
         let mut parents = vec![parent.id().clone()];
         if let Some(previous) = writer.head.view().get_git_ref(&ref_name).as_normal() {
             parents.push(previous.clone());
         }
         let mut tx = writer.head.start_transaction();
-        let message = format!("loom vcs: archived files of working copy {name}");
+        let message = format!("loom-vcs: archived files of working copy {name}");
         let builder = tx.repo_mut().new_commit(parents, tree).set_description(message).detach();
         let archive = block_on(builder.write_hidden()).ctx("writing the archive commit")?;
         block_on(tx.repo_mut().index_commits(std::slice::from_ref(&archive))).ctx("indexing the archive commit")?;
@@ -843,14 +776,14 @@ impl Repo {
     /// The newest archive commit of a working copy, if it was archived.
     pub fn archive(&self, name: &str) -> Result<Option<String>> {
         let repo = self.head()?;
-        let ref_name = GitRefNameBuf::from(format!("refs/loom/archive/{name}"));
+        let ref_name = GitRefNameBuf::from(format!("refs/loom-vcs/archive/{name}"));
         Ok(repo.view().get_git_ref(&ref_name).as_normal().map(to_hex))
     }
 
     /// The hidden commit holding the files of nested repositories in a working copy, if any were found.
     pub fn nested_backup(&self, name: &str) -> Result<Option<String>> {
         let repo = self.head()?;
-        let ref_name = GitRefNameBuf::from(format!("refs/loom/nested/{name}"));
+        let ref_name = GitRefNameBuf::from(format!("refs/loom-vcs/nested/{name}"));
         Ok(repo.view().get_git_ref(&ref_name).as_normal().map(to_hex))
     }
 
@@ -861,7 +794,11 @@ impl Repo {
         let writer = self.write(provenance)?;
         let commit = self.resolve(&writer.head, &Rev::WorkingCopy(name))?;
         let mut tx = writer.head.start_transaction();
-        let builder = block_on(tx.repo_mut().rewrite_commit(&commit)).set_description(message).detach();
+        let behavior = if self.signs { SignBehavior::Own } else { SignBehavior::Drop };
+        let builder = block_on(tx.repo_mut().rewrite_commit(&commit))
+            .set_description(message)
+            .set_sign_behavior(behavior)
+            .detach();
         let new = block_on(write_unique(tx.repo_mut(), builder)).ctx("describing the change")?;
         writer.commit(tx, &format!("describe change {}", commit.change_id().reverse_hex()))?;
         self.info(&new)
@@ -872,9 +809,42 @@ impl Repo {
         let writer = self.write(provenance)?;
         let commit = self.resolve(&writer.head, &Rev::WorkingCopy(name))?;
         let mut tx = writer.head.start_transaction();
-        let new = block_on(tx.repo_mut().check_out(WorkspaceNameBuf::from(name), &commit)).ctx("starting a change")?;
+        // Starting the next change seals this one: with a signing callback set, it is signed first.
+        let parent = if self.signs && commit.store_commit().secure_sig.is_none() {
+            let builder = block_on(tx.repo_mut().rewrite_commit(&commit)).set_sign_behavior(SignBehavior::Own).detach();
+            let sealed = block_on(write_unique(tx.repo_mut(), builder)).ctx("signing the sealed change")?;
+            block_on(tx.repo_mut().rebase_descendants()).ctx("rebasing descendants")?;
+            sealed
+        } else {
+            commit
+        };
+        let new = block_on(tx.repo_mut().check_out(WorkspaceNameBuf::from(name), &parent)).ctx("starting a change")?;
         writer.commit(tx, "new change")?;
         self.info(&new)
+    }
+
+    /// Signs a revision's commit as a store rewrite, for a commit that must be signed after it was made (protection
+    /// turned on later). Its descendants are restacked onto the signed commit; those already signed stay signed.
+    pub fn sign(&self, rev: &Rev<'_>, provenance: &Provenance) -> Result<ChangeInfo> {
+        if !self.signs {
+            return Err(Error::Unavailable("signing needs a signing callback in the store options".into()));
+        }
+        let writer = self.write(provenance)?;
+        let commit = self.resolve(&writer.head, rev)?;
+        if commit.id() == writer.head.store().root_commit_id() {
+            return Err(Error::Refused("the root commit cannot be signed".into()));
+        }
+        let mut tx = writer.head.start_transaction();
+        let builder = block_on(tx.repo_mut().rewrite_commit(&commit)).set_sign_behavior(SignBehavior::Force).detach();
+        let signed = block_on(write_unique(tx.repo_mut(), builder)).ctx("signing the commit")?;
+        // A descendant keeps exactly the signing it had, whoever wrote it: jj's own rule would re-sign only the
+        // person's commits and drop the signature of anyone else's.
+        let keep_signed = |c: &Commit| {
+            if c.store_commit().secure_sig.is_some() { SignBehavior::Force } else { SignBehavior::Drop }
+        };
+        block_on(restack(tx.repo_mut(), vec![commit.id().clone()], keep_signed)).ctx("restacking descendants")?;
+        writer.commit(tx, &format!("sign change {}", commit.change_id().reverse_hex()))?;
+        self.info(&signed)
     }
 
     /// Writes a commit on top of `parent` with the given file contents, outside any working copy. Used for imports,
@@ -1052,10 +1022,6 @@ impl Repo {
             }
         });
         walk(&self.root.join("repo/op_store"), &mut |_, _| stats.op_store_files += 1);
-        #[cfg(feature = "native-store")]
-        if let Some(native) = self.native() {
-            stats.native_objects = Some(native.object_count().ctx("counting objects")? as u64);
-        }
         Ok(stats)
     }
 
@@ -1153,13 +1119,14 @@ mod tests {
             fixed_time: Some("2026-01-02T03:04:05Z".into()),
             id_seed: Some(3),
             keep: Default::default(),
+            signer: None,
         };
         let repo = Repo::init(&dir.path().join("store"), BackendKind::Git, &opts).unwrap();
         (dir, repo)
     }
 
     fn prov() -> Provenance {
-        [("loom.via".to_string(), "test".to_string())].into()
+        [("loom-vcs.via".to_string(), "test".to_string())].into()
     }
 
     #[test]

@@ -8,11 +8,7 @@ mod common;
 
 use std::path::Path;
 
-#[cfg(feature = "native-store")]
-use common::opts;
 use common::{Env, prov};
-#[cfg(feature = "native-store")]
-use loom_vcs_core::engine::Repo as Store;
 use loom_vcs_core::engine::{BackendKind, Rev};
 use loom_vcs_fixtures::git::Repo;
 use loom_vcs_fixtures::write;
@@ -69,29 +65,23 @@ fn all_objects(repo: &Repo, tip: &str) -> Vec<String> {
     objects
 }
 
-both_backends!(import_from_a_git_clone_then_export_gives_back_every_object_byte_for_byte, |kind| {
+store_test!(import_from_a_git_clone_then_export_gives_back_every_object_byte_for_byte, |kind| {
     let env = Env::new(kind);
     let (source, refs) = unusual_repo(&env.dir.path().join("clone"));
-    #[cfg(feature = "native-store")]
-    let target = Repo::init_bare(&env.dir.path().join("target.git"));
     for (i, git_ref) in refs.iter().enumerate() {
         let want = source.out(&["rev-parse", &format!("{git_ref}^{{commit}}")]);
         let bookmark = format!("b{i}");
         env.store.import_git_ref(&source.path, git_ref, &bookmark, &prov("import")).unwrap();
         let got = env.store.export_git(&Rev::Bookmark(&bookmark)).unwrap();
         assert_eq!(got, want, "{git_ref} exports to its own git id");
-        #[cfg(feature = "native-store")]
-        if kind == BackendKind::Native {
-            let fresh = env.store.export_git_to(&Rev::Bookmark(&bookmark), &target.path).unwrap();
-            assert_eq!(fresh, want, "{git_ref} exports to the same id into a new repository");
-            for object in all_objects(&source, &want) {
-                assert_eq!(target.cat(&object), source.cat(&object), "object {object} under {git_ref}");
-            }
+        let store_git = Repo::open(&env.store.git_dir(), &source);
+        for object in all_objects(&source, &want) {
+            assert_eq!(store_git.cat(&object), source.cat(&object), "object {object} under {git_ref}, byte for byte");
         }
     }
 });
 
-both_backends!(a_commit_imported_twice_is_one_commit, |kind| {
+store_test!(a_commit_imported_twice_is_one_commit, |kind| {
     let env = Env::new(kind);
     let (source, _) = unusual_repo(&env.dir.path().join("clone"));
     let a = env.store.import_git_ref(&source.path, "refs/heads/unusual", "one", &prov("import")).unwrap();
@@ -99,44 +89,7 @@ both_backends!(a_commit_imported_twice_is_one_commit, |kind| {
     assert_eq!(a, b);
 });
 
-#[cfg(feature = "native-store")]
-#[test]
-fn the_same_native_change_always_exports_to_the_same_git_commit() {
-    let env = Env::new(BackendKind::Native);
-    let p = prov("a");
-    let wc = env.wc_path("w");
-    env.store.add_working_copy("w", &wc, None, &p).unwrap();
-    write(&wc, "x.txt", "x\n");
-    write(&wc, "bin/tool", "#!/bin/sh\n");
-    env.store.snapshot("w", &wc, &p).unwrap();
-    let change = env.store.describe("w", "a change\n\nwith a body\n", &p).unwrap();
-    let rev = Rev::Change(&change.change_id);
-    let first = env.store.export_git(&rev).unwrap();
-    let elsewhere = Repo::init_bare(&env.dir.path().join("elsewhere.git"));
-    assert_eq!(env.store.export_git_to(&rev, &elsewhere.path).unwrap(), first);
-    assert_eq!(env.reopen().export_git(&rev).unwrap(), first);
-
-    // Another store gets the change by bundle and exports the same commit.
-    let other = Env::with_seed(BackendKind::Native, 99);
-    let bundle = env.dir.path().join("b.bundle");
-    env.store.bundle_export(&rev, &[], &bundle).unwrap();
-    other.store.bundle_import(&bundle, &p).unwrap();
-    assert_eq!(other.store.export_git(&rev).unwrap(), first);
-
-    // Importing the exported commit back gives the very same change and commit: no duplicate, no divergence.
-    let out = Repo::open(&env.store.git_dir(), &elsewhere);
-    out.git(&["update-ref", "refs/heads/published", &first]);
-    let third = Store::init(&env.dir.path().join("third"), BackendKind::Native, &opts(5)).unwrap();
-    let back = third.import_git_ref(&env.store.git_dir(), "refs/heads/published", "p", &p).unwrap();
-    assert_eq!(back.change_id, change.change_id);
-    assert_eq!(back.commit_id, change.commit_id);
-
-    // A change that changes exports to a different commit.
-    let edited = env.store.describe("w", "a different message\n", &p).unwrap();
-    assert_ne!(env.store.export_git(&Rev::Commit(&edited.commit_id)).unwrap(), first);
-}
-
-both_backends!(a_conflicted_change_is_never_exported, |kind| {
+store_test!(a_conflicted_change_is_never_exported, |kind| {
     let env = Env::new(kind);
     let p = prov("a");
     let root = env.store.root_commit_id();
@@ -220,8 +173,6 @@ fn fidelity_corpus(path: &Path) -> (Repo, Vec<(&'static str, String)>) {
 enum Fidelity {
     /// Imported, a descendant rewritten twice, and the object came back with its own id and bytes.
     RoundTrip,
-    /// As `RoundTrip`, but only because the store kept the original git bytes (commit, and trees under it).
-    RoundTripVerbatim { commit: bool, trees: usize },
     /// The store refused to import it.
     Refused,
     /// Imported, but a later step returned this error.
@@ -254,29 +205,14 @@ fn rewrite_and_export(env: &Env, source: &Repo, i: usize, want: &str) -> Fidelit
     if env.store.rebase(&Rev::Change(&child.change_id), &Rev::Commit(&imported), &p).is_err() {
         return Fidelity::Failed("rebasing the child back");
     }
-    let target = Repo::init_bare(&env.dir.path().join(format!("t{i}.git")));
-    let exported = match env.store.export_git_to(&Rev::Change(&child.change_id), &target.path) {
-        Ok(id) => Repo::open(&target.path, source).out(&["rev-parse", &format!("{id}^")]),
-        // The git backend's commits are git commits already; read the parent from its own repository.
-        Err(_) => {
-            let id = env.store.export_git(&Rev::Change(&child.change_id)).unwrap();
-            Repo::open(&env.store.git_dir(), source).out(&["rev-parse", &format!("{id}^")])
-        }
-    };
+    // The git backend's commits are git commits already; read the parent from the store's own repository.
+    let id = env.store.export_git(&Rev::Change(&child.change_id)).unwrap();
+    let exported = Repo::open(&env.store.git_dir(), source).out(&["rev-parse", &format!("{id}^")]);
     assert_eq!(exported, want, "corpus object {i} comes back with its own id");
-    if let Some(v) = env.store.verbatim_git_objects(&parent).unwrap() {
-        let back = Repo::open(&target.path, source);
-        for object in all_objects(source, want) {
-            assert_eq!(back.cat(&object), source.cat(&object), "object {object} of corpus entry {i}");
-        }
-        if v.commit || v.trees > 0 {
-            return Fidelity::RoundTripVerbatim { commit: v.commit, trees: v.trees };
-        }
-    }
     Fidelity::RoundTrip
 }
 
-both_backends!(every_corpus_object_survives_a_rewrite_of_its_descendant, |kind| {
+store_test!(every_corpus_object_survives_a_rewrite_of_its_descendant, |kind| {
     let env = Env::new(kind);
     let (source, corpus) = fidelity_corpus(&env.dir.path().join("clone"));
     // A fresh store per entry: a panic inside the engine poisons the store handle's locks.
@@ -286,37 +222,79 @@ both_backends!(every_corpus_object_survives_a_rewrite_of_its_descendant, |kind| 
         .map(|(i, (name, id))| (*name, through_a_rewrite(&Env::new(kind), &source, i, id)))
         .collect();
     use Fidelity::*;
-    #[cfg(feature = "native-store")]
-    let verbatim = |commit, trees| RoundTripVerbatim { commit, trees };
     let want: Vec<(&str, Fidelity)> = match kind {
         BackendKind::Git => corpus
             .iter()
             // jj's git backend asserts on a tree that names an entry twice, and cannot read a tree with a file
-            // name that is not UTF-8, so nothing can be built on top of either.
+            // name that is not UTF-8, so the import refuses both, by name, before jj ever reads them.
             .map(|(name, _)| {
                 let outcome = match *name {
-                    "duplicate entries" => Panicked,
-                    "non-UTF-8 file name" => Failed("writing a child"),
+                    "duplicate entries" | "non-UTF-8 file name" => Refused,
                     _ => RoundTrip,
                 };
                 (*name, outcome)
             })
             .collect(),
-        #[cfg(feature = "native-store")]
-        BackendKind::Native => vec![
-            ("plain git commit", verbatim(true, 0)),
-            ("change-id header", RoundTrip),
-            ("no trailing newline", verbatim(true, 0)),
-            ("signed", verbatim(true, 0)),
-            ("mergetag", verbatim(true, 0)),
-            ("encoding header, latin-1 bytes", verbatim(true, 0)),
-            ("non-UTF-8 message, no header", verbatim(true, 0)),
-            ("mode 100664", verbatim(true, 1)),
-            ("zero-padded 040000", verbatim(true, 1)),
-            ("unsorted entries", verbatim(true, 1)),
-            ("duplicate entries", Refused),
-            ("non-UTF-8 file name", Refused),
-        ],
     };
     assert_eq!(got, want);
 });
+
+#[test]
+fn a_tree_jj_cannot_read_is_refused_by_name_and_kept_in_git_form() {
+    let env = Env::new(BackendKind::Git);
+    let (source, corpus) = fidelity_corpus(&env.dir.path().join("clone"));
+    for (i, (name, id)) in corpus.iter().enumerate() {
+        let want = match *name {
+            "duplicate entries" => "twice",
+            "non-UTF-8 file name" => "not UTF-8",
+            _ => continue,
+        };
+        let err = env
+            .store
+            .import_git_ref(&source.path, &format!("refs/corpus/{i}"), &format!("c{i}"), &prov("t"))
+            .expect_err(name);
+        let message = err.to_string();
+        assert!(matches!(err, loom_vcs_core::Error::Refused(_)), "{name}: {message}");
+        assert!(message.contains(want) && message.contains(id), "{name}: {message}");
+        let kept = Repo::open(&env.store.git_dir(), &source)
+            .out(&["rev-parse", &format!("refs/loom-vcs/refused/loom-vcs/import/c{i}/{id}")]);
+        assert_eq!(&kept, id, "{name}: the commit and its objects stay in the store");
+        assert!(env.store.show(&Rev::Bookmark(&format!("c{i}"))).is_err(), "{name}: never shown to the engine");
+    }
+    // The store keeps working, and every other corpus object still imports.
+    let plain = corpus.iter().position(|(n, _)| *n == "plain git commit").unwrap();
+    env.store.import_git_ref(&source.path, &format!("refs/corpus/{plain}"), "plain", &prov("t")).unwrap();
+    assert!(env.store.fsck(loom_vcs_core::engine::FsckDepth::Full).unwrap().problems.is_empty());
+}
+
+#[test]
+fn a_bundle_with_a_tree_jj_cannot_read_is_refused_and_kept() {
+    let env = Env::new(BackendKind::Git);
+    let source = Repo::init(&env.dir.path().join("clone"));
+    source.commit(&[("a.txt", "a\n")], "first");
+    let blob = source.out(&["rev-parse", "HEAD:a.txt"]);
+    let mut raw = vec![];
+    for _ in 0..2 {
+        raw.extend_from_slice(b"100644 a.txt\0");
+        raw.extend((0..20).map(|i| u8::from_str_radix(&blob[i * 2..i * 2 + 2], 16).unwrap()));
+    }
+    let tree = source.git_stdin(&["hash-object", "-t", "tree", "-w", "--literally", "--stdin"], &raw);
+    let commit = source.out(&["commit-tree", &tree, "-p", "HEAD", "-m", "twice"]);
+    source.git(&["update-ref", &format!("refs/loom-vcs/bundle/{commit}"), &commit]);
+    let bundle = env.dir.path().join("odd.bundle");
+    source.git(&[
+        "bundle",
+        "create",
+        "--quiet",
+        &bundle.display().to_string(),
+        &format!("refs/loom-vcs/bundle/{commit}"),
+    ]);
+
+    let err = env.store.bundle_import(&bundle, &prov("t")).unwrap_err().to_string();
+    assert!(err.contains("twice") && err.contains(&commit), "{err}");
+    let kept = Repo::open(&env.store.git_dir(), &source)
+        .out(&["rev-parse", &format!("refs/loom-vcs/refused/bundle/{commit}")]);
+    assert_eq!(kept, commit);
+    assert!(env.store.show(&Rev::Commit(&commit)).is_err(), "never shown to the engine");
+    assert!(env.store.fsck(loom_vcs_core::engine::FsckDepth::Full).unwrap().problems.is_empty());
+}

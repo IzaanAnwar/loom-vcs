@@ -1,7 +1,7 @@
 //! A child process for crash tests: runs one engine action and is killed at the kill point named in
 //! `LOOM_VCS_KILL_AT` (built only with the `test-fault` feature).
 //!
-//! Usage: loom-vcs-crash-child <git|native> <store> <wc-name> <wc-path> <action> [args...]
+//! Usage: loom-vcs-crash-child <git> <store> <wc-name> <wc-path> <action> [args...]
 //!   snapshot                  snapshot the working copy
 //!   write-snapshot <f> <text> write a file into the working copy, then snapshot
 //!   update                    bring the working copy's files up to date with its change
@@ -12,6 +12,8 @@
 //!   fold                      fold the store's keep refs into its archive chain
 //!   maintain                  fold past the bound and pack loose objects
 //!   bundle-import <file>      import the changes of a bundle
+//!   fetch <remote> <url>      fetch every branch of a remote
+//!   push <remote> <url> <branch> <commit>  push a commit to a branch
 //!   import <git> <ref> <bm>   import a ref from a git repository as bookmark <bm>
 //!   write <parent> <f> <text> write a file on a commit, as a change of its own
 //!   rebase <change> <commit>  rebase a change (and its descendants) onto a commit
@@ -23,7 +25,7 @@ use loom_vcs_core::engine::{BackendKind, Identity, Provenance, Repo, Rev, StoreO
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let [_, _kind, store, wc, wc_path, action, rest @ ..] = args.as_slice() else {
-        eprintln!("usage: loom-vcs-crash-child <git|native> <store> <wc-name> <wc-path> <action> [args...]");
+        eprintln!("usage: loom-vcs-crash-child <git> <store> <wc-name> <wc-path> <action> [args...]");
         std::process::exit(2);
     };
     let opts = StoreOptions {
@@ -31,6 +33,7 @@ fn main() {
         fixed_time: Some("2026-01-02T03:04:05Z".into()),
         id_seed: None,
         keep: Default::default(),
+        signer: None,
     };
     if action == "init" {
         if let Err(e) = Repo::init(Path::new(store), BackendKind::Git, &opts) {
@@ -40,7 +43,7 @@ fn main() {
         return;
     }
     let store = Repo::open(Path::new(store), &opts).expect("opening the store");
-    let prov: Provenance = [("loom.via".to_string(), "crash-child".to_string())].into();
+    let prov: Provenance = [("loom-vcs.via".to_string(), "crash-child".to_string())].into();
     let wc_path = Path::new(wc_path);
     let result = match (action.as_str(), rest) {
         ("snapshot", []) => store.snapshot(wc, wc_path, &prov).map(|_| ()),
@@ -56,6 +59,10 @@ fn main() {
         ("fold", []) => store.fold_keep_refs().map(|_| ()),
         ("maintain", []) => store.maintain().map(|_| ()),
         ("bundle-import", [file]) => store.bundle_import(Path::new(file), &prov).map(|_| ()),
+        ("fetch", [remote, url]) => store.fetch(remote, url, &prov).map(|_| ()),
+        ("push", [remote, url, branch, commit]) => {
+            store.push(remote, url, branch, &Rev::Commit(commit), &[], &prov).map(|_| ())
+        }
         ("import", [git, git_ref, bookmark]) => {
             store.import_git_ref(Path::new(git), git_ref, bookmark, &prov).map(|_| ())
         }

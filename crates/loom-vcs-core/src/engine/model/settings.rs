@@ -21,6 +21,8 @@ pub struct StoreOptions {
     pub id_seed: Option<u64>,
     /// When keep refs are folded into the archive chain.
     pub keep: crate::engine::store_git::KeepPolicy,
+    /// Signs commits as the person. Without it nothing is signed.
+    pub signer: Option<super::signing::SignFn>,
 }
 
 pub(crate) fn user_settings(opts: &StoreOptions) -> Result<UserSettings> {
@@ -33,8 +35,11 @@ pub(crate) fn user_settings(opts: &StoreOptions) -> Result<UserSettings> {
     set(&mut layer, "user.email", opts.identity.email.clone().into())?;
     // Hooks, fsmonitor commands and signing programs are never run by the engine.
     set(&mut layer, "fsmonitor.backend", "none".into())?;
-    set(&mut layer, "signing.behavior", "drop".into())?;
-    // Large new files are still saved; loom vcs decides what is published, not the snapshot.
+    // With a signing callback, rewrites of the person's signed commits (a restacked stack) are signed again; snapshots
+    // and sealing choose their own behaviour.
+    let behavior = if opts.signer.is_some() { "keep" } else { "drop" };
+    set(&mut layer, "signing.behavior", behavior.into())?;
+    // Large new files are still saved; loom-vcs decides what is published, not the snapshot.
     set(&mut layer, "snapshot.max-new-file-size", i64::MAX.into())?;
     set(&mut layer, "snapshot.auto-track", "all()".into())?;
     if let Some(time) = &opts.fixed_time {

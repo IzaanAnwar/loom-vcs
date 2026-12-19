@@ -1,6 +1,6 @@
 //! A fake GitHub for automated tests: pull requests over local bare repositories, with GitHub's landing behaviour.
 //!
-//! It serves the REST calls loom vcs makes (create, read, list, update and retarget pull requests; merge them as a
+//! It serves the REST calls loom-vcs makes (create, read, list, update and retarget pull requests; merge them as a
 //! merge commit, a squash or a rebase; "Update branch"; delete a branch) on 127.0.0.1, and does to the bare
 //! repository what GitHub would do: the same merge, squash and rebase commits, auto-deleting merged branches when the
 //! repository says so, retargeting pull requests whose base was merged and deleted, closing pull requests whose base

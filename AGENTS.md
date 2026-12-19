@@ -5,18 +5,18 @@
 2. Nothing is ever deleted: no branches (local or remote), commits, stashes, worktrees, uncommitted files or working
    copies. "Remove" means archived and recoverable through the operation log. Garbage collection and purge are explicit
    owner commands, never automatic.
-3. Never force-push a branch loom-vcs did not create. Force pushes are `--force-with-lease` against the last published
-   head only, and the old head is kept as a ref. Never push to a trunk or protected branch directly. Never delete a
-   remote branch.
+3. A force push may replace a branch only while the branch is exactly where this store last put it. It is
+   `--force-with-lease` against the remote head read just before, and the old head is kept as a ref. Never push to a
+   trunk or protected branch directly. Never delete a remote branch.
 4. An existing clone and its `.git` are never written, except by an explicit `adopt` or `detach` the person runs.
 5. Tests use scratch repositories and local bare remotes only. No test pushes to a real remote.
 
 ## Code
-- loom-vcs never imports a host tool. Hosts are to integrate through extension traits in `loom-vcs-core`.
-- Once the engine lands, only its module in `loom-vcs-core` imports jj-lib. Everything else talks to loom-vcs's own
-  types.
-- The `git` program is to run only on stores loom-vcs owns, never on a tree an agent wrote, and always with hooks,
-  system and global config, and external helpers disabled.
+- loom-vcs never imports a program that uses it. Those integrate through the extension points in
+  `loom-vcs-core`.
+- Only the engine module of `loom-vcs-core` imports jj-lib. Everything else talks to loom-vcs's own types.
+- The `git` program runs only on stores loom-vcs owns, never on a tree an agent wrote, and always with the hardened
+  invocation.
 - Neutral names only: no company, product or person names in code, tests or docs (`scripts/check-neutral.sh`).
 - Comments say why, not what. No step, review or ticket references in code comments.
 
