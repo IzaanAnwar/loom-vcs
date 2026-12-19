@@ -96,7 +96,8 @@ fn execute(commands: &[&Command], argv: &[String], words: &[String], env: &Env) 
     }
     let matches = match parse(commands, argv) {
         Ok(Parsed::Command(matches)) => matches,
-        Ok(Parsed::Help(help)) => return unparsed(Ok(help_outcome(help))),
+        Ok(Parsed::Help(help)) => return unparsed(Ok(answer("help", help))),
+        Ok(Parsed::Version(version)) => return unparsed(Ok(answer("version", version))),
         Err(failure) => return unparsed(Err(failure)),
     };
     let globals = Globals::from_matches(&matches);
@@ -116,22 +117,28 @@ pub fn parse_line<'a>(commands: &[&'a Command], argv: &[String]) -> Result<&'a C
             let path = matched(commands, &matches).0.path;
             Ok(find(commands, path).expect("the tree holds only registered commands"))
         }
-        Ok(Parsed::Help(_)) => Err("it asks for help".to_owned()),
+        Ok(Parsed::Help(_) | Parsed::Version(_)) => Err("it asks for help".to_owned()),
         Err(failure) => Err(failure.message),
     }
 }
 
 enum Parsed {
     Command(ArgMatches),
-    /// `--help`, answered with the text.
+    /// `--help`, or `help [<command>]`, answered with the text.
     Help(String),
+    /// `--version`.
+    Version(String),
 }
 
 fn parse(commands: &[&Command], argv: &[String]) -> Result<Parsed, Failure> {
-    let line = std::iter::once("loom-vcs").chain(argv.iter().map(String::as_str));
+    let asked = help_asked(commands, argv);
+    let line = std::iter::once("loom-vcs").chain(asked.as_deref().unwrap_or(argv).iter().map(String::as_str));
     match tree(commands).try_get_matches_from(line) {
         Ok(matches) => Ok(Parsed::Command(matches)),
         Err(err) if err.kind() == ErrorKind::DisplayHelp => Ok(Parsed::Help(err.render().to_string())),
+        Err(err) if err.kind() == ErrorKind::DisplayVersion => {
+            Ok(Parsed::Version(env!("CARGO_PKG_VERSION").to_owned()))
+        }
         Err(err) => {
             let text = err.render().to_string();
             let message = text.lines().next().unwrap_or_default().trim_start_matches("error: ").to_owned();
@@ -140,9 +147,22 @@ fn parse(commands: &[&Command], argv: &[String]) -> Result<Parsed, Failure> {
     }
 }
 
-fn help_outcome(help: String) -> Outcome {
-    let mut outcome = Outcome { human: help.clone(), ..Outcome::default() };
-    outcome.data.insert("help".to_owned(), Value::String(help));
+/// `help` and `help <command>` as `--help` and `<command> --help`; `help git` is a command of its own.
+fn help_asked(commands: &[&Command], argv: &[String]) -> Option<Vec<String>> {
+    let (words, _) = globals::strip(argv);
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    if words.first() != Some(&"help") || find(commands, &words).is_some() {
+        return None;
+    }
+    let at = argv.iter().position(|arg| arg == "help")?;
+    Some([&argv[..at], &argv[at + 1..], &["--help".to_owned()]].concat())
+}
+
+/// A line answered without running a command, as `--help` or `--version`.
+fn answer(key: &str, text: String) -> Outcome {
+    let human = if key == "version" { format!("loom-vcs {text}\n") } else { text.clone() };
+    let mut outcome = Outcome { human, ..Outcome::default() };
+    outcome.data.insert(key.to_owned(), Value::String(text));
     outcome
 }
 
@@ -151,8 +171,8 @@ fn tree(commands: &[&Command]) -> clap::Command {
     let root = clap::Command::new("loom-vcs")
         .about("Version control for people and agents working at once")
         .args(globals::args())
+        .version(env!("CARGO_PKG_VERSION"))
         .disable_help_subcommand(true)
-        .disable_version_flag(true)
         .subcommand_required(true);
     branch(commands, &[], root)
 }

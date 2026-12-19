@@ -158,7 +158,10 @@ pub fn check_decision(stdout: &str) -> Value {
 fn check_json(args: &[&str], stdout: &str) -> Value {
     let json = check_envelope(stdout);
     if json["ok"] == true {
-        let data_schema = if args.iter().any(|a| *a == "--help" || *a == "-h") {
+        let data_schema = if args.iter().any(|a| *a == "--version" || *a == "-V") {
+            "version-flag".to_owned()
+        } else if args.iter().any(|a| *a == "--help" || *a == "-h") || (args.contains(&"help") && named(args).is_none())
+        {
             "help-flag".to_owned()
         } else {
             schema_name(named(args).unwrap_or_else(|| panic!("a successful run names a command: {args:?}")))

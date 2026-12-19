@@ -88,6 +88,20 @@ fn a_quoted_next_line_splits_as_a_shell_splits_it() {
 }
 
 #[test]
+fn version_and_help_answer_without_a_command() {
+    let h = Harness::default();
+    let version = h.json(h.home(), &["--version"]);
+    assert_eq!((version.code, &version.json["data"]["version"]), (0, &Value::from(env!("CARGO_PKG_VERSION"))));
+    for line in [&["help"][..], &["-q", "help"], &["help", "copy", "new"]] {
+        let help = h.json(h.home(), line);
+        assert_eq!(help.code, 0, "{line:?}");
+        assert!(help.json["data"]["help"].as_str().is_some_and(|text| text.contains("Usage:")), "{line:?}");
+    }
+    let new = h.json(h.home(), &["help", "copy", "new"]);
+    assert!(new.json["data"]["help"].as_str().is_some_and(|text| text.contains("copy new")));
+}
+
+#[test]
 fn help_git_prints_the_whole_map() {
     let h = Harness::default();
     let reply = h.json(h.home(), &["help", "git"]);
@@ -142,7 +156,7 @@ fn no_command_waits_on_a_terminal_that_is_not_there() {
 #[test]
 fn every_command_has_a_schema_and_every_schema_a_command() {
     let mut expected: Vec<String> = commands::registry().iter().map(|c| schema_name(c)).collect();
-    expected.extend(["envelope".to_owned(), "help-flag".to_owned()]);
+    expected.extend(["envelope".to_owned(), "help-flag".to_owned(), "version-flag".to_owned()]);
     expected.sort();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
     let mut found: Vec<String> = std::fs::read_dir(dir)

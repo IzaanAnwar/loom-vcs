@@ -35,6 +35,9 @@ present only when `ok` is true. When `ok` is false, `error` replaces it:
 conflict only. A conflict's kind is one of `file`, `description`, `parent`. `backups` lists `{"id", "why"}`. A
 backup's why is one of `foreign`, `ignored`, `change-gone`, `change-divergent`, `never-published`.
 
+`--version` answers with `data.version`, and `--help`, `help` and `help <command>` with `data.help`, without running a
+command.
+
 `crates/loom-vcs/schemas/` holds the JSON Schema of the envelope and of each command's `data`, and the tests check every
 object the binary prints against them.
 
