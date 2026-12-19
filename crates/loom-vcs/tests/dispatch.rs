@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use clap::{Arg, ArgMatches};
 use common::{NOW, check_envelope};
-use loom_vcs::commands::{self, Command, Context, Hook, Outcome};
+use loom_vcs::commands::{self, Command, Context, Hook, Outcome, OwnerOnly};
 use loom_vcs::{Env, Printed, run};
 use loom_vcs_core::host::HostKind;
 use loom_vcs_core::lanes::ids::GenId;
@@ -247,4 +247,26 @@ fn a_hook_never_fails_the_tool_call_pre_tool_denies_and_the_rest_warn() {
             }
         }
     }
+}
+
+#[test]
+fn from_a_retired_folder_exactly_status_save_and_the_hooks_run() {
+    let mut ran = Vec::new();
+    for command in commands::registry() {
+        let printed = real(Box::new(OneCopy { retired: true }), &[command.path, &["--json"]].concat());
+        if command.hook == Some(Hook::PreTool) {
+            let decision = common::check_decision(&printed.stdout);
+            assert!(!decision.to_string().contains("cwd-retired"), "{decision}");
+            ran.push(command.name());
+            continue;
+        }
+        let json = check_envelope(&printed.stdout);
+        match json["error"]["rule"].as_str() {
+            Some("cwd-retired") => assert_eq!(json["error"]["next"], serde_json::json!([["cd", "/copies/task"]])),
+            Some("not-owner") => assert_eq!(command.owner_only, OwnerOnly::Always, "{}", command.name()),
+            _ => ran.push(command.name()),
+        }
+    }
+    let hooks = ["hook session-start", "hook pre-tool", "hook post-tool", "hook session-end", "hook stop"];
+    assert_eq!(ran, [&hooks[..], &["save", "status"]].concat());
 }
