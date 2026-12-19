@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::world::{During, Entry, Generation, State, binding, number_of};
-use crate::lanes::backend::{AreaItem, Capture, CopyBackend, CopyLock, HeldBy, Holder};
+use super::world::{AreaPath, During, Entry, Generation, State, binding, number_of};
+use crate::lanes::backend::{AreaItem, Capture, CopyBackend, CopyLock, Epoch, HeldBy, Holder};
 use crate::lanes::decide::Found;
 use crate::lanes::decide::area::{AreaEntry, Logged};
 use crate::lanes::decide::proof::{Evidence as ProofEvidence, Mounts};
@@ -54,8 +54,18 @@ impl CopyBackend for State {
         let area = self.area_of_mut(place)?;
         area.log.insert(generation, identity);
         area.slots.insert(generation, Entry::Generation(identity));
-        self.generations
-            .insert(identity, Generation { base: target.clone(), files: carried, holders: vec![], excluded: None });
+        self.generations.insert(
+            identity,
+            Generation {
+                base: target.clone(),
+                files: carried,
+                holders: vec![],
+                id: Some(generation),
+                epoch: Epoch(0),
+                captured: Epoch(0),
+                excluded: None,
+            },
+        );
         Ok(Some(binding(identity)))
     }
 
@@ -105,6 +115,22 @@ impl CopyBackend for State {
 
     fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, mode: Capture) -> Result<TreeId> {
         self.read_into(trees, &generation.binding, since, mode)
+    }
+
+    fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>> {
+        let area = self.area_of(place)?;
+        let entries = area.name.iter().chain(area.slots.values()).chain(area.reclaim.values());
+        let generations = entries.filter_map(|entry| self.generations.get(&entry.identity()));
+        Ok(generations
+            .filter(|generation| generation.epoch > generation.captured)
+            .filter_map(|generation| generation.id.map(|id| (id, generation.epoch)))
+            .collect())
+    }
+
+    fn captured(&mut self, generation: &Gen, epoch: Epoch) -> Result<()> {
+        let generation = self.generation_mut(&generation.binding)?;
+        generation.captured = generation.captured.max(epoch);
+        Ok(())
     }
 
     fn archive_ignored(&mut self, trees: &mut dyn Trees, generation: &Gen) -> Result<Option<TreeId>> {
@@ -162,6 +188,30 @@ impl CopyBackend for State {
             items.push(AreaItem { entry: AreaEntry::Reclaim(*generation), binding: entry.binding() });
         }
         Ok(items)
+    }
+
+    fn unsettled(&mut self, place: &Binding) -> Result<Vec<AreaItem>> {
+        let items = self.area(place)?;
+        let current: BTreeMap<AreaPath, u64> =
+            items.iter().filter_map(|item| Some((AreaPath::of(item.entry)?, number_of(&item.binding).ok()?))).collect();
+        let settled = &mut self.area_of_mut(place)?.settled;
+        settled.retain(|path, identity| current.get(path) == Some(identity));
+        Ok(items
+            .into_iter()
+            .filter(|item| AreaPath::of(item.entry).is_none_or(|path| !settled.contains_key(&path)))
+            .collect())
+    }
+
+    fn settle(&mut self, place: &Binding, item: &AreaItem) -> Result<()> {
+        let identity = number_of(&item.binding)?;
+        if let Some(path) = AreaPath::of(item.entry) {
+            self.area_of_mut(place)?.settled.insert(path, identity);
+        }
+        Ok(())
+    }
+
+    fn built_as(&self, entry: &Binding) -> Result<Option<GenId>> {
+        Ok(self.generations.get(&number_of(entry)?).and_then(|generation| generation.id))
     }
 
     fn same_entry(&self, entry: &Binding, generation: &Binding) -> Result<bool> {

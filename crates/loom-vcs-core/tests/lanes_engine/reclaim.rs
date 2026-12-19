@@ -99,7 +99,7 @@ fn an_entry_at_the_reclaim_path_is_kept_and_backed_up_and_the_generation_stays_i
 
     let outcomes = reclaim(&mut store.history, &mut store.backend, copy).unwrap();
     assert!(matches!(outcomes[0].reclaimed, Reclaimed::Kept(_)), "{outcomes:?}");
-    assert_eq!(store.retired(copy), [retired.clone()], "the generation is still retired, in its slot");
+    assert_eq!(store.retired(copy), std::slice::from_ref(&retired), "the generation is still retired, in its slot");
     assert_eq!(store.backend.find_retired(&place, &retired).unwrap(), (Here::It, Here::Foreign));
     assert_eq!(store.read_generation(&old, "a.txt").as_deref(), Some("1"));
     let trees = store.history.trees();

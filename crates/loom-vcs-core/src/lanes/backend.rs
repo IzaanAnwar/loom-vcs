@@ -57,11 +57,28 @@ pub trait CopyBackend {
     /// Reads a generation's untracked ignored files that are not declared caches into a tree of their own, so nothing
     /// written into a generation is lost when it is unlinked. `None` when it has none.
     fn archive_ignored(&mut self, trees: &mut dyn Trees, generation: &Gen) -> Result<Option<TreeId>>;
+    /// The copy's generations written since their last recorded capture, each with its write epoch, read before any
+    /// capture so a write during the reads leaves a later epoch. An operation captures only these retired generations.
+    /// A backend that cannot tell lists every generation it holds. Directory generations map the epoch to file system
+    /// events or modification times.
+    fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>>;
+    /// Records that a saved capture holds the generation's writes up to `epoch`. Called only after the save, so a
+    /// process that stops before it leaves the generation listed, and its next capture saves nothing twice.
+    fn captured(&mut self, generation: &Gen, epoch: Epoch) -> Result<()>;
     /// Removes a retired generation's declared caches, skipping any path `tracked` holds.
     fn free_caches(&mut self, trees: &dyn Trees, generation: &Gen, tracked: &TreeId) -> Result<()>;
 
     /// Every entry of the copy's area, with what the build log says of each slot.
     fn area(&mut self, place: &Binding) -> Result<Vec<AreaItem>>;
+    /// The entries of the copy's area that are new or replaced since `settle` recorded them, so a sweep judges only
+    /// what changed. A backend that cannot tell lists every entry. Directory areas map it to file system events, or
+    /// compare each entry's identity with the one recorded.
+    fn unsettled(&mut self, place: &Binding) -> Result<Vec<AreaItem>>;
+    /// Records that a sweep judged `item` as it is now: it is listed again only once something replaces it.
+    fn settle(&mut self, place: &Binding, item: &AreaItem) -> Result<()>;
+    /// The number loom built an area entry under, as the entry records it; `None` when it records none. Only a key to
+    /// look the entry up by: the identity check that follows decides what it is.
+    fn built_as(&self, entry: &Binding) -> Result<Option<GenId>>;
     /// Whether an area entry, as `area` listed it, is the generation `generation`, by identity.
     fn same_entry(&self, entry: &Binding, generation: &Binding) -> Result<bool>;
     /// Reads an entry loom did not make into a tree, so a backup keeps what it holds.
@@ -118,6 +135,10 @@ pub enum HeldBy {
     Mapping,
     Mount,
 }
+
+/// How far writes into a generation have gone: it only grows, and a write gives a later epoch than any read before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Epoch(pub u64);
 
 /// Which files absent from a generation a capture records as deletions: only those loom cannot have removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -81,6 +81,18 @@ impl LaneRoot {
         all.into_iter().map(|(_, v)| codec::decode_retired(&v)).collect()
     }
 
+    /// One retired generation of the copy, by its number: one path through the tries, whatever the copy's count.
+    pub fn retired_generation(
+        &self,
+        nodes: &dyn NodeStore,
+        copy: CopyId,
+        generation: GenId,
+    ) -> Result<Option<Retired>> {
+        let Some(inner) = trie::get(nodes, self.retired, &copy.0.to_be_bytes())? else { return Ok(None) };
+        let found = trie::get(nodes, Some(node_id_of(&inner)?), &generation.0.to_be_bytes())?;
+        found.map(|value| codec::decode_retired(&value)).transpose()
+    }
+
     pub fn put_retired(&mut self, nodes: &mut dyn NodeStore, copy: CopyId, retired: &Retired) -> Result<()> {
         let value = codec::encode_retired(retired)?;
         self.retired = set_nested(nodes, self.retired, copy, &retired.generation.id.0.to_be_bytes(), Some(&value))?;

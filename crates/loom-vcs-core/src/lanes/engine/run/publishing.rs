@@ -17,6 +17,7 @@ impl Run<'_> {
     pub(super) fn save(&mut self) -> Result<Option<Step>> {
         let lane = self.lane()?;
         let live = lane.live.clone().ok_or_else(|| Error::Refused("the copy has no live generation".into()))?;
+        let written = self.backend.written(&lane.place)?;
         let captured = self.backend.capture(self.history.trees_mut(), &live, &live.seen, Capture::Live)?;
         let copy = self.copy;
         transact::save_following(self.history, Some(&lane.change), |c| {
@@ -27,7 +28,7 @@ impl Run<'_> {
             }
             Ok(())
         })?;
-        retired::capture_all(self.history, self.backend, copy)?;
+        retired::capture_written(self.history, self.backend, copy, &written)?;
         if self.kind == PendingKind::Archive {
             return Ok(Some(Step::WritePending));
         }
@@ -147,7 +148,9 @@ impl Run<'_> {
     /// Captures each retired generation once more, so writes that landed in the publish window reach the change. If
     /// any did, one more update publishes them, at most once per operation.
     pub(super) fn window_capture(&mut self) -> Result<Option<Step>> {
-        let carried = retired::capture_all(self.history, self.backend, self.copy)?;
+        let place = self.lane()?.place;
+        let written = self.backend.written(&place)?;
+        let carried = retired::capture_written(self.history, self.backend, self.copy, &written)?;
         if !carried || self.report.chained || self.report.obstruction.is_some() {
             return Ok(self.done());
         }
