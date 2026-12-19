@@ -51,7 +51,20 @@ fn unbuilt<T>() -> Result<T> {
 
 impl History for JjHistory {
     fn head(&self) -> Result<Head> {
-        self.head_of(&self.repo.git_store().head()?)
+        loop {
+            let at = self.repo.git_store().head()?;
+            match self.head_of(&at) {
+                Err(Error::Stale(_)) if self.repo.git_store().head()?.version != at.version => {}
+                head => return head,
+            }
+        }
+    }
+
+    fn sweep_if_due(&mut self) -> Result<()> {
+        if self.publisher.borrow().is_some() {
+            return Err(Error::Bug("a sweep waits for the store lock this history holds".into()));
+        }
+        self.repo.sweep_if_due().map(drop)
     }
 
     fn change_tree(&self, _at: &Head, _change: &ChangeId) -> Result<ChangeTree> {

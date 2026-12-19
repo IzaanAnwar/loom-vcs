@@ -144,6 +144,11 @@ impl History for MemoryHistory {
         self.head().map(|head| Published::Done(Box::new(head)))
     }
 
+    /// Memory keeps every node it was given: nothing to sweep.
+    fn sweep_if_due(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     fn lock_publisher(&mut self) -> Result<Box<dyn PublisherLock>> {
         if self.publisher_locked.replace(true) {
             return Err(Error::Unavailable("the publisher lock is held".into()));

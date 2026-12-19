@@ -32,4 +32,5 @@ pub use self::model::{
 pub use self::op_context::OperationContext;
 pub use self::store::{BackendKind, FsckDepth, FsckReport};
 pub use self::store_git::locks::Holder;
+pub use self::store_git::sweep::SweepReport;
 pub use self::store_git::{FoldReport, KeepPolicy, RecoveryReport};

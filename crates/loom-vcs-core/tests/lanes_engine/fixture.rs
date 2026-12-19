@@ -199,6 +199,10 @@ impl History for JjTestHistory {
         }
     }
 
+    fn sweep_if_due(&mut self) -> loom_vcs_core::Result<()> {
+        self.history.sweep_if_due()
+    }
+
     fn lock_publisher(&mut self) -> loom_vcs_core::Result<Box<dyn PublisherLock>> {
         let lock = self.history.lock_publisher()?;
         self.publisher_locked.set(true);

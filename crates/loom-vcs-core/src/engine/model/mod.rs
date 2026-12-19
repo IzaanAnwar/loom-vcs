@@ -37,6 +37,7 @@ use super::op_context::{self, ContextGuard, OperationContext};
 use super::store::{BackendKind, FsckDepth, FsckReport};
 use super::store_git::head::StoreHead;
 use super::store_git::locks::{Holder, OpenHold, StoreLock};
+use super::store_git::sweep::SweepReport;
 use super::store_git::{self, FoldReport, GitStore, RecoveryReport, durable};
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
@@ -371,6 +372,17 @@ impl Repo {
     /// jj's view of the commit store, for the engine's own tree and commit types.
     pub(in crate::engine) fn jj_store(&self) -> &Arc<jj_lib::store::Store> {
         self.loader.store()
+    }
+
+    /// Removes the record nodes no head names any more, unless another sweep is running. For maintenance and for the
+    /// commands a person or an agent runs, never for a hook.
+    pub fn sweep(&self) -> Result<SweepReport> {
+        self.store.sweep(&|| self.lock_store())
+    }
+
+    /// `sweep`, when more nodes were written since the last one than it left.
+    pub fn sweep_if_due(&self) -> Result<SweepReport> {
+        self.store.sweep_if_due(&|| self.lock_store())
     }
 
     pub(in crate::engine) fn git_store(&self) -> &GitStore {

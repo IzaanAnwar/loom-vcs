@@ -31,6 +31,7 @@ pub(crate) mod object_copy;
 pub(crate) mod op_heads;
 mod op_store;
 pub(crate) mod provenance;
+pub(crate) mod sweep;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

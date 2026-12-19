@@ -101,6 +101,9 @@ pub trait History {
     fn lock_publisher(&mut self) -> Result<Box<dyn PublisherLock>>;
     fn trees(&self) -> &dyn Trees;
     fn trees_mut(&mut self) -> &mut dyn Trees;
+    /// Removes what no head names any more, when enough was written since it last ran. Never from a hook, whose reply
+    /// must not wait on it. Readers that meet what it removed read the new head and start over.
+    fn sweep_if_due(&mut self) -> Result<()>;
     /// Where the lane tries' nodes live.
     fn nodes(&self) -> &dyn NodeStore;
     fn nodes_mut(&mut self) -> &mut dyn NodeStore;

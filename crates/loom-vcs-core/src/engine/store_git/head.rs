@@ -27,15 +27,20 @@ pub(crate) struct StoreHead {
     pub(crate) op: OperationId,
     /// The root of the records: lanes, backups, and the rest that is not history.
     pub(crate) records: Option<NodeId>,
-    /// How many record nodes are live; exact after a sweep, kept up to date by each write's added and dropped nodes.
-    pub(crate) live_nodes: u64,
+    /// How many record nodes were on disk when the last sweep ended.
+    pub(crate) swept_nodes: u64,
     /// How many record nodes were written since the last sweep: once more than are live, a sweep is due.
     pub(crate) written_since_sweep: u64,
 }
 
 impl StoreHead {
     pub(crate) fn first(op: OperationId) -> Self {
-        Self { version: 0, op, records: None, live_nodes: 0, written_since_sweep: 0 }
+        Self { version: 0, op, records: None, swept_nodes: 0, written_since_sweep: 0 }
+    }
+
+    /// Whether more record nodes were written since the last sweep than it left on disk.
+    pub(crate) fn sweep_due(&self) -> bool {
+        self.written_since_sweep > self.swept_nodes
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -51,7 +56,7 @@ impl StoreHead {
             }
             None => out.push(0),
         }
-        out.extend(self.live_nodes.to_be_bytes());
+        out.extend(self.swept_nodes.to_be_bytes());
         out.extend(self.written_since_sweep.to_be_bytes());
         out.extend(crc32fast::hash(&out).to_be_bytes());
         out
@@ -72,9 +77,9 @@ impl StoreHead {
             1 => Some(NodeId(take(&mut r, 32)?.try_into().expect("32 bytes"))),
             _ => return None,
         };
-        let live_nodes = u64_at(take(&mut r, 8)?);
+        let swept_nodes = u64_at(take(&mut r, 8)?);
         let written_since_sweep = u64_at(take(&mut r, 8)?);
-        r.is_empty().then_some(Self { version, op, records, live_nodes, written_since_sweep })
+        r.is_empty().then_some(Self { version, op, records, swept_nodes, written_since_sweep })
     }
 
     /// The current head. A store whose `HEAD` is missing or damaged is refused: only a hand on its files does that.
@@ -121,7 +126,7 @@ mod tests {
             version: 7,
             op: OperationId::from_bytes(&[3; 64]),
             records: Some(NodeId([9; 32])),
-            live_nodes: 12,
+            swept_nodes: 12,
             written_since_sweep: 4,
         }
     }

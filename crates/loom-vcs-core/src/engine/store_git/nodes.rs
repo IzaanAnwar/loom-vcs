@@ -39,6 +39,43 @@ impl DiskNodes {
         self.dir.join("nodes").join(&name[..2]).join(&name[2..])
     }
 
+    /// Every node named on disk.
+    pub(crate) fn named(&self) -> Result<Vec<NodeId>> {
+        let nodes = self.dir.join("nodes");
+        let mut out = vec![];
+        let Ok(shards) = std::fs::read_dir(&nodes) else { return Ok(out) };
+        for shard in shards {
+            let shard = shard.map_err(Error::io(nodes.display()))?;
+            let prefix = shard.file_name().to_string_lossy().into_owned();
+            for node in std::fs::read_dir(shard.path()).map_err(Error::io(shard.path().display()))? {
+                let name = node.map_err(Error::io(shard.path().display()))?.file_name();
+                if let Some(id) = node_id(&format!("{prefix}{}", name.to_string_lossy())) {
+                    out.push(id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Removes a node nothing names. A removal a power cut undoes leaves the same garbage for the next sweep, so it is
+    /// not flushed.
+    pub(crate) fn remove(&self, id: &NodeId) -> Result<()> {
+        match std::fs::remove_file(self.path(id)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io(self.path(id).display())(e)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Removes the private files of placements that never finished. Only under the store lock: no placement runs then.
+    pub(crate) fn clear_incoming(&self) -> Result<()> {
+        let incoming = self.dir.join("incoming");
+        let Ok(entries) = std::fs::read_dir(&incoming) else { return Ok(()) };
+        for entry in entries.flatten() {
+            std::fs::remove_file(entry.path()).map_err(Error::io(entry.path().display()))?;
+        }
+        Ok(())
+    }
+
     /// Forgets the nodes of a write that will not publish.
     pub(crate) fn discard_pending(&mut self) {
         self.pending.clear();
@@ -97,6 +134,18 @@ impl DiskNodes {
     }
 }
 
+/// The node a file is named for, if its name is one.
+fn node_id(hex: &str) -> Option<NodeId> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut id = [0u8; 32];
+    for (at, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(2 * at..2 * at + 2)?, 16).ok()?;
+    }
+    Some(NodeId(id))
+}
+
 impl NodeStore for DiskNodes {
     fn get(&self, id: &NodeId) -> Result<Arc<[u8]>> {
         if let Some(bytes) = self.pending.get(id) {
@@ -104,7 +153,7 @@ impl NodeStore for DiskNodes {
         }
         let path = self.path(id);
         let bytes = std::fs::read(&path).map_err(|e| match e.kind() {
-            ErrorKind::NotFound => Error::NotFound(format!("record node {}", hex(&id.0))),
+            ErrorKind::NotFound => Error::Stale(format!("record node {} is gone", hex(&id.0))),
             _ => Error::io(path.display())(e),
         })?;
         if NodeId::of(&bytes) != *id {

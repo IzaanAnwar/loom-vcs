@@ -6,13 +6,22 @@
 mod common;
 
 use std::process::Command;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use common::{Env, prov};
 use loom_vcs_core::Error;
 use loom_vcs_core::engine::{BackendKind, Holder, JjHistory, Repo, Rev};
 use loom_vcs_core::lanes::history::History as _;
+
+/// Taken by every test here that starts processes. A child started by fork shares the parent's open files, and with
+/// them its locks, until it runs its program; a test that needs a store alone would meet another test's child holding it
+/// open for that moment.
+static SPAWNING: Mutex<()> = Mutex::new(());
+
+fn spawning() -> std::sync::MutexGuard<'static, ()> {
+    SPAWNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn version(history: &JjHistory) -> u64 {
     u64::from_be_bytes(history.head().unwrap().op.as_bytes()[..8].try_into().unwrap())
@@ -22,6 +31,7 @@ fn version(history: &JjHistory) -> u64 {
 /// names nobody when a read meets a write.
 #[test]
 fn racing_writers_lose_no_write_and_the_lock_record_never_names_a_stranger() {
+    let _spawning = spawning();
     let env = Env::new(BackendKind::Git);
     let root = env.store.root().to_path_buf();
     let before = version(&JjHistory::new(env.reopen()));
@@ -55,6 +65,7 @@ fn racing_writers_lose_no_write_and_the_lock_record_never_names_a_stranger() {
 
 #[test]
 fn a_writer_that_waits_for_the_store_lock_is_told_who_holds_it() {
+    let _spawning = spawning();
     let env = Env::new(BackendKind::Git);
     let mut holding = JjHistory::new(env.reopen());
     let held = holding.lock_publisher().unwrap();
@@ -80,6 +91,7 @@ fn a_writer_that_waits_for_the_store_lock_is_told_who_holds_it() {
 /// and runs once nobody has; a record left by a process that died is not a holder.
 #[test]
 fn the_store_alone_is_refused_while_open_elsewhere_naming_who_and_given_once_nobody_has_it() {
+    let _spawning = spawning();
     let env = Env::new(BackendKind::Git);
     let root = env.store.root().to_path_buf();
     std::fs::write(root.join("open.d").join("1.0"), b"").unwrap();

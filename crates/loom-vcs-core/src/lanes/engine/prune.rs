@@ -259,8 +259,19 @@ impl<'a> Pruning<'a> {
         Ok(self.state.report)
     }
 
-    /// Runs one step; `false` once every generation is done.
+    /// Runs one step; `false` once every generation is done. A step that met a record node a sweep removed runs again
+    /// on the new head, as it would after a crash.
     pub fn step(&mut self) -> Result<bool> {
+        loop {
+            let since = self.history.head()?.op;
+            match self.attempt() {
+                Err(Error::Stale(_)) if transact::moved_on(self.history, &since)? => {}
+                done => return done,
+            }
+        }
+    }
+
+    fn attempt(&mut self) -> Result<bool> {
         let mut flight = match self.state.current.take() {
             Some(flight) => flight,
             None => match self.state.queue.pop() {

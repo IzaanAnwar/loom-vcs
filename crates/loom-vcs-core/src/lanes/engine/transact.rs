@@ -5,7 +5,7 @@
 use super::{Backup, Why};
 use crate::lanes::decide::publish::LOST_BEFORE_LOCK;
 use crate::lanes::history::{Carry, ChangeTree, Edit, Head, History, Published};
-use crate::lanes::ids::{ChangeId, CopyId, TreeId};
+use crate::lanes::ids::{ChangeId, CopyId, OpId, TreeId};
 use crate::lanes::lane::Lane;
 use crate::lanes::lane_store::LaneRoot;
 use crate::lanes::trie::NodeStore;
@@ -84,7 +84,8 @@ pub(super) fn save<T>(history: &mut dyn History, edit: impl FnMut(&mut Change) -
     save_following(history, None, edit)
 }
 
-/// `save`, with `change` resolved at each head the edit runs on, for edits that carry captures into it.
+/// `save`, with `change` resolved at each head the edit runs on, for edits that carry captures into it. A build that
+/// met a record node a sweep removed counts as a lost compare.
 pub(super) fn save_following<T>(
     history: &mut dyn History,
     change: Option<&ChangeId>,
@@ -94,30 +95,52 @@ pub(super) fn save_following<T>(
     let mut lock = None;
     loop {
         let head = history.head()?;
-        let followed = match change {
-            Some(change) => Some((change.clone(), history.change_tree(&head, change)?)),
-            None => None,
-        };
-        let mut lanes = head.lanes;
-        let nodes = history.nodes_mut();
-        let mut change = Change { lanes: &mut lanes, nodes, carries: vec![], backups: vec![], followed };
-        let value = edit(&mut change)?;
-        let Change { carries, backups, .. } = change;
-        if lanes == head.lanes && carries.is_empty() && backups.is_empty() {
-            return Ok((value, head));
-        }
-        let backups = backups.into_iter().map(|backup| backup.tree).collect();
-        match history.publish(&head, Edit { lanes, carries, backups })? {
-            Published::Done(head) => return Ok((value, *head)),
-            Published::Moved if lock.is_some() => {
-                return Err(Error::Unavailable("the head moved while the publisher lock was held".into()));
-            }
-            Published::Moved => {
-                lost += 1;
-                if lost == LOST_BEFORE_LOCK {
-                    lock = Some(history.lock_publisher()?);
+        match build(history, &head, change, &mut edit) {
+            Err(Error::Stale(_)) if moved_on(history, &head.op)? => {}
+            built => {
+                let (value, built) = built?;
+                let Some(built) = built else { return Ok((value, head)) };
+                match history.publish(&head, built)? {
+                    Published::Done(head) => return Ok((value, *head)),
+                    Published::Moved if lock.is_some() => {
+                        return Err(Error::Unavailable("the head moved while the publisher lock was held".into()));
+                    }
+                    Published::Moved => {}
                 }
             }
         }
+        lost += 1;
+        if lost == LOST_BEFORE_LOCK {
+            lock = Some(history.lock_publisher()?);
+        }
     }
+}
+
+/// Runs `edit` on `head`: what it returned and the edit to publish, `None` when it changed nothing.
+fn build<T>(
+    history: &mut dyn History,
+    head: &Head,
+    change: Option<&ChangeId>,
+    edit: &mut impl FnMut(&mut Change) -> Result<T>,
+) -> Result<(T, Option<Edit>)> {
+    let followed = match change {
+        Some(change) => Some((change.clone(), history.change_tree(head, change)?)),
+        None => None,
+    };
+    let mut lanes = head.lanes;
+    let nodes = history.nodes_mut();
+    let mut change = Change { lanes: &mut lanes, nodes, carries: vec![], backups: vec![], followed };
+    let value = edit(&mut change)?;
+    let Change { carries, backups, .. } = change;
+    if lanes == head.lanes && carries.is_empty() && backups.is_empty() {
+        return Ok((value, None));
+    }
+    let backups = backups.into_iter().map(|backup| backup.tree).collect();
+    Ok((value, Some(Edit { lanes, carries, backups })))
+}
+
+/// Whether the head moved on from `since`. A sweep removes only record nodes the current head does not name, so a read
+/// that met a missing node runs again when the head moved, and met damage when it did not.
+pub(super) fn moved_on(history: &dyn History, since: &OpId) -> Result<bool> {
+    Ok(history.head()?.op != *since)
 }

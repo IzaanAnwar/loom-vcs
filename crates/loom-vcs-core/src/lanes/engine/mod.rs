@@ -104,7 +104,8 @@ pub enum Op {
     Archive,
 }
 
-/// Lane operations over one history and one backend.
+/// Lane operations over one history and one backend. `create`, `update` and `archive` first run a sweep of the
+/// history when one is due, since a person or an agent asked for them; a hook's save never does.
 pub struct Lanes<'a> {
     history: &'a mut dyn History,
     backend: &'a mut dyn CopyBackend,
@@ -117,6 +118,7 @@ impl<'a> Lanes<'a> {
 
     /// Makes a copy named `name` that follows `change`. The name is claimed first, so two copies never share one.
     pub fn create(&mut self, name: &str, change: &ChangeId) -> Result<(CopyId, Report)> {
+        self.history.sweep_if_due()?;
         let copy = self.reserve(name, change)?;
         let report = self.start(copy, Op::Create)?.finish()?;
         Ok((copy, report))
@@ -124,11 +126,13 @@ impl<'a> Lanes<'a> {
 
     /// Publishes the change's tree into the copy, after carrying the copy's own edits into the change.
     pub fn update(&mut self, copy: CopyId) -> Result<Report> {
+        self.history.sweep_if_due()?;
         self.start(copy, Op::Update)?.finish()
     }
 
     /// Closes the copy: its edits are carried into the change, the copy leaves its name, and the name is free again.
     pub fn archive(&mut self, copy: CopyId) -> Result<Report> {
+        self.history.sweep_if_due()?;
         self.start(copy, Op::Archive)?.finish()
     }
 
@@ -174,8 +178,13 @@ impl<'a> Lanes<'a> {
 
 /// The copy's lane at the head.
 pub(super) fn lane_at(history: &dyn History, copy: CopyId) -> Result<Lane> {
-    let head = history.head()?;
-    head.lanes.lane(history.nodes(), copy)?.ok_or_else(|| Error::NotFound(format!("copy {copy}")))
+    loop {
+        let head = history.head()?;
+        match head.lanes.lane(history.nodes(), copy) {
+            Err(Error::Stale(_)) if transact::moved_on(history, &head.op)? => {}
+            read => return read?.ok_or_else(|| Error::NotFound(format!("copy {copy}"))),
+        }
+    }
 }
 
 /// The tree a copy should hold: its change's one visible commit.

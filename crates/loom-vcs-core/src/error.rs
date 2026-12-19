@@ -19,6 +19,10 @@ pub enum Error {
     /// What needs the store alone found it open elsewhere; the message names who has it.
     #[error("busy: {0}")]
     Busy(String),
+    /// What a read needed is gone: a later write and a sweep passed the head it read from, or, when the head did not
+    /// move, the store is damaged. A reader reads the head again and starts over.
+    #[error("stale: {0}")]
+    Stale(String),
     /// The store's file system cannot keep its locks, so two writers could both believe they are the only one.
     #[error("store-fs: {0}")]
     StoreFs(String),

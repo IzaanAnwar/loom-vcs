@@ -116,8 +116,19 @@ impl<'a> Run<'a> {
         self.state.at
     }
 
-    /// Runs one step. Returns the report once the operation is over.
+    /// Runs one step. Returns the report once the operation is over. A step that met a record node a sweep removed
+    /// runs again on the new head: every step can run again, as it does after a crash.
     pub fn step(&mut self) -> Result<Option<Report>> {
+        loop {
+            let since = self.history.head()?.op;
+            match self.attempt() {
+                Err(Error::Stale(_)) if transact::moved_on(self.history, &since)? => {}
+                done => return done,
+            }
+        }
+    }
+
+    fn attempt(&mut self) -> Result<Option<Report>> {
         let next = match self.state.at {
             Step::Cleanup => self.cleanup()?,
             Step::Recover | Step::Check => self.observe()?,
