@@ -1,6 +1,9 @@
 //! Reclaiming a copy's retired generations, in the order the reclaim model proved: rename into `reclaim/`, veto on a
 //! seen holder, exclude writers, final capture, proof, the durable `unlinking` mark with the ignored files archived,
 //! unlink while writers are still excluded, remove the entry.
+//!
+//! Status: planned, design under review. Freeing retired generations, and the proofs it rests on, may be replaced by
+//! freeing only when the copy's owner asks. Nothing on disk runs this yet: only the in-memory reference backend does.
 
 use super::transact::{self, Saved};
 use super::{area, lane_at, retired};

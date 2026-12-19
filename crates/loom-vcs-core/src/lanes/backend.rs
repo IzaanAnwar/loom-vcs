@@ -1,6 +1,6 @@
 //! What lane code needs from a backend: building generations privately, the one atomic act that publishes them, seeing
 //! by identity what is where, capturing what writers changed, and reclaiming a retired generation once a proof shows
-//! no process can reach it.
+//! no process can reach it (reclaim: planned, design under review).
 //!
 //! The methods are the protocol's steps, so lane code can put a durable record between any two of them. A backend
 //! never decides: it reports evidence, and lane code decides with the functions in `decide`, the same ones the model

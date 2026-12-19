@@ -11,6 +11,9 @@
 //! - `engine`: create, update, archive, recover and reclaim, as runs of the model's steps.
 //! - `history`, `backend`: what lane code needs from the operation log and from where generations live; `memory`:
 //!   the reference implementation of both.
+//!
+//! Status: only the in-memory reference backend exists; there are no generations on disk yet. Reclaiming retired
+//! generations is planned, design under review.
 
 pub mod backend;
 mod codec;
