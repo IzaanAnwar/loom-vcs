@@ -16,6 +16,12 @@ pub enum Error {
     /// A path that must never run did: the store is untouched, and the cause is in loom-vcs, not the request.
     #[error("bug: {0}")]
     Bug(String),
+    /// What needs the store alone found it open elsewhere; the message names who has it.
+    #[error("busy: {0}")]
+    Busy(String),
+    /// The store's file system cannot keep its locks, so two writers could both believe they are the only one.
+    #[error("store-fs: {0}")]
+    StoreFs(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

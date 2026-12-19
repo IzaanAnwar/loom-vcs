@@ -36,6 +36,7 @@ pub use self::signing::{SignCallback, SignFn};
 use super::op_context::{self, ContextGuard, OperationContext};
 use super::store::{BackendKind, FsckDepth, FsckReport};
 use super::store_git::head::StoreHead;
+use super::store_git::locks::{Holder, OpenHold, StoreLock};
 use super::store_git::{self, FoldReport, GitStore, RecoveryReport, durable};
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
@@ -123,6 +124,10 @@ pub enum Rev<'a> {
 /// One repository's history on this device: a store plus the model operations on it.
 pub struct Repo {
     root: PathBuf,
+    /// The store held open for as long as this handle lives.
+    _open: OpenHold,
+    /// Told who holds the store lock when a write has to wait for it.
+    waiting: Option<Arc<WaitFn>>,
     settings: UserSettings,
     store: GitStore,
     loader: RepoLoader,
@@ -130,6 +135,9 @@ pub struct Repo {
     signs: bool,
     network: Network,
 }
+
+/// What a writer is told when it has to wait for the store lock: who holds it, when its record could be read.
+pub type WaitFn = dyn Fn(Option<&Holder>) + Send + Sync;
 
 /// The right to publish an operation, held by one process at a time from reading the newest one to publishing: what is
 /// built on an operation that is no longer the newest would undo, for the files of a working copy, what came after it.
@@ -140,7 +148,7 @@ pub(in crate::engine) struct Writer<'a> {
     /// The store's head when the lock was taken, which every transaction of this writer starts from.
     base: StoreHead,
     pub(in crate::engine) head: Arc<ReadonlyRepo>,
-    _lock: FileLock,
+    lock: StoreLock,
     /// Every commit written meanwhile records this provenance, also those jj restacks on its own.
     _context: ContextGuard,
 }
@@ -171,7 +179,7 @@ impl Writer<'_> {
         }
         kill_point("tx.publish.before");
         let repo = operation.leave_unpublished();
-        if self.repo.store.publish(self.base.version, Some(repo.op_id()), None)?.is_none() {
+        if self.repo.store.publish(&self.lock, self.base.version, Some(repo.op_id()), None)?.is_none() {
             return Err(Error::Bug("the head moved under the store lock".into()));
         }
         kill_point("tx.publish.after");
@@ -263,6 +271,18 @@ impl Repo {
     /// Opens an existing store. A copy of a store's directory replaces the original: both are the same writer to a
     /// remote, so either may drop what the other pushed.
     pub fn open(root: &Path, opts: &StoreOptions) -> Result<Self> {
+        store_git::check_layout(root)?;
+        Self::open_held(root, opts, OpenHold::shared(root)?)
+    }
+
+    /// Opens a store nobody else has open, and keeps it so: refused as busy, naming who has it open, when anyone does.
+    /// For what must see the store still, such as removing what nothing names.
+    pub fn open_alone(root: &Path, opts: &StoreOptions) -> Result<Self> {
+        store_git::check_layout(root)?;
+        Self::open_held(root, opts, OpenHold::alone(root)?)
+    }
+
+    fn open_held(root: &Path, opts: &StoreOptions, open: OpenHold) -> Result<Self> {
         let settings = settings::user_settings(opts)?;
         let store = match store_git::recorded_backend(root)?.as_str() {
             "git" => GitStore::open(root, &settings, opts.keep)?,
@@ -291,7 +311,30 @@ impl Repo {
             store.submodule_store(),
         );
         let network = opts.network.clone();
-        Ok(Self { root: root.to_path_buf(), settings, store, loader, signs: opts.signer.is_some(), network })
+        Ok(Self {
+            root: root.to_path_buf(),
+            _open: open,
+            waiting: None,
+            settings,
+            store,
+            loader,
+            signs: opts.signer.is_some(),
+            network,
+        })
+    }
+
+    /// Sets what a write is told when it has to wait for the store lock.
+    pub fn on_wait(&mut self, waiting: Arc<WaitFn>) {
+        self.waiting = Some(waiting);
+    }
+
+    /// Takes the store lock, telling `on_wait`'s callback when it has to wait.
+    pub(in crate::engine) fn lock_store(&self) -> Result<StoreLock> {
+        StoreLock::take(&self.root, &|holder| {
+            if let Some(waiting) = &self.waiting {
+                waiting(holder);
+            }
+        })
     }
 
     pub fn kind(&self) -> BackendKind {
@@ -319,10 +362,10 @@ impl Repo {
 
     /// Takes the right to publish an operation, the only way to do it.
     pub(in crate::engine) fn write<'a>(&'a self, provenance: &'a Provenance) -> Result<Writer<'a>> {
-        let _lock = self.lock("operations")?;
+        let lock = self.lock_store()?;
         let _context = op_context::enter(OperationContext { attributes: provenance.clone() });
         let base = self.store.head()?;
-        Ok(Writer { repo: self, provenance, head: self.load_head(&base)?, base, _lock, _context })
+        Ok(Writer { repo: self, provenance, head: self.load_head(&base)?, base, lock, _context })
     }
 
     /// jj's view of the commit store, for the engine's own tree and commit types.

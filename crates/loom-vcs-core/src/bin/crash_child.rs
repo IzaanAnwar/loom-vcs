@@ -17,10 +17,12 @@
 //!   import <git> <ref> <bm>   import a ref from a git repository as bookmark <bm>
 //!   write <parent> <f> <text> write a file on a commit, as a change of its own
 //!   rebase <change> <commit>  rebase a change (and its descendants) onto a commit
+//!   records <n>               publish n records-only writes, each handing out one more number
 
 use std::path::Path;
 
-use loom_vcs_core::engine::{BackendKind, Identity, Provenance, Repo, Rev, StoreOptions};
+use loom_vcs_core::engine::{BackendKind, Identity, JjHistory, Provenance, Repo, Rev, StoreOptions};
+use loom_vcs_core::lanes::history::{Edit, History as _, Published};
 use loom_vcs_core::network::Network;
 
 fn main() {
@@ -45,6 +47,21 @@ fn main() {
         return;
     }
     let store = Repo::open(Path::new(store), &opts).expect("opening the store");
+    if let ("records", [n]) = (action.as_str(), rest) {
+        let mut history = JjHistory::new(store);
+        for _ in 0..n.parse::<u32>().expect("a count") {
+            loop {
+                let head = history.head().expect("reading the head");
+                let mut lanes = head.lanes;
+                lanes.allocate();
+                let edit = Edit { lanes, carries: vec![], backups: vec![] };
+                if let Published::Done(_) = history.publish(&head, edit).expect("publishing") {
+                    break;
+                }
+            }
+        }
+        return;
+    }
     let prov: Provenance = [("loom-vcs.via".to_string(), "crash-child".to_string())].into();
     let wc_path = Path::new(wc_path);
     let result = match (action.as_str(), rest) {

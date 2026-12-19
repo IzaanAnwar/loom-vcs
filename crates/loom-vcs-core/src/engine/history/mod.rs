@@ -3,11 +3,15 @@
 mod markers;
 mod trees;
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use jj_lib::object_id::ObjectId as _;
 
 use self::trees::JjTrees;
 use super::model::Repo;
 use super::store_git::head::StoreHead;
+use super::store_git::locks::StoreLock;
 use super::store_git::nodes::DiskNodes;
 use crate::lanes::history::{ChangeTree, Edit, Head, History, Published, PublisherLock, Trees};
 use crate::lanes::ids::{ChangeId, OpId};
@@ -20,13 +24,15 @@ pub struct JjHistory {
     repo: Repo,
     trees: JjTrees,
     nodes: DiskNodes,
+    /// The store lock while a `PublisherLock` from this history holds it.
+    publisher: Rc<RefCell<Option<StoreLock>>>,
 }
 
 impl JjHistory {
     pub fn new(repo: Repo) -> Self {
         let trees = JjTrees::new(repo.jj_store().clone());
         let nodes = DiskNodes::new(repo.root());
-        Self { repo, trees, nodes }
+        Self { repo, trees, nodes, publisher: Rc::default() }
     }
 
     fn head_of(&self, head: &StoreHead) -> Result<Head> {
@@ -57,7 +63,15 @@ impl History for JjHistory {
             return unbuilt();
         }
         let root = Records { lanes: edit.lanes }.write(&mut self.nodes)?;
-        let published = self.repo.git_store().publish(version_of(base)?, None, Some((&mut self.nodes, Some(root))))?;
+        let held = self.publisher.borrow();
+        let taken = match held.as_ref() {
+            Some(_) => None,
+            None => Some(self.repo.lock_store()?),
+        };
+        let lock = held.as_ref().or(taken.as_ref()).expect("one of the two holds the lock");
+        let records = Some((&mut self.nodes, Some(root)));
+        let published = self.repo.git_store().publish(lock, version_of(base)?, None, records)?;
+        drop((taken, held));
         match published {
             Some(head) => Ok(Published::Done(Box::new(self.head_of(&head)?))),
             None => {
@@ -68,7 +82,11 @@ impl History for JjHistory {
     }
 
     fn lock_publisher(&mut self) -> Result<Box<dyn PublisherLock>> {
-        unbuilt()
+        if self.publisher.borrow().is_some() {
+            return Err(Error::Bug("the publisher lock is held by this history already".into()));
+        }
+        *self.publisher.borrow_mut() = Some(self.repo.lock_store()?);
+        Ok(Box::new(HeldPublisher(self.publisher.clone())))
     }
 
     fn trees(&self) -> &dyn Trees {
@@ -85,6 +103,17 @@ impl History for JjHistory {
 
     fn nodes_mut(&mut self) -> &mut dyn NodeStore {
         &mut self.nodes
+    }
+}
+
+/// The store lock held across builds, so this history's next publish cannot lose its compare.
+struct HeldPublisher(Rc<RefCell<Option<StoreLock>>>);
+
+impl PublisherLock for HeldPublisher {}
+
+impl Drop for HeldPublisher {
+    fn drop(&mut self) {
+        self.0.borrow_mut().take();
     }
 }
 

@@ -27,8 +27,9 @@ pub use self::bridge::{ALWAYS_PROTECTED, FetchReport, PushReport};
 pub use self::history::JjHistory;
 pub use self::model::{
     ArchiveFile, ChangeInfo, Identity, OpInfo, Provenance, Repo, Rev, SignCallback, SignFn, SnapshotOutcome,
-    StoreOptions, StoreStats,
+    StoreOptions, StoreStats, WaitFn,
 };
 pub use self::op_context::OperationContext;
 pub use self::store::{BackendKind, FsckDepth, FsckReport};
+pub use self::store_git::locks::Holder;
 pub use self::store_git::{FoldReport, KeepPolicy, RecoveryReport};

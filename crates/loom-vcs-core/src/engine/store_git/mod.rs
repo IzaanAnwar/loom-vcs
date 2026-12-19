@@ -4,6 +4,8 @@
 //! <store>/store.toml       store format, backend, object format
 //! <store>/bridge/          bare git repository: every commit, tree and blob; never colocated, never a work tree
 //! <store>/HEAD             the commit point: the current operation and records (`head`)
+//! <store>/lock, open       the store lock and the open lock, with `open.d/`, a record per open (`locks`)
+//! <store>/records/         the records' nodes (`nodes`)
 //! <store>/repo/            jj's stores: backend metadata (store/), operations, index
 //! <store>/provenance.log   who wrote each commit (never stored in the commit itself)
 //! <store>/incoming/<n>/    what one open store wrote and has not published (`incoming`)
@@ -23,6 +25,7 @@ pub(crate) mod head;
 pub(crate) mod import_check;
 mod incoming;
 pub(crate) mod keep;
+pub(crate) mod locks;
 pub(crate) mod nodes;
 pub(crate) mod object_copy;
 pub(crate) mod op_heads;
@@ -55,6 +58,7 @@ use self::durable::Durability;
 use self::head::StoreHead;
 use self::incoming::Incoming;
 pub use self::keep::{FoldReport, KeepPolicy};
+use self::locks::StoreLock;
 use self::nodes::DiskNodes;
 use self::op_heads::VcsOpHeadsStore;
 use self::op_store::VcsOpStore;
@@ -323,11 +327,12 @@ impl GitStore {
         StoreHead::read(&self.root)
     }
 
-    /// The publisher's last step, under the store lock: when `HEAD` is still at `base_version`, makes everything the
+    /// The publisher's last step, under the store lock (`_lock`): when `HEAD` is still at `base_version`, makes everything the
     /// write put down durable, then current the head naming `op` (a content write; a records-only write keeps the
     /// operation) and, when given, the records at a new root. `None` when another write came first, naming nothing.
     pub(crate) fn publish(
         &self,
+        _lock: &StoreLock,
         base_version: u64,
         op: Option<&OperationId>,
         records: Option<(&mut DiskNodes, Root)>,
