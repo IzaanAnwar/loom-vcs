@@ -216,8 +216,19 @@ pub enum Outcome {
     Partial {
         lasting: bool,
     },
-    Kept,
+    Kept(Kept),
     Missing,
+}
+
+/// Why a run kept the generation, as the engine's report names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kept {
+    Held,
+    /// It was not in its slot when the run moved it.
+    Moved,
+    /// Something else was in its slot.
+    IdentityMismatch,
+    CapturedMeanwhile,
 }
 
 /// Cases the checker must reach.
@@ -308,6 +319,9 @@ pub struct State {
     kills_left: u8,
     writes: u8,
     last: Option<Outcome>,
+    /// What the last run that ended left, by name (`None` for the root) and why. Kept in the replay mode only, where
+    /// the engine's report is compared with it, so the full checks do not tell states apart by it.
+    last_left: BTreeSet<(Option<Name>, LeftKind)>,
     removed_by_loom: BTreeSet<Name>,
     /// Something foreign the running run moved into the prune area and has not yet moved back or left there.
     misplaced: Option<Obj>,
@@ -391,6 +405,7 @@ impl PruneModel {
             kills_left,
             writes: 0,
             last: None,
+            last_left: BTreeSet::new(),
             removed_by_loom: BTreeSet::new(),
             misplaced: None,
             stranded: BTreeMap::new(),

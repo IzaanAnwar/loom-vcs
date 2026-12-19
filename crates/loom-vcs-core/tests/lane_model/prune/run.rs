@@ -9,7 +9,8 @@ use loom_vcs_core::lanes::engine::PruneStep;
 
 use super::fs::{Bytes, Kind, Name, Obj};
 use super::{
-    CaptureSet, Class, FRESH, Outcome, PRUNE, PruneModel, ROOT, SLOT, SLOTS, Saved, Seen, State, Weakening, class,
+    CaptureSet, Class, FRESH, Kept, LeftKind, Outcome, PRUNE, PruneModel, ROOT, SLOT, SLOTS, Saved, Seen, State,
+    Weakening, class,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -29,6 +30,8 @@ pub struct Run {
     stack: Vec<Frame>,
     /// Whether the delete walk left anything, and whether every reason lasts until a person acts.
     left: Option<bool>,
+    /// What the walk left, by name (`None` for the root) and why, for the report.
+    left_by: BTreeSet<(Option<Name>, LeftKind)>,
 }
 
 /// A directory the walk is in: the names its full listing read that are still to be handled, and where it is named.
@@ -136,6 +139,7 @@ impl Run {
             met: BTreeSet::new(),
             stack: vec![],
             left: None,
+            left_by: BTreeSet::new(),
         }
     }
 }
@@ -167,10 +171,13 @@ fn lasting(left: Left) -> bool {
 impl PruneModel {
     pub(super) fn step(&self, s: &mut State) {
         let mut run = s.run.take().expect("running");
-        let next = self.at(s, &mut run);
-        if let Some(step) = next {
-            run.step = step;
-            s.run = Some(run);
+        match self.at(s, &mut run) {
+            Some(step) => {
+                run.step = step;
+                s.run = Some(run);
+            }
+            None if self.replay => s.last_left = run.left_by,
+            None => {}
         }
     }
 
@@ -183,7 +190,7 @@ impl PruneModel {
                 let name = FRESH + s.runs;
                 let moved = s.fs.at(SLOTS, SLOT);
                 if !s.fs.rename_exclusive((SLOTS, SLOT), (PRUNE, name)) {
-                    return end(s, Outcome::Kept);
+                    return end(s, Outcome::Kept(Kept::Moved));
                 }
                 if moved != Some(ROOT) {
                     s.misplaced = moved;
@@ -207,7 +214,7 @@ impl PruneModel {
                 if s.fs.at(SLOTS, SLOT).is_some() {
                     strand(s, false);
                 }
-                end(s, Outcome::Kept)
+                end(s, Outcome::Kept(Kept::IdentityMismatch))
             }
             Step::FenceSlots => {
                 s.fs.fsync(SLOTS);
@@ -260,7 +267,7 @@ impl PruneModel {
             Step::CommitRemoving => {
                 if s.last_capture != run.since && weak != Weakening::NoCommitCheck {
                     s.seen.insert(Seen::CapturedMeanwhile);
-                    return end(s, Outcome::Kept);
+                    return end(s, Outcome::Kept(Kept::CapturedMeanwhile));
                 }
                 commit_capture(s, run, weak);
                 Some(Step::List { delete: true })
@@ -268,9 +275,9 @@ impl PruneModel {
             Step::DeleteNext => self.delete_next(s, run),
             Step::DeleteOpenDir { dir, name, seen } => {
                 match s.fs.at(dir, name) {
-                    Some(now) if now != seen => leave(s, run, Left::SwappedBeforeOpen),
+                    Some(now) if now != seen => leave(s, run, name, Left::SwappedBeforeOpen),
                     Some(now) if is_mount(s, now) && weak != Weakening::NoContainment => {
-                        leave(s, run, Left::OtherMount)
+                        leave(s, run, name, Left::OtherMount)
                     }
                     Some(now) => run.stack.push(Frame { dir: now, names: s.fs.list(now), parent: Some((dir, name)) }),
                     None => {}
@@ -284,9 +291,9 @@ impl PruneModel {
             Step::Rmdir { dir, name } => {
                 match s.fs.at(dir, name) {
                     Some(now) if !matches!(s.fs.kind(now), Kind::Dir { .. }) => {
-                        leave(s, run, Left::Denied { errno: 20 })
+                        leave(s, run, name, Left::Denied { errno: 20 })
                     }
-                    Some(now) if !s.fs.is_empty_dir(now) => leave(s, run, Left::NotEmpty),
+                    Some(now) if !s.fs.is_empty_dir(now) => leave(s, run, name, Left::NotEmpty),
                     Some(now) => {
                         s.uncontained |= is_mount(s, dir) || is_mount(s, now);
                         s.fs.unlink(dir, name);
@@ -313,6 +320,7 @@ impl PruneModel {
                     }
                     Some(_) => {
                         s.seen.insert(Seen::Left(Left::NotEmpty.into()));
+                        run.left_by.insert((None, Left::NotEmpty.into()));
                         return end(s, Outcome::Partial { lasting: false });
                     }
                     None => {}
@@ -377,7 +385,7 @@ impl PruneModel {
         }
         if matches!(row, Next::Move(_) | Next::Capture(_)) && s.held {
             s.seen.insert(Seen::HeldKept);
-            return end(s, Outcome::Kept);
+            return end(s, Outcome::Kept(Kept::Held));
         }
         match row {
             Next::Move(mode) => {
@@ -485,7 +493,7 @@ impl PruneModel {
         };
         Some(match decision {
             Err(why) => {
-                leave(s, run, why);
+                leave(s, run, name, why);
                 Step::DeleteNext
             }
             Ok(()) if directory => Step::DeleteOpenDir { dir, name, seen: obj },
@@ -514,9 +522,10 @@ fn left_out(s: &mut State, run: &mut Run, key: Obj, name: Name, why: Left) {
     run.capture.insert(key, Saved { captured: Captured::Left(why), bytes: None, name });
 }
 
-fn leave(s: &mut State, run: &mut Run, why: Left) {
+fn leave(s: &mut State, run: &mut Run, name: Name, why: Left) {
     s.seen.insert(Seen::Left(why.into()));
     run.left = Some(run.left.unwrap_or(true) && lasting(why));
+    run.left_by.insert((Some(name), why.into()));
 }
 
 /// Saves the capture and records that removal began. Only a whole capture reads an absent file as deleted.
@@ -566,7 +575,7 @@ fn commit_capture(s: &mut State, run: &mut Run, weakening: Weakening) {
 fn unlink(s: &mut State, run: &mut Run, dir: Obj, name: Name, seen: Obj, ctime: u8) {
     let Some(now) = s.fs.at(dir, name) else { return };
     if matches!(s.fs.kind(now), Kind::Dir { .. }) {
-        leave(s, run, Left::Denied { errno: 1 });
+        leave(s, run, name, Left::Denied { errno: 1 });
         return;
     }
     s.fs.unlink(dir, name);

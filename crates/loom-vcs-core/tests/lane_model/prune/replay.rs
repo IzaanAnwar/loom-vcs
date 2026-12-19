@@ -7,12 +7,14 @@
 //! place, the same files in it with the same bytes, the same bytes in the change and in the backups of the ignored
 //! file, and a new last capture exactly when the other has one; a run that ends must end the same way.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 
 use loom_vcs_core::lanes::backend::{CopyBackend, HeldBy};
 use loom_vcs_core::lanes::decide::area::AreaEntry;
-use loom_vcs_core::lanes::engine::{Disposition, PausedPrune, PruneOptions, PruneStep, Pruning, prune};
+use loom_vcs_core::lanes::engine::{
+    Disposition, Kept as EngineKept, PausedPrune, PruneOptions, PruneStep, Pruning, prune,
+};
 use loom_vcs_core::lanes::history::History;
 use loom_vcs_core::lanes::ids::{CopyId, GenId, TreeId};
 use loom_vcs_core::lanes::lane::Binding;
@@ -20,8 +22,8 @@ use loom_vcs_core::lanes::memory::{Act, During};
 
 use super::fs::{Bytes, Kind, Name};
 use super::{
-    Action, Meet, NAME_A, NAME_C, NAME_D, NAME_I, NAME_K, NAME_P, Outcome, PRUNE, ROOT, SLOT, SLOTS, Scenario, Spot,
-    State,
+    Action, Kept, LeftKind, Meet, NAME_A, NAME_C, NAME_D, NAME_I, NAME_K, NAME_P, Outcome, PRUNE, ROOT, SLOT, SLOTS,
+    Scenario, Spot, State,
 };
 use crate::divergence::{Divergence, agree};
 use crate::fixture::Store;
@@ -168,7 +170,7 @@ impl Replay {
             }
             (None, Some(report)) => {
                 let outcome = after.last.expect("a run that ended reports");
-                self.agree("outcome", kind(outcome), disposition_kind(&report.disposition))
+                self.agree("outcome", model_ended(outcome, &after.last_left), engine_ended(&report.disposition))
             }
             (target, _) => self.agree("step", target, now),
         }
@@ -340,20 +342,52 @@ fn model_files(s: &State) -> BTreeMap<&'static str, String> {
     top.chain([at("d/c", c)]).flatten().collect()
 }
 
-fn kind(outcome: Outcome) -> &'static str {
+/// How a run ended, as both sides report it: why it kept the generation, and what it left, by path and why.
+#[derive(Debug, PartialEq)]
+enum Ended {
+    Freed,
+    Partial(BTreeSet<(String, LeftKind)>),
+    Kept(&'static str),
+    Missing,
+}
+
+/// The model's report. The memory backend keeps no directories, so a directory the walk could not remove, such as `d`
+/// while `d/c` is left, has no counterpart there; `None` is the root.
+fn model_ended(outcome: Outcome, left: &BTreeSet<(Option<Name>, LeftKind)>) -> Ended {
     match outcome {
-        Outcome::Freed => "freed",
-        Outcome::Partial { .. } => "partial",
-        Outcome::Kept => "kept",
-        Outcome::Missing => "missing",
+        Outcome::Freed => Ended::Freed,
+        Outcome::Partial { .. } => Ended::Partial(
+            left.iter()
+                .filter(|(name, _)| *name != Some(NAME_D))
+                .map(|(name, why)| (name.map_or("", path_of).to_string(), *why))
+                .collect(),
+        ),
+        Outcome::Kept(why) => Ended::Kept(match why {
+            Kept::Held => "held",
+            Kept::Moved => "moved",
+            Kept::IdentityMismatch => "identity mismatch",
+            Kept::CapturedMeanwhile => "captured meanwhile",
+        }),
+        Outcome::Missing => Ended::Missing,
     }
 }
 
-fn disposition_kind(disposition: &Disposition) -> &'static str {
+fn engine_ended(disposition: &Disposition) -> Ended {
     match disposition {
-        Disposition::Freed => "freed",
-        Disposition::Partial { .. } => "partial",
-        Disposition::Kept(_) => "kept",
-        Disposition::Missing { .. } => "missing",
+        Disposition::Freed => Ended::Freed,
+        Disposition::Partial { left } => {
+            Ended::Partial(left.iter().map(|(path, why)| (path.clone(), LeftKind::from(*why))).collect())
+        }
+        Disposition::Kept(why) => Ended::Kept(match why {
+            EngineKept::HeldBy => "held",
+            EngineKept::Moved => "moved",
+            EngineKept::IdentityMismatch { .. } => "identity mismatch",
+            EngineKept::CapturedMeanwhile => "captured meanwhile",
+            EngineKept::RenameUnsupported => "rename unsupported",
+            EngineKept::RenameDenied { .. } => "rename denied",
+            EngineKept::ChangeDivergent => "change divergent",
+            EngineKept::Pending => "pending",
+        }),
+        Disposition::Missing { .. } => Ended::Missing,
     }
 }
