@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use loom_vcs_core::lanes::decide::prune::{
     self, Capture, Captured, Left, Location, Met, Next, Read, Stat, State as Recorded,
 };
+use loom_vcs_core::lanes::engine::PruneStep;
 
 use super::fs::{Bytes, Kind, Name, Obj};
 use super::{CaptureSet, FRESH, Outcome, PRUNE, PruneModel, ROOT, SLOT, SLOTS, Saved, Seen, State, Weakening};
@@ -60,7 +61,65 @@ enum Step {
     Clear(Outcome),
 }
 
+/// Where the engine over the memory backend meets the model's run: between two of the engine's steps, where another
+/// process acts directly, or inside one, at a hook of the backend, or nowhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Meet {
+    Between {
+        copy_locked: bool,
+    },
+    /// The capture's read is done and the file's stat after it is not yet taken: the backend's read hook.
+    ReadHook(Name),
+    /// The record says `RootRemoving` and the root is not yet removed: the backend's root hook.
+    RootHook,
+    Inside,
+}
+
 impl Run {
+    /// The engine's step this step is part of.
+    pub fn engine_step(&self) -> PruneStep {
+        match self.step {
+            Step::Locate => PruneStep::Look,
+            Step::Move | Step::CheckMove { .. } | Step::MoveBack { .. } => PruneStep::Move,
+            Step::FenceSlots | Step::FencePrune | Step::FenceBeforeClear { slots: true, .. } => PruneStep::Fence,
+            Step::List { delete: false }
+            | Step::CaptureNext
+            | Step::CaptureOpenDir { .. }
+            | Step::OpenFile { .. }
+            | Step::ReadFirst { .. }
+            | Step::ReadSecond { .. }
+            | Step::StatAfter { .. } => PruneStep::Capture,
+            Step::CommitRemoving => PruneStep::Commit,
+            Step::List { delete: true }
+            | Step::DeleteNext
+            | Step::DeleteOpenDir { .. }
+            | Step::Unlink { .. }
+            | Step::Rmdir { .. } => PruneStep::Remove,
+            Step::CommitRootRemoving | Step::CheckRoot | Step::RemoveRoot { .. } => PruneStep::RemoveRoot,
+            // The memory backend's fences do nothing, so the last fence counts as the clear's.
+            Step::FenceBeforeClear { slots: false, .. } | Step::Clear(_) => PruneStep::Clear,
+        }
+    }
+
+    /// The system call the run takes next, for a report.
+    pub fn next_call(&self) -> String {
+        format!("{:?}", self.step)
+    }
+
+    pub fn meet(&self) -> Meet {
+        match self.step {
+            Step::Locate | Step::List { .. } | Step::CommitRemoving | Step::CommitRootRemoving => {
+                Meet::Between { copy_locked: false }
+            }
+            Step::Move | Step::FenceSlots | Step::FencePrune | Step::FenceBeforeClear { .. } | Step::Clear(_) => {
+                Meet::Between { copy_locked: true }
+            }
+            Step::StatAfter { name, .. } => Meet::ReadHook(name),
+            Step::CheckRoot => Meet::RootHook,
+            _ => Meet::Inside,
+        }
+    }
+
     pub fn start() -> Self {
         Self {
             step: Step::Locate,
@@ -348,7 +407,7 @@ impl PruneModel {
             }
             Weakening::NoReadCheck => (opened.identity, Captured::Saved { ctime: after.ctime }),
             Weakening::NoRacyRule => (opened.identity, prune::admit(&read(0))),
-            _ => (opened.identity, prune::admit(&read(1))),
+            _ => (opened.identity, prune::admit(&read(if self.replay { 0 } else { 1 }))),
         }
     }
 
@@ -408,12 +467,13 @@ fn leave(s: &mut State, run: &mut Run, why: Left) {
 
 /// Saves the capture and records that removal began. Only a whole capture reads an absent file as deleted.
 fn commit_capture(s: &mut State, run: &Run) {
+    let mut changed = false;
     if run.mode == Capture::Whole {
         let deleted: Vec<Name> = s.tree.iter().copied().filter(|p| !run.met.contains(p)).collect();
         s.false_deletion |= deleted.iter().any(|p| s.removed_by_loom.contains(p));
         for path in deleted {
             s.tree.remove(&path);
-            s.change.remove(&path);
+            changed |= s.change.remove(&path).is_some();
         }
     }
     let save = s.last_capture + 1;
@@ -422,7 +482,7 @@ fn commit_capture(s: &mut State, run: &Run) {
             if let Some(&(now, by)) = s.change.get(&saved.name) {
                 s.undone |= by > run.since && now != bytes;
             }
-            s.change.insert(saved.name, (bytes, save));
+            changed |= super::world::save_in_change(s, saved.name, bytes, save);
             s.stored.insert((*obj, bytes));
             s.tree.insert(saved.name);
             if saved.name == super::NAME_P {
@@ -430,7 +490,9 @@ fn commit_capture(s: &mut State, run: &Run) {
             }
         }
     }
-    s.last_capture = save;
+    if changed {
+        s.last_capture = save;
+    }
     s.record = Some(Recorded::Removing);
 }
 

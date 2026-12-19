@@ -21,6 +21,7 @@
 //! - examples the checker must find: a freed generation, and each way an entry is left or the residue is reached.
 
 mod fs;
+pub mod replay;
 mod run;
 mod settle;
 mod world;
@@ -31,7 +32,7 @@ use loom_vcs_core::lanes::decide::prune::{Captured, Left, State as Recorded};
 use stateright::{Model, Property};
 
 use self::fs::{Bytes, Fs, Kind, Name, Obj};
-use self::run::Run;
+pub use self::run::{Meet, Run};
 
 /// A case the checker must reach.
 macro_rules! witness {
@@ -123,6 +124,11 @@ pub enum Weakening {
 pub struct PruneModel {
     pub scenario: Scenario,
     pub weakening: Weakening,
+    /// Only what the memory backend can do, where it can do it, so a path can be replayed through the engine: events
+    /// between two of the engine's steps or at one of the backend's hooks, a clock that every write moves on, as the
+    /// backend's stamps do, no granule, a lane capture whole and only where the engine does not hold the copy lock,
+    /// and kills but no power cuts.
+    pub replay: bool,
 }
 
 /// Places a swap exchanges with the file outside.
@@ -252,12 +258,13 @@ const RUNS: u8 = 3;
 impl PruneModel {
     fn bounds(&self) -> (u8, u8, u8, u8) {
         // (events, ticks, cuts, kills)
-        match self.scenario {
+        let (events, ticks, cuts, kills) = match self.scenario {
             Scenario::Names => (2, 1, 0, 0),
             Scenario::Writes => (2, 2, 0, 0),
             Scenario::Cut => (1, 1, 1, 1),
             Scenario::Unreadable => (1, 1, 0, 0),
-        }
+        };
+        if self.replay { (events, 0, 0, kills) } else { (events, ticks, cuts, kills) }
     }
 
     fn initial(&self) -> State {
@@ -312,6 +319,7 @@ impl PruneModel {
     }
 
     fn events(&self, s: &State, actions: &mut Vec<Action>) {
+        let from = actions.len();
         match self.scenario {
             Scenario::Names => {
                 actions.extend([Spot::Slot, Spot::A, Spot::D, Spot::C].map(Action::Swap));
@@ -325,6 +333,11 @@ impl PruneModel {
             }
             Scenario::Cut => actions.extend([Action::Write(NAME_A), Action::Plant, Action::Swap(Spot::A)]),
             Scenario::Unreadable => actions.extend([Action::Write(NAME_C), Action::Plant]),
+        }
+        if self.replay {
+            let meet = s.run.as_ref().map_or(Meet::Between { copy_locked: false }, Run::meet);
+            let events: Vec<Action> = actions.drain(from..).filter(|event| replayable(s, *event, meet)).collect();
+            actions.extend(events);
         }
     }
 }
@@ -352,7 +365,8 @@ impl Model for PruneModel {
         if s.ticks_left > 0 {
             actions.push(Action::Tick);
         }
-        if s.kills_left > 0 && s.run.is_some() {
+        let killable = !self.replay || s.run.as_ref().is_some_and(|run| matches!(run.meet(), Meet::Between { .. }));
+        if s.kills_left > 0 && s.run.is_some() && killable {
             actions.push(Action::Kill);
         }
         if s.cuts_left > 0 {
@@ -389,7 +403,7 @@ impl Model for PruneModel {
             }
             event => {
                 s.events_left -= 1;
-                if !world::act(&mut s, event, self.weakening) {
+                if !world::act(&mut s, event, self) {
                     return None;
                 }
             }
@@ -445,6 +459,24 @@ impl PruneModel {
             Scenario::Cut => vec![witness!("resumed after removal began", Seen::Resumed)],
             Scenario::Unreadable => vec![witness!("unreadable left", Seen::Left(L::Unreadable))],
         }
+    }
+}
+
+/// Whether the memory backend can do `event` where the replayed engine is: between two steps, directly, except a lane
+/// operation while the engine holds the copy lock; at the read hook, a write to the file being read; at the root's
+/// hook, a write or a plant. It names a file by its path and a slot's entry by the slot, so only a swap of the
+/// generation itself out of its slot, and no mount or second name, has a counterpart.
+fn replayable(s: &State, event: Action, meet: Meet) -> bool {
+    match meet {
+        Meet::Between { copy_locked } => match event {
+            Action::LaneCapture => !copy_locked,
+            Action::Swap(Spot::Slot) => s.fs.at(SLOTS, SLOT) == Some(ROOT),
+            Action::Swap(_) | Action::Mount | Action::HardLink => false,
+            _ => true,
+        },
+        Meet::ReadHook(name) => event == Action::Write(name),
+        Meet::RootHook => matches!(event, Action::Write(_) | Action::Plant),
+        Meet::Inside => false,
     }
 }
 

@@ -3,13 +3,16 @@
 
 use super::fs::{Bytes, Kind, Name, Obj};
 use super::{
-    Action, NAME_A, NAME_C, NAME_D, NAME_G, NAME_H, NAME_M, NAME_MF, NAME_P, NAME_X, OUT, PLANT, PLANTED, PRUNE, ROOT,
-    SLOT, SLOTS, Seen, Spot, State, WRITTEN, Weakening,
+    Action, NAME_A, NAME_C, NAME_D, NAME_G, NAME_H, NAME_M, NAME_MF, NAME_P, NAME_X, OUT, PLANT, PLANTED, PRUNE,
+    PruneModel, ROOT, SLOT, SLOTS, Seen, Spot, State, WRITTEN, Weakening,
 };
 use loom_vcs_core::lanes::decide::prune::State as Recorded;
 
 /// Applies one event; false when it can do nothing here, so the checker does not count it.
-pub fn act(s: &mut State, event: Action, weakening: Weakening) -> bool {
+pub fn act(s: &mut State, event: Action, model: &PruneModel) -> bool {
+    if model.replay && matches!(event, Action::Plant | Action::PlantInPrune | Action::Write(_)) {
+        s.clock += 1;
+    }
     match event {
         Action::Swap(spot) => {
             let Some(place) = spot_place(s, spot) else { return false };
@@ -50,7 +53,15 @@ pub fn act(s: &mut State, event: Action, weakening: Weakening) -> bool {
             s.writes += 1;
             true
         }
-        Action::LaneCapture => lane_begin(s, weakening),
+        Action::LaneCapture if model.replay => {
+            if !lane_begin(s, model.weakening) {
+                return false;
+            }
+            lane_step(s, model.weakening);
+            lane_step(s, model.weakening);
+            true
+        }
+        Action::LaneCapture => lane_begin(s, model.weakening),
         Action::Attempt | Action::Step | Action::LaneStep | Action::Kill | Action::Cut { .. } | Action::Tick => {
             unreachable!("not an event")
         }
@@ -109,18 +120,21 @@ pub fn lane_step(s: &mut State, weakening: Weakening) {
                 return;
             }
             let save = s.last_capture + 1;
+            let mut changed = false;
             for (obj, name, bytes) in read {
                 s.stored.insert((obj, bytes));
-                s.change.insert(name, (bytes, save));
+                changed |= save_in_change(s, name, bytes, save);
             }
-            s.last_capture = save;
             if whole {
                 let deleted: Vec<u8> = s.tree.iter().copied().filter(|p| !met.contains(p)).collect();
                 s.false_deletion |= deleted.iter().any(|p| s.removed_by_loom.contains(p));
                 for path in deleted {
                     s.tree.remove(&path);
-                    s.change.remove(&path);
+                    changed |= s.change.remove(&path).is_some();
                 }
+            }
+            if changed {
+                s.last_capture = save;
             }
             s.tree.extend(met);
             if recorded != Recorded::Retired && s.run.is_some() {
@@ -128,6 +142,16 @@ pub fn lane_step(s: &mut State, weakening: Weakening) {
             }
         }
     }
+}
+
+/// Saves `bytes` at `name` in the change as the save numbered `save`; false when the change held them already, so a
+/// capture that read nothing new leaves the record's last capture as it was, as an unchanged tree does.
+pub fn save_in_change(s: &mut State, name: Name, bytes: Bytes, save: u8) -> bool {
+    if s.change.get(&name).is_some_and(|(now, _)| *now == bytes) {
+        return false;
+    }
+    s.change.insert(name, (bytes, save));
+    true
 }
 
 /// Every readable file under the root, on the root's mount.

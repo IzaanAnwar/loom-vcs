@@ -6,6 +6,11 @@
 //! keeping its locks, and a run dropped between two steps is a process stopped there. The copy lock is held only for
 //! the guards, the move and the commits. The prune lock is held for the whole run, so lane operations on the copy go
 //! on during the long reads and removals.
+//!
+//! The prune model (`tests/lane_model/prune`) proves the protocol one system call at a time, and the paths of its
+//! replay mode run again through this engine over the memory backend. Paths that need a power cut, a swapped identity,
+//! a mount, a second name or a racy timestamp are not replayed, since the memory backend cannot make them: the model
+//! proves those, and the directory backend's tests meet them on a real file system.
 
 use super::area::{self, Found};
 use super::transact::{self, Saved};
@@ -240,6 +245,11 @@ impl<'a> Pruning<'a> {
             Some(flight) => Some((flight.retired.generation.id, flight.stage.step())),
             None => self.state.queue.last().map(|retired| (retired.generation.id, PruneStep::Look)),
         }
+    }
+
+    /// What the run did so far: the generations it is done with.
+    pub fn report(&self) -> &PruneReport {
+        &self.state.report
     }
 
     /// Runs the remaining steps and returns what the run did.

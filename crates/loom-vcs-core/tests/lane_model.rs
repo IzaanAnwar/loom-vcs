@@ -16,6 +16,7 @@ mod publish;
 
 use std::collections::BTreeSet;
 
+use loom_vcs_core::lanes::engine::PruneStep;
 use stateright::{Checker, Expectation, HasDiscoveries, Model as _, Path};
 
 use self::progress::ProgressModel;
@@ -196,16 +197,27 @@ const PRUNE_SCENARIOS: [PruneScenario; 4] =
     [PruneScenario::Names, PruneScenario::Writes, PruneScenario::Cut, PruneScenario::Unreadable];
 
 fn prune(scenario: PruneScenario, weakening: PruneWeakening) -> impl Checker<PruneModel> {
-    let model = PruneModel { scenario, weakening };
+    let model = PruneModel { scenario, weakening, replay: false };
     measured(&format!("{model:?}"), || model.checker().threads(2).spawn_bfs().join())
 }
 
-fn prune_until(scenario: PruneScenario, weakening: PruneWeakening, property: &'static str) -> impl Checker<PruneModel> {
-    let model = PruneModel { scenario, weakening };
+fn prune_until(
+    scenario: PruneScenario,
+    weakening: PruneWeakening,
+    replay: bool,
+    property: &'static str,
+) -> impl Checker<PruneModel> {
+    let model = PruneModel { scenario, weakening, replay };
     measured(&format!("{model:?} until {property:?}"), || {
         let until = HasDiscoveries::AnyOf(BTreeSet::from([property]));
         model.checker().finish_when(until).threads(2).spawn_bfs().join()
     })
+}
+
+fn prune_path_to(model: PruneModel, property: &'static str) -> Vec<(prune::State, Option<prune::Action>)> {
+    let found = prune_until(model.scenario, model.weakening, model.replay, property);
+    let path = found.discovery(property).unwrap_or_else(|| panic!("{property:?} not reached in {model:?}"));
+    path.into_vec()
 }
 
 #[test]
@@ -234,7 +246,60 @@ fn each_prune_guard_removed_gives_a_counterexample() {
         (PruneWeakening::NoCommitCheck, Writes, "no capture undone"),
     ];
     for (weakening, scenario, property) in cases {
-        let checker = prune_until(scenario, weakening, property);
+        let checker = prune_until(scenario, weakening, false, property);
         assert!(checker.discovery(property).is_some(), "{weakening:?} in {scenario:?} kept {property:?}");
     }
+}
+
+/// The path to each example the replay mode reaches, run again through the engine's stepped prune over the memory
+/// backend: the model and the engine agree on the record, the generation's place and files, and the change, wherever
+/// they meet.
+#[test]
+fn the_engine_follows_the_prune_model_on_each_example() {
+    use PruneScenario::{Cut, Names, Unreadable, Writes};
+    let cases = [
+        (Names, "freed"),
+        (Names, "moved back"),
+        (Names, "stranded reported"),
+        (Names, "missing"),
+        (Names, "plant saved"),
+        (Writes, "unstable left"),
+        (Writes, "changed after capture left"),
+        (Writes, "lane capture during walk"),
+        (Writes, "captured meanwhile"),
+        (Cut, "resumed after removal began"),
+        (Unreadable, "unreadable left"),
+    ];
+    for (scenario, example) in cases {
+        let model = PruneModel { scenario, weakening: PruneWeakening::None, replay: true };
+        let path = prune_path_to(model, example);
+        if let Err(divergence) = prune::replay::replay(scenario, &path) {
+            panic!("{scenario:?}, {example:?}: {divergence:?}\n{}", prune::replay::describe(&path));
+        }
+    }
+}
+
+/// A counterexample of a removed guard, from the replay mode, does not replay: the engine keeps the guard, so the two
+/// agree up to the step where the guard acts and part there, on what the guard protects.
+#[test]
+fn the_engine_parts_from_a_prune_counterexample_where_the_guard_acts() {
+    use PruneScenario::{Names, Writes};
+    let cases = [
+        (PruneWeakening::NoCommitCheck, Writes, "no capture undone", PruneStep::Commit, "step"),
+        (PruneWeakening::NoReadCheck, Writes, "nothing lost", PruneStep::Commit, "change"),
+        (PruneWeakening::NoCtimeCheck, Writes, "nothing lost", PruneStep::Remove, "files"),
+        (PruneWeakening::NoCaptureSet, Names, "nothing lost", PruneStep::Remove, "step"),
+        (PruneWeakening::NoMoveCheck, Names, "foreign put back", PruneStep::Move, "step"),
+        (PruneWeakening::LaneCaptureIgnoresState, Writes, "no false deletion", PruneStep::Remove, "change"),
+    ];
+    let mut parted_elsewhere = vec![];
+    for (weakening, scenario, property, step, field) in cases {
+        let path = prune_path_to(PruneModel { scenario, weakening, replay: true }, property);
+        let divergence = prune::replay::replay(scenario, &path)
+            .expect_err(&format!("the engine followed {weakening:?} to break {property:?}"));
+        if (divergence.step, divergence.field) != (Some(step), field) {
+            parted_elsewhere.push(format!("{weakening:?}: {divergence:?}\n{}", prune::replay::describe(&path)));
+        }
+    }
+    assert!(parted_elsewhere.is_empty(), "{}", parted_elsewhere.join("\n\n"));
 }
