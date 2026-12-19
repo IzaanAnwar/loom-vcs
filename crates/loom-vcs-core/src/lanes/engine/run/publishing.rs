@@ -205,7 +205,6 @@ impl Run<'_> {
     }
 }
 
-/// A generation leaving the name, or never reaching it, as a retired entry. `slot` is where it now is.
 /// A build that was never published, in its own slot. A prune saves what was written into it to a backup and frees it.
 pub(in crate::lanes::engine) fn abandoned(build: &Gen) -> Retired {
     Retired {
@@ -217,6 +216,7 @@ pub(in crate::lanes::engine) fn abandoned(build: &Gen) -> Retired {
     }
 }
 
+/// A generation leaving the name, or never reaching it, as a retired entry. `slot` is where it now is.
 fn retire(generation: &Gen, slot: GenId, lane: &Lane) -> Retired {
     Retired {
         generation: generation.clone(),

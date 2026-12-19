@@ -1,7 +1,8 @@
 //! Sweeping what changed in a copy's private area before any operation or prune: loom's own unnamed builds are
-//! recorded as abandoned, for a prune to save and free, and anything loom did not make, including whatever holds a path the lane names in place of the named
-//! generation, is captured into a backup, recorded and reported. An entry of the prune area that no record names is
-//! reported on every sweep and never touched. Every path is judged by identity, never by its name alone.
+//! recorded as abandoned, for a prune to save and free, and anything loom did not make, including whatever holds a
+//! path the lane names in place of the named generation, is captured into a backup, recorded and reported. An entry of
+//! the prune area that no record names is reported on every sweep and never touched. Every path is judged by identity,
+//! never by its name alone.
 
 use super::run::abandoned;
 use super::{Backup, Why, lane_at, transact};
