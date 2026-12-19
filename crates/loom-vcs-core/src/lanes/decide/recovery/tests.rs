@@ -39,6 +39,7 @@ fn every_row_of_the_table_is_decided_as_written() {
         (Archive, Foreign, Prior, Recovery::Finish(Some(ForeignAtName))),
         (Archive, Foreign, Absent, Recovery::Refuse(ForeignAtName)),
         (Archive, Prior, Foreign, Recovery::Refuse(ForeignInSlot)),
+        (Create, Next, Foreign, Recovery::Finish(Some(ForeignInSlot))),
         (Create, Foreign, Foreign, Recovery::Refuse(ForeignAtName)),
         (Update, Foreign, Foreign, Recovery::Refuse(ForeignAtName)),
         (Archive, Foreign, Foreign, Recovery::Refuse(ForeignAtName)),
