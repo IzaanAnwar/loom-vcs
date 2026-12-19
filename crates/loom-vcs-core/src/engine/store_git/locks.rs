@@ -1,7 +1,7 @@
 //! The store's locks between processes.
 //!
-//! Every lock file is opened without truncating, locked with `flock` (std's `File::lock`) and never removed: the
-//! kernel releases a lock when its holder dies, so on a file system that honours it a held lock always has a live
+//! Every lock file is opened without truncating, locked and never removed: the kernel releases a lock when its holder
+//! dies, so on a file system that honours it a held lock always has a live
 //! holder, and nothing is ever removed to break one. Each time the store lock is taken, the probe refuses a file system
 //! where that does not hold.
 //!
@@ -28,11 +28,76 @@ fn lock_file(path: &Path) -> Result<File> {
 
 /// Whether `file` was free and is now locked.
 fn try_lock(file: &File, exclusive: bool, path: &Path) -> Result<bool> {
-    let taken = if exclusive { file.try_lock() } else { file.try_lock_shared() };
-    match taken {
+    match os::lock(file, exclusive, false) {
         Ok(()) => Ok(true),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
-        Err(std::fs::TryLockError::Error(e)) => Err(Error::io(path.display())(e)),
+        Err(e) if os::would_block(&e) => Ok(false),
+        Err(e) => Err(Error::io(path.display())(e)),
+    }
+}
+
+/// Locks `file`, waiting while another holds it.
+fn wait_lock(file: &File, exclusive: bool, path: &Path) -> Result<()> {
+    os::lock(file, exclusive, true).map_err(Error::io(path.display()))
+}
+
+/// `flock`: whole-file, and never in the way of a read, so anyone may read a holder's record.
+#[cfg(not(windows))]
+mod os {
+    use std::fs::File;
+
+    pub(super) fn lock(file: &File, exclusive: bool, wait: bool) -> std::io::Result<()> {
+        let taken = match (exclusive, wait) {
+            (true, true) => return file.lock(),
+            (false, true) => return file.lock_shared(),
+            (true, false) => file.try_lock(),
+            (false, false) => file.try_lock_shared(),
+        };
+        taken.map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => std::io::ErrorKind::WouldBlock.into(),
+            std::fs::TryLockError::Error(e) => e,
+        })
+    }
+
+    pub(super) fn would_block(e: &std::io::Error) -> bool {
+        e.kind() == std::io::ErrorKind::WouldBlock
+    }
+}
+
+/// `LockFileEx` locks bytes, and refuses every other handle a read of the bytes it locks, so the lock covers one byte
+/// far past any record: the record stays readable to everyone, as with `flock`.
+#[cfg(windows)]
+mod os {
+    use std::fs::File;
+    use std::os::windows::io::AsRawHandle as _;
+
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    /// The locked byte's offset: past any record, and below the top of the range so it never overflows.
+    const LOCKED_AT: u64 = 1 << 62;
+
+    pub(super) fn lock(file: &File, exclusive: bool, wait: bool) -> std::io::Result<()> {
+        let mut flags = 0;
+        if exclusive {
+            flags |= LOCKFILE_EXCLUSIVE_LOCK;
+        }
+        if !wait {
+            flags |= LOCKFILE_FAIL_IMMEDIATELY;
+        }
+        let mut at = OVERLAPPED::default();
+        at.Anonymous.Anonymous.Offset = LOCKED_AT as u32;
+        at.Anonymous.Anonymous.OffsetHigh = (LOCKED_AT >> 32) as u32;
+        // SAFETY: the handle is the open file's, and `at` lives through the call, which is synchronous on a file not
+        // opened for overlapped I/O. The lock goes when the handle closes.
+        match unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut at) } {
+            0 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn would_block(e: &std::io::Error) -> bool {
+        e.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32)
     }
 }
 
@@ -150,12 +215,12 @@ impl OpenHold {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = root.join(OPEN_FILE);
         let open = lock_file(&path)?;
-        open.lock_shared().map_err(Error::io(path.display()))?;
+        wait_lock(&open, false, &path)?;
         let dir = root.join(OPEN_DIR);
         std::fs::create_dir_all(&dir).map_err(Error::io(dir.display()))?;
         let record = dir.join(format!("{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let file = lock_file(&record)?;
-        file.lock().map_err(Error::io(record.display()))?;
+        wait_lock(&file, true, &record)?;
         Holder::this_process().write_into(&file, &record)?;
         Ok(Self { _open: open, record: Some((record, file)) })
     }
@@ -214,7 +279,7 @@ impl StoreLock {
         let file = lock_file(&path)?;
         if !try_lock(&file, true, &path)? {
             waiting(holder(&path).as_ref());
-            file.lock().map_err(Error::io(path.display()))?;
+            wait_lock(&file, true, &path)?;
         }
         probe(root, &path)?;
         Holder::this_process().write_into(&file, &path)?;
