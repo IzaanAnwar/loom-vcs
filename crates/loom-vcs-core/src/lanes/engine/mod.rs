@@ -63,6 +63,8 @@ pub enum Why {
     Ignored,
     /// A capture whose change has no visible commit.
     ChangeGone,
+    /// A capture whose change no save may rewrite.
+    Immutable,
     /// A capture whose change has several visible commits; it is carried once a person picks one.
     ChangeDivergent,
     /// What was written into a build that was never published.
@@ -93,6 +95,8 @@ pub enum Behind {
     Behind { tree: TreeId },
     /// The change has no visible commit: no update helps, the copy keeps its tree.
     ChangeGone,
+    /// The change is no longer ours to save into: no update helps, the copy keeps its tree.
+    ChangeImmutable,
     /// The change has several visible commits: no update helps until a person picks one.
     ChangeDivergent,
 }
@@ -187,10 +191,11 @@ pub(super) fn lane_at(history: &dyn History, copy: CopyId) -> Result<Lane> {
     }
 }
 
-/// The tree a copy should hold: its change's one visible commit.
+/// The tree a copy should hold: its change's one visible commit, while the change is ours to save into.
 pub(super) fn wanted_tree(state: ChangeTree) -> std::result::Result<TreeId, Obstruction> {
     match state {
         ChangeTree::One(tree) => Ok(tree),
+        ChangeTree::Immutable(_) => Err(Obstruction::ChangeImmutable),
         ChangeTree::Divergent => Err(Obstruction::ChangeDivergent),
         ChangeTree::Gone => Err(Obstruction::ChangeGone),
     }

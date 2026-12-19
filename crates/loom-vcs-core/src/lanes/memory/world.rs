@@ -5,7 +5,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::trees::tree_of;
 use crate::lanes::backend::{Epoch, HeldBy, Holder};
 use crate::lanes::history::{FileBytes, Trees};
 use crate::lanes::ids::{GenId, TreeId};
@@ -260,10 +259,12 @@ pub(super) struct State {
     /// Entries and generations the backend looked at to list an area, what changed in it, or what was written: the
     /// work a sweep costs, counted.
     pub(super) visits: Cell<u64>,
+    /// The tree an entry another process makes starts from: the empty tree of the history loom runs with.
+    pub(super) empty: TreeId,
 }
 
 impl State {
-    pub fn new() -> Self {
+    pub fn new(empty: TreeId) -> Self {
         Self {
             areas: BTreeMap::new(),
             generations: BTreeMap::new(),
@@ -276,6 +277,7 @@ impl State {
             scheduled: vec![],
             dirty: BTreeSet::new(),
             visits: Cell::new(0),
+            empty,
         }
     }
 
@@ -462,7 +464,7 @@ impl State {
     fn foreign_entry_owned(&mut self, files: Vec<(String, FileBytes)>) -> u64 {
         let identity = self.new_identity();
         let files = files.into_iter().map(|(path, bytes)| (path, Some(bytes))).collect();
-        self.generations.insert(identity, Generation::new(tree_of(None), files));
+        self.generations.insert(identity, Generation::new(self.empty.clone(), files));
         identity
     }
 

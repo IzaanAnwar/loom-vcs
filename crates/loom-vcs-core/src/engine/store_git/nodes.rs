@@ -193,7 +193,7 @@ mod tests {
         for _ in 0..next {
             lanes.allocate();
         }
-        Records { lanes }.write(nodes).unwrap()
+        Records { lanes, ..Records::default() }.write(nodes).unwrap()
     }
 
     fn named(dir: &Path) -> usize {

@@ -26,6 +26,14 @@ pub enum Error {
     /// The store's file system cannot keep its locks, so two writers could both believe they are the only one.
     #[error("store-fs: {0}")]
     StoreFs(String),
+    /// The write would make visible again a version of a change of ours that a later one replaced. Nothing was
+    /// published; the old version's content is restored into the change instead.
+    #[error("superseded: {0}")]
+    Superseded(String),
+    /// The write would rewrite a commit that is not ours to rewrite: on trunk, a tag, someone else's branch, or written
+    /// by another store. Nothing was published.
+    #[error("immutable: {0}")]
+    Immutable(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

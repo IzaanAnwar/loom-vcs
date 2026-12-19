@@ -184,6 +184,7 @@ impl<'a> Run<'a> {
                 ChangeTree::One(tree) if tree == live.seen => Behind::Current,
                 ChangeTree::One(tree) => Behind::Behind { tree },
                 ChangeTree::Gone => Behind::ChangeGone,
+                ChangeTree::Immutable(_) => Behind::ChangeImmutable,
                 ChangeTree::Divergent => Behind::ChangeDivergent,
             }),
             _ => None,

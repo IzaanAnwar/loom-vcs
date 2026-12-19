@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use super::trees::tree_of;
 use super::world::{Act, AreaView, During, State};
 use crate::Result;
 use crate::lanes::backend::{
@@ -22,8 +23,15 @@ pub struct MemoryBackend {
 }
 
 impl MemoryBackend {
+    /// A backend over the memory history's trees.
     pub fn new() -> Self {
-        Self { state: Rc::new(RefCell::new(State::new())) }
+        Self { state: Rc::new(RefCell::new(State::new(tree_of(None)))) }
+    }
+
+    /// A backend over the trees of another history: what other processes make in it starts from that history's
+    /// empty tree.
+    pub fn over(trees: &mut dyn Trees) -> Result<Self> {
+        Ok(Self { state: Rc::new(RefCell::new(State::new(trees.empty_tree()?))) })
     }
 
     /// Paths under `prefix` are ignored: carried to new generations, never put in the change's tree.

@@ -364,6 +364,16 @@ impl GitStore {
         Ok(Some(head))
     }
 
+    /// Where the keep refs of the commits written so far end, for `forget_unpublished`.
+    pub(crate) fn refs_mark(&self) -> usize {
+        self.durability.refs_mark()
+    }
+
+    /// Forgets the keep refs of the commits written since `mark`, by a write that was never published.
+    pub(crate) fn forget_unpublished(&self, mark: usize) {
+        self.durability.forget_refs_since(mark)
+    }
+
     /// Fails when anything the commits `tips` reach is missing, as far as no ref vouches for it: a ref is made only
     /// once everything under it is in the store.
     pub(crate) fn check_history(&self, tips: &[CommitId]) -> Result<()> {
@@ -410,14 +420,20 @@ impl GitStore {
         durable::barrier(&self.git_dir)
     }
 
-    /// The commits of the refs under `prefix`, by the rest of their names.
+    /// The commits of the refs under `prefix`, by the rest of their names. Read in process: the publisher reads the
+    /// push records on every content write.
     pub(crate) fn refs(&self, prefix: &str) -> Result<BTreeMap<String, CommitId>> {
-        let out = git_cmd::run(&self.git_dir, ["for-each-ref", "--format=%(objectname) %(refname)", prefix])?;
-        let entry = |line: &str| {
-            let (id, name) = line.split_once(' ')?;
-            Some((name.strip_prefix(prefix)?.to_string(), CommitId::try_from_hex(id)?))
-        };
-        Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(entry).collect())
+        let repo = gix::open_opts(&self.git_dir, gix::open::Options::isolated()).ctx("opening the bridge")?;
+        let refs = repo.references().ctx("reading refs")?;
+        let mut found = BTreeMap::new();
+        for reference in refs.prefixed(prefix).ctx("reading refs")? {
+            let reference = reference.ctx("reading a ref")?;
+            let name = reference.name().as_bstr().to_string();
+            if let (Some(rest), Some(id)) = (name.strip_prefix(prefix), reference.target().try_id()) {
+                found.insert(rest.to_string(), CommitId::from_bytes(id.as_bytes()));
+            }
+        }
+        Ok(found)
     }
 
     /// Whether this store wrote the commit: who wrote it is recorded then, and by nothing else. A rewrite another store

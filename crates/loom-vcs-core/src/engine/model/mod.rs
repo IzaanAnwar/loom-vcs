@@ -2,9 +2,11 @@
 //! Everything outside the engine sees only the types declared here.
 
 mod diff;
+mod invariants;
 mod landing;
 mod nested;
 mod place;
+mod publisher;
 mod revs;
 mod rewrite;
 pub(crate) mod settings;
@@ -16,9 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::StreamExt as _;
-use jj_lib::backend::{ChangeId, CommitId, MillisSinceEpoch, TreeValue};
+use jj_lib::backend::{ChangeId, CommitId, TreeValue};
 use jj_lib::commit::Commit;
-use jj_lib::commit_builder::DetachedCommitBuilder;
 use jj_lib::lock::FileLock;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
@@ -26,18 +27,22 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
 use jj_lib::operation::Operation;
 use jj_lib::ref_name::{GitRefNameBuf, RefName, WorkspaceNameBuf};
-use jj_lib::repo::{MutableRepo, ReadonlyRepo, Repo as _, RepoLoader};
+use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoader};
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::revset::RevsetExpression;
 use jj_lib::rewrite::{CommitRewriter, RewriteRefsOptions};
 use jj_lib::settings::SignBehavior;
 use jj_lib::settings::UserSettings;
 use jj_lib::signing::{Signer, SigningBackend};
-use jj_lib::transaction::{Transaction, UnpublishedOperation};
+use jj_lib::transaction::Transaction;
 
+pub(in crate::engine) use self::invariants::Immutable;
+pub(in crate::engine) use self::publisher::Writer;
+pub(in crate::engine) use self::revs::{only_commit, visible_commits};
+pub(in crate::engine) use self::rewrite::{apply_capture, save_tree, write_backup};
+use self::rewrite::{restack, write_unique};
 pub use self::settings::{Identity, StoreOptions};
 pub use self::signing::{SignCallback, SignFn};
-use super::op_context::{self, ContextGuard, OperationContext};
 use super::store::{BackendKind, FsckDepth, FsckReport};
 use super::store_git::head::StoreHead;
 use super::store_git::locks::{Holder, OpenHold, StoreLock};
@@ -144,100 +149,8 @@ pub struct Repo {
 /// What a writer is told when it has to wait for the store lock: who holds it, when its record could be read.
 pub type WaitFn = dyn Fn(Option<&Holder>) + Send + Sync;
 
-/// The right to publish an operation, held by one process at a time from reading the newest one to publishing: what is
-/// built on an operation that is no longer the newest would undo, for the files of a working copy, what came after it.
-/// Reading files and talking to remotes stays outside.
-pub(in crate::engine) struct Writer<'a> {
-    repo: &'a Repo,
-    provenance: &'a Provenance,
-    /// The store's head when the lock was taken, which every transaction of this writer starts from.
-    base: StoreHead,
-    pub(in crate::engine) head: Arc<ReadonlyRepo>,
-    lock: StoreLock,
-    /// Every commit written meanwhile records this provenance, also those jj restacks on its own.
-    _context: ContextGuard,
-}
-
-impl Writer<'_> {
-    /// Writes and publishes a transaction with its provenance.
-    pub(in crate::engine) fn commit(self, tx: Transaction, description: &str) -> Result<Arc<ReadonlyRepo>> {
-        let operation = self.write_operation(tx, description)?;
-        self.publish(operation)
-    }
-
-    /// Writes a transaction's operation without publishing it: nothing sees it until `publish`.
-    fn write_operation(&self, mut tx: Transaction, description: &str) -> Result<UnpublishedOperation> {
-        for (k, v) in self.provenance {
-            tx.set_attribute(k.clone(), v.clone());
-        }
-        block_on(tx.repo_mut().rebase_descendants()).ctx("rebasing descendants")?;
-        kill_point("tx.write.before");
-        block_on(tx.write(description)).ctx("writing the operation")
-    }
-
-    fn publish(self, operation: UnpublishedOperation) -> Result<Arc<ReadonlyRepo>> {
-        if operation.operation().parent_ids() != [self.base.op.clone()] {
-            return Err(Error::Bug(format!(
-                "a transaction not started from the head ({}) reached the publisher",
-                self.base.op.hex()
-            )));
-        }
-        kill_point("tx.publish.before");
-        let repo = operation.leave_unpublished();
-        if self.repo.store.publish(&self.lock, self.base.version, Some(repo.op_id()), None)?.is_none() {
-            return Err(Error::Bug("the head moved under the store lock".into()));
-        }
-        kill_point("tx.publish.after");
-        let store = &self.repo.store;
-        drop(self);
-        store.after_publish();
-        Ok(repo)
-    }
-}
-
 pub(crate) fn block_on<F: std::future::Future>(f: F) -> F::Output {
     pollster::block_on(f)
-}
-
-/// Restacks the descendants of `roots` (commits this transaction rewrote) onto their new parents, each signed as
-/// `sign` decides from the commit it replaces.
-async fn restack(
-    mut_repo: &mut MutableRepo,
-    roots: Vec<CommitId>,
-    sign: impl Fn(&Commit) -> SignBehavior,
-) -> jj_lib::backend::BackendResult<()> {
-    mut_repo
-        .transform_descendants(roots, async |rewriter| {
-            if rewriter.parents_changed() {
-                let behavior = sign(rewriter.old_commit());
-                rewriter.rebase().await?.set_sign_behavior(behavior).write().await?;
-            }
-            Ok(())
-        })
-        .await
-}
-
-/// Writes a new commit and makes it visible, never reusing an existing commit id. A change rewritten back to an
-/// exact earlier state within the same second (agents revert edits fast) hashes to a commit that already exists,
-/// which jj refuses to record as new; the committer time moves forward a second at a time until the id is new.
-async fn write_unique(
-    mut_repo: &mut MutableRepo,
-    mut builder: DetachedCommitBuilder,
-) -> jj_lib::backend::BackendResult<Commit> {
-    loop {
-        let candidate = builder.write_hidden().await?;
-        let exists = mut_repo
-            .index()
-            .has_id(candidate.id())
-            .await
-            .map_err(|err| jj_lib::backend::BackendError::Other(err.into()))?;
-        if !exists {
-            return builder.attach(mut_repo).write().await;
-        }
-        let mut committer = builder.committer().clone();
-        committer.timestamp.timestamp = MillisSinceEpoch(committer.timestamp.timestamp.0 + 1000);
-        builder.set_committer(committer);
-    }
 }
 
 pub(crate) fn to_hex(id: &CommitId) -> String {
@@ -361,16 +274,13 @@ impl Repo {
     }
 
     fn load_head(&self, head: &StoreHead) -> Result<Arc<ReadonlyRepo>> {
-        let op = block_on(self.loader.load_operation(&head.op)).ctx("loading the head operation")?;
-        block_on(self.loader.load_at(&op)).ctx("loading the store")
+        self.history_at(&head.op)
     }
 
-    /// Takes the right to publish an operation, the only way to do it.
-    pub(in crate::engine) fn write<'a>(&'a self, provenance: &'a Provenance) -> Result<Writer<'a>> {
-        let lock = self.lock_store()?;
-        let _context = op_context::enter(OperationContext { attributes: provenance.clone() });
-        let base = self.store.head()?;
-        Ok(Writer { repo: self, provenance, head: self.load_head(&base)?, base, lock, _context })
+    /// The history at a published operation.
+    pub(in crate::engine) fn history_at(&self, op: &OperationId) -> Result<Arc<ReadonlyRepo>> {
+        let op = block_on(self.loader.load_operation(op)).ctx("loading an operation")?;
+        block_on(self.loader.load_at(&op)).ctx("loading the store")
     }
 
     /// jj's view of the commit store, for the engine's own tree and commit types.
@@ -461,9 +371,7 @@ impl Repo {
             Rev::Change(letters) => {
                 let change = ChangeId::try_from_reverse_hex(letters)
                     .ok_or_else(|| Error::NotFound(format!("change {letters}")))?;
-                let targets = block_on(repo.resolve_change_id(&change)).ctx("looking up a change")?;
-                let visible: Vec<CommitId> =
-                    targets.iter().flat_map(|t| t.visible_with_offsets().map(|(_, id)| id.clone())).collect();
+                let visible = visible_commits(repo, &change)?;
                 match visible.as_slice() {
                     [one] => one.clone(),
                     [] => return Err(Error::NotFound(format!("change {letters}"))),
@@ -518,9 +426,7 @@ impl Repo {
         let repo = self.head()?;
         let change = ChangeId::try_from_reverse_hex(change_letters)
             .ok_or_else(|| Error::NotFound(format!("change {change_letters}")))?;
-        let targets = block_on(repo.resolve_change_id(&change)).ctx("looking up a change")?;
-        let mut ids: Vec<String> =
-            targets.iter().flat_map(|t| t.visible_with_offsets().map(|(_, id)| to_hex(id))).collect();
+        let mut ids: Vec<String> = visible_commits(repo.as_ref(), &change)?.iter().map(to_hex).collect();
         ids.sort();
         Ok(ids)
     }
@@ -1202,6 +1108,7 @@ impl Repo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::op_context::{self, OperationContext};
 
     fn store() -> (tempfile::TempDir, Repo) {
         let dir = tempfile::tempdir().unwrap();
@@ -1307,5 +1214,79 @@ mod tests {
         crate::git_cmd::run(&store.git_dir(), ["update-ref", "-d", &format!("refs/jj/keep/{middle}")]).unwrap();
         let report = store.fsck(FsckDepth::Full).unwrap();
         assert!(report.problems.iter().any(|p| p.contains(&middle)), "{:?}", report.problems);
+    }
+
+    fn files(root: &Path, dirs: &[&str]) -> usize {
+        dirs.iter().map(|dir| std::fs::read_dir(root.join(store_git::REPO_DIR).join(dir)).unwrap().count()).sum()
+    }
+
+    /// Rewrites `commit` with `description` in `tx`, as a describe does.
+    fn describe(tx: &mut Transaction, commit: &Commit, description: &str) -> Commit {
+        let builder = block_on(tx.repo_mut().rewrite_commit(commit)).set_description(description).detach();
+        block_on(write_unique(tx.repo_mut(), builder)).unwrap()
+    }
+
+    /// A write the publisher refuses leaves no trace: no operation, view or index file, and no keep ref for the commits
+    /// it wrote. One of them written again by a later write is kept by that write's ref through git's gc.
+    #[test]
+    fn a_refused_write_leaves_no_file_or_keep_ref_and_its_commit_written_again_outlives_gc() {
+        let (dir, store) = store();
+        let p = prov();
+        let ours = store.write_change(&Rev::Commit(&store.root_commit_id()), &[("o", Some(b"o"))], "o", &p).unwrap();
+        let theirs = loom_vcs_fixtures::git::Repo::init(&dir.path().join("theirs"));
+        theirs.commit(&[("t", "t")], "theirs");
+        let theirs = store.import_git_ref(&theirs.path, "refs/heads/main", "theirs", &p).unwrap();
+        let jj_files = ["op_store/operations", "op_store/views", "index/op_links", "index/segments"];
+        let (written, refs) = (files(store.root(), &jj_files), store.keep_ref_count().unwrap());
+
+        let writer = store.write(&p).unwrap();
+        let mut tx = writer.head.start_transaction();
+        let again = describe(&mut tx, &store.resolve(&writer.head, &Rev::Change(&ours.change_id)).unwrap(), "o2");
+        describe(&mut tx, &store.resolve(&writer.head, &Rev::Change(&theirs.change_id)).unwrap(), "rewritten");
+        assert!(matches!(writer.commit(tx, "refused"), Err(Error::Immutable(_))));
+        assert_eq!(files(store.root(), &jj_files), written, "no operation, view or index file");
+
+        let writer = store.write(&p).unwrap();
+        let mut tx = writer.head.start_transaction();
+        let commit = store.resolve(&writer.head, &Rev::Change(&ours.change_id)).unwrap();
+        assert_eq!(describe(&mut tx, &commit, "o2").id(), again.id(), "the same commit, written again");
+        writer.commit(tx, "describe").unwrap();
+        assert_eq!(store.keep_ref_count().unwrap(), refs + 1, "a ref for the commit written again, none for theirs");
+        crate::git_cmd::run(&store.git_dir(), ["gc", "--prune=now", "--quiet"]).unwrap();
+        assert_eq!(store.show(&Rev::Change(&ours.change_id)).unwrap().description, "o2");
+        assert!(store.fsck(FsckDepth::Full).unwrap().problems.is_empty());
+    }
+
+    /// The check walks only what a write shows and hides: on a restack of a thousand descendants it costs a small part
+    /// of the restack (the plan's bound is a tenth).
+    #[test]
+    fn checking_a_restack_of_a_thousand_descendants_costs_under_a_tenth_of_it() {
+        let (_dir, store) = store();
+        let p = prov();
+        let bottom = store.write_change(&Rev::Commit(&store.root_commit_id()), &[("f", Some(b"0"))], "0", &p).unwrap();
+        {
+            let writer = store.write(&p).unwrap();
+            let mut tx = writer.head.start_transaction();
+            let mut parent = store.resolve(&writer.head, &Rev::Change(&bottom.change_id)).unwrap();
+            for n in 1..=1000 {
+                let tree = parent.tree();
+                let builder =
+                    tx.repo_mut().new_commit(vec![parent.id().clone()], tree).set_description(n.to_string()).detach();
+                parent = block_on(write_unique(tx.repo_mut(), builder)).unwrap();
+            }
+            writer.commit(tx, "a stack").unwrap();
+        }
+        let started = std::time::Instant::now();
+        let writer = store.write(&p).unwrap();
+        let mut tx = writer.head.start_transaction();
+        describe(&mut tx, &store.resolve(&writer.head, &Rev::Change(&bottom.change_id)).unwrap(), "0 again");
+        block_on(tx.repo_mut().rebase_descendants()).unwrap();
+        let checking = std::time::Instant::now();
+        invariants::check(&writer.head, tx.repo(), &store.store).unwrap();
+        let check = checking.elapsed();
+        writer.commit(tx, "restack").unwrap();
+        let restack = started.elapsed() - check;
+        eprintln!("restack of 1000 descendants: {restack:?}; the check: {check:?}");
+        assert!(check * 10 < restack, "the check took {check:?} of a {restack:?} restack");
     }
 }

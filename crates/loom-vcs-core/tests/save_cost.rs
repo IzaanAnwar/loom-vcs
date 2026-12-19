@@ -115,7 +115,7 @@ fn a_save_issues_one_barrier_and_its_costs_are_measured() {
         (0..SAVES).map(|i| child(&root, &["write", &tip, "d2/f2", &format!("hook {i}\n")], None)).collect();
     println!("one-file save on {FILES} files, as a process: {}", percentiles(as_process));
 
-    let mut history = JjHistory::new(env.reopen());
+    let mut history = JjHistory::new(env.reopen(), Default::default());
     let records_only: Vec<Duration> = (0..SAVES)
         .map(|_| {
             let started = Instant::now();

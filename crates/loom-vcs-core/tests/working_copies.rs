@@ -201,9 +201,8 @@ fn an_undone_copy_is_not_taken_for_an_interrupted_one() {
         assert!(err.unwrap_err().to_string().contains("undone"));
     }
     assert_eq!(file(&wc, "typed.txt").as_deref(), Some("unsaved\n"));
-    env.store.restore(&made, &prov("a")).unwrap();
-    env.store.snapshot("w", &wc, &prov("a")).unwrap();
-    assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), "typed.txt").unwrap().unwrap(), b"unsaved\n");
+    let err = env.store.restore(&made, &prov("a")).unwrap_err();
+    assert!(matches!(err, loom_vcs_core::Error::Superseded(_)), "a restore never shows the undone copy again: {err}");
 }
 
 #[test]
@@ -528,15 +527,11 @@ fn a_copy_whose_update_stops_again_and_again_can_always_be_saved_by_the_next_pro
 fn files_an_update_wrote_before_it_was_cut_short_are_never_taken_for_edits() {
     let next: &[(&str, Option<&[u8]>)] = &[("a.txt", Some(b"a2\n")), ("b.txt", None), ("gone.txt", Some(b"back\n"))];
     for point in update_points() {
-        for then in ["moves on", "goes back", "is resolved", "moves on while the next update is cut short too"] {
+        for then in ["moves on", "is resolved", "moves on while the next update is cut short too"] {
             let (env, wc) = behind_by_eight_files();
             let p = prov("a");
             kill(&env, "w", &wc, &["update"], &point);
             match then {
-                "goes back" => {
-                    let rebased = env.store.oplog(1).unwrap().remove(0).id;
-                    env.store.undo(&rebased, &p).unwrap();
-                }
                 "is resolved" => {
                     env.store.resolve_take(&Rev::WorkingCopy("w"), "mine.txt", 0, &p).unwrap();
                 }

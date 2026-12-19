@@ -94,7 +94,8 @@ impl MemoryHistory {
         OpId::new(&(self.ops.len() as u64 - 1).to_be_bytes()).expect("eight bytes")
     }
 
-    /// Applies each carry to its change, or keeps the capture as a backup when the change has no single commit.
+    /// Applies each carry to its change, or keeps the capture as a backup when the change has no single commit. A store
+    /// refuses a carry into an immutable change, so the engine backs such captures up itself.
     fn apply(&mut self, mut changes: Root, carries: Vec<Carry>) -> Result<Root> {
         for carry in carries {
             match changes::get(&self.trees, changes, &carry.change)? {
@@ -103,6 +104,9 @@ impl MemoryHistory {
                     changes = changes::set(&mut self.trees, changes, &carry.change, &ChangeTree::One(merged))?;
                 }
                 ChangeTree::Divergent | ChangeTree::Gone => self.backups.push(carry.captured),
+                ChangeTree::Immutable(_) => {
+                    return Err(Error::Immutable(format!("{:?} is not ours to rewrite", carry.change)));
+                }
             }
         }
         Ok(changes)

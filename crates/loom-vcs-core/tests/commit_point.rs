@@ -34,7 +34,7 @@ fn racing_writers_lose_no_write_and_the_lock_record_never_names_a_stranger() {
     let _spawning = spawning();
     let env = Env::new(BackendKind::Git);
     let root = env.store.root().to_path_buf();
-    let before = version(&JjHistory::new(env.reopen()));
+    let before = version(&JjHistory::new(env.reopen(), Default::default()));
     let (writers, each) = (6, 15);
     let children: Vec<_> = (0..writers)
         .map(|_| {
@@ -59,7 +59,11 @@ fn racing_writers_lose_no_write_and_the_lock_record_never_names_a_stranger() {
     for mut child in children {
         assert!(child.wait().unwrap().success());
     }
-    assert_eq!(version(&JjHistory::new(env.reopen())), before + writers * each, "every write landed once");
+    assert_eq!(
+        version(&JjHistory::new(env.reopen(), Default::default())),
+        before + writers * each,
+        "every write landed once"
+    );
     assert!(whole > 0, "a record was read whole ({torn} reads met a write or no record)");
 }
 
@@ -67,7 +71,7 @@ fn racing_writers_lose_no_write_and_the_lock_record_never_names_a_stranger() {
 fn a_writer_that_waits_for_the_store_lock_is_told_who_holds_it() {
     let _spawning = spawning();
     let env = Env::new(BackendKind::Git);
-    let mut holding = JjHistory::new(env.reopen());
+    let mut holding = JjHistory::new(env.reopen(), Default::default());
     let held = holding.lock_publisher().unwrap();
     let (told, heard) = mpsc::channel();
     let mut waiter = env.reopen();

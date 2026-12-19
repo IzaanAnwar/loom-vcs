@@ -6,7 +6,7 @@ use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 
 use super::*;
-use crate::engine::model::{Identity, StoreOptions};
+use crate::engine::model::{Identity, Rev, SignFn, StoreOptions};
 use crate::engine::store::{BackendKind, FsckDepth};
 use crate::engine::store_git::anchor;
 use crate::engine::store_git::sweep::STEP;
@@ -35,7 +35,7 @@ fn opts() -> StoreOptions {
 fn history() -> (tempfile::TempDir, JjHistory) {
     let dir = tempfile::tempdir().unwrap();
     let repo = Repo::init(&dir.path().join("store"), BackendKind::Git, &opts()).unwrap();
-    (dir, JjHistory::new(repo))
+    (dir, JjHistory::new(repo, Default::default()))
 }
 
 fn count(dir: &std::path::Path) -> usize {
@@ -59,7 +59,7 @@ fn a_records_only_write_adds_no_operation_and_reads_back_from_a_new_handle() {
     assert_ne!(head.op, base.op);
     assert_eq!(count(&operations), ops, "no operation file");
     assert_eq!(history.repo().git_store().head().unwrap().op, op, "the head keeps its operation");
-    let reopened = JjHistory::new(Repo::open(&dir.path().join("store"), &opts()).unwrap());
+    let reopened = JjHistory::new(Repo::open(&dir.path().join("store"), &opts()).unwrap(), Default::default());
     assert_eq!(reopened.head().unwrap(), *head);
 }
 
@@ -67,7 +67,7 @@ fn a_records_only_write_adds_no_operation_and_reads_back_from_a_new_handle() {
 #[test]
 fn a_write_on_a_head_another_write_replaced_is_moved_and_places_nothing() {
     let (dir, mut history) = history();
-    let mut other = JjHistory::new(Repo::open(&dir.path().join("store"), &opts()).unwrap());
+    let mut other = JjHistory::new(Repo::open(&dir.path().join("store"), &opts()).unwrap(), Default::default());
     let base = history.head().unwrap();
     let Published::Done(won) = allocate(&mut other, &base).unwrap() else { panic!("moved") };
     let nodes = history.repo().root().join("records/nodes");
@@ -125,7 +125,7 @@ fn put_lanes(history: &mut JjHistory, count: u64, state: LaneState) -> Head {
 
 /// The states of the lanes a new handle reads at the head, so nothing in memory stands in for the disk.
 fn states(root: &std::path::Path, count: u64) -> Vec<LaneState> {
-    let fresh = JjHistory::new(Repo::open(root, &opts()).unwrap());
+    let fresh = JjHistory::new(Repo::open(root, &opts()).unwrap(), Default::default());
     let head = fresh.head().unwrap();
     (1..=count).map(|copy| head.lanes.lane(fresh.nodes(), CopyId(copy)).unwrap().unwrap().state).collect()
 }
@@ -141,7 +141,7 @@ fn churn(history: &mut JjHistory, writes: usize) {
 
 /// Every node the head names, read through a new handle, so nothing in memory stands in for the disk.
 fn named_nodes_read(root: &std::path::Path) -> usize {
-    let fresh = JjHistory::new(Repo::open(root, &opts()).unwrap());
+    let fresh = JjHistory::new(Repo::open(root, &opts()).unwrap(), Default::default());
     let head = fresh.repo().git_store().head().unwrap();
     let mut seen = HashSet::new();
     records::walk(fresh.nodes(), head.records, &mut seen, &|_| false, &mut |_| Ok(())).unwrap();
@@ -178,7 +178,8 @@ fn a_due_sweep_removes_what_no_head_names_in_bounded_steps_and_counts_what_it_le
 #[test]
 fn a_write_between_sweep_steps_that_names_a_listed_node_again_keeps_it() {
     let (dir, mut history) = history();
-    let other = RefCell::new(JjHistory::new(Repo::open(&dir.path().join("store"), &opts()).unwrap()));
+    let other =
+        RefCell::new(JjHistory::new(Repo::open(&dir.path().join("store"), &opts()).unwrap(), Default::default()));
     put_lanes(&mut history, LANES, LaneState::Reserved);
     put_lanes(&mut history, LANES, LaneState::Active);
     churn(&mut history, 2 * STEP);
@@ -204,7 +205,8 @@ fn a_write_between_sweep_steps_that_names_a_listed_node_again_keeps_it() {
 #[test]
 fn two_sweeps_racing_a_write_run_once_and_every_named_node_stays() {
     let (dir, mut history) = history();
-    let other = RefCell::new(JjHistory::new(Repo::open(&dir.path().join("store"), &opts()).unwrap()));
+    let other =
+        RefCell::new(JjHistory::new(Repo::open(&dir.path().join("store"), &opts()).unwrap(), Default::default()));
     churn(&mut history, STEP);
     let second = Cell::new(None);
     history
@@ -228,7 +230,7 @@ fn two_sweeps_racing_a_write_run_once_and_every_named_node_stays() {
 #[test]
 fn a_write_that_lost_its_compare_rebuilds_after_a_sweep_on_what_is_named_now() {
     let (dir, mut history) = history();
-    let mut other = JjHistory::new(Repo::open(&dir.path().join("store"), &opts()).unwrap());
+    let mut other = JjHistory::new(Repo::open(&dir.path().join("store"), &opts()).unwrap(), Default::default());
     put_lanes(&mut history, LANES, LaneState::Reserved);
     let read = history.head().unwrap();
     put_lanes(&mut other, LANES, LaneState::Active);
@@ -288,7 +290,7 @@ fn a_reader_racing_a_sweep_reads_again_and_a_node_missing_from_the_current_head_
     put_lanes(&mut history, 1, LaneState::Active);
     assert!(history.repo().sweep().unwrap().removed > 0);
     let mut lagging = Lagging { history, passed: RefCell::new(Some(passed.clone())) };
-    let mut backend = MemoryBackend::new();
+    let mut backend = MemoryBackend::over(lagging.history.trees_mut()).unwrap();
     assert_eq!(Lanes::new(&mut lagging, &mut backend).lane(CopyId(1)).unwrap().state, LaneState::Active);
     lagging.passed.replace(Some(passed));
     let change = ChangeId::new(&[1; 16]).unwrap();
@@ -299,7 +301,7 @@ fn a_reader_racing_a_sweep_reads_again_and_a_node_missing_from_the_current_head_
             std::fs::remove_file(node.unwrap().path()).unwrap();
         }
     }
-    let fresh = JjHistory::new(Repo::open(&dir.path().join("store"), &opts()).unwrap());
+    let fresh = JjHistory::new(Repo::open(&dir.path().join("store"), &opts()).unwrap(), Default::default());
     let mut lagging = Lagging { history: fresh, passed: RefCell::new(None) };
     assert!(matches!(Lanes::new(&mut lagging, &mut backend).lane(CopyId(1)), Err(Error::Stale(_))));
 }
@@ -309,7 +311,7 @@ fn a_reader_racing_a_sweep_reads_again_and_a_node_missing_from_the_current_head_
 #[test]
 fn commands_on_copies_run_a_due_sweep_and_a_write_alone_never_does() {
     let (_dir, mut history) = history();
-    let mut backend = MemoryBackend::new();
+    let mut backend = MemoryBackend::over(history.trees_mut()).unwrap();
     let change = ChangeId::new(&[1; 16]).unwrap();
     let commands: [fn(&mut Lanes, &ChangeId) -> Result<()>; 3] = [
         |lanes, _| lanes.update(CopyId(9)).map(drop),
@@ -365,7 +367,7 @@ fn trees_the_records_name_outlive_git_gc_and_a_sweep_through_the_anchor() {
     churn(&mut history, 4);
     history.repo().sweep().unwrap();
     history.repo().anchored(|| collect_garbage(history.repo())).unwrap();
-    let fresh = JjHistory::new(Repo::open(&dir.path().join("store"), &opts()).unwrap());
+    let fresh = JjHistory::new(Repo::open(&dir.path().join("store"), &opts()).unwrap(), Default::default());
     for tree in &trees {
         assert!(fresh.trees().file(tree, "f").unwrap().is_some(), "{tree:?} reads after gc");
     }
@@ -429,4 +431,88 @@ fn a_full_check_finds_a_missing_or_altered_node_and_a_named_tree_that_does_not_r
     std::fs::remove_file(git_dir.join("objects").join(&blob[..2]).join(&blob[2..])).unwrap();
     let problems = check(&history, FsckDepth::Full);
     assert!(problems.iter().any(|p| p.contains("does not read whole")), "a file inside it is gone: {problems:?}");
+}
+
+/// A change made in the store, as a change id lane code follows.
+fn new_change(repo: &Repo, files: &[(&str, Option<&[u8]>)]) -> (ChangeId, String) {
+    let root = repo.root_commit_id();
+    let info =
+        repo.write_change(&crate::engine::model::Rev::Commit(&root), files, "change", &Default::default()).unwrap();
+    let letters = info.change_id.clone();
+    let bytes = jj_lib::backend::ChangeId::try_from_reverse_hex(&letters).unwrap().as_bytes().to_vec();
+    (ChangeId::new(&bytes).unwrap(), letters)
+}
+
+/// A new copy of `change` whose writer wrote `a` as `text`, not saved yet.
+fn copy_writes(
+    history: &mut JjHistory,
+    backend: &mut MemoryBackend,
+    name: &str,
+    change: &ChangeId,
+    text: &str,
+) -> CopyId {
+    let mut lanes = Lanes::new(history, backend);
+    let (copy, _) = lanes.create(name, change).unwrap();
+    let place = lanes.lane(copy).unwrap().place;
+    backend.outside().write_at_name(&place, "a", Some(text.as_bytes())).unwrap();
+    copy
+}
+
+fn update(history: &mut JjHistory, backend: &mut MemoryBackend, copy: CopyId) {
+    let report = Lanes::new(history, backend).update(copy).unwrap();
+    assert_eq!(report.obstruction, None, "{report:?}");
+}
+
+/// A save restacks what is above the change, and every commit it writes records who saved and carries no signature,
+/// even in a store that signs: a save never waits on a signing key.
+#[test]
+fn a_carry_restacks_what_is_above_with_provenance_and_unsigned() {
+    let dir = tempfile::tempdir().unwrap();
+    let signer = SignFn(std::sync::Arc::new(|_: &[u8]| {
+        Ok(b"-----BEGIN SSH SIGNATURE-----\nx\n-----END SSH SIGNATURE-----".to_vec())
+    }));
+    let repo =
+        Repo::init(&dir.path().join("store"), BackendKind::Git, &StoreOptions { signer: Some(signer), ..opts() })
+            .unwrap();
+    let (change, letters) = new_change(&repo, &[("a", Some(b"0"))]);
+    let below = repo.show(&Rev::Change(&letters)).unwrap().commit_id;
+    let above = repo.write_change(&Rev::Commit(&below), &[("b", Some(b"b"))], "above", &Default::default()).unwrap();
+    let saver: Provenance = [("loom-vcs.agent".to_string(), "saver".to_string())].into();
+    let mut history = JjHistory::new(repo, saver);
+    let mut backend = MemoryBackend::over(history.trees_mut()).unwrap();
+    let copy = copy_writes(&mut history, &mut backend, "main", &change, "1");
+    update(&mut history, &mut backend, copy);
+
+    let repo = history.repo();
+    let saved = repo.show(&Rev::Change(&letters)).unwrap();
+    let restacked = repo.show(&Rev::Change(&above.change_id)).unwrap();
+    assert_eq!(restacked.parent_commit_ids, vec![saved.commit_id.clone()], "what is above follows the save");
+    for commit in [&saved.commit_id, &restacked.commit_id] {
+        let provenance = repo.provenance(&Rev::Commit(commit)).unwrap();
+        assert_eq!(provenance.get("loom-vcs.agent").map(String::as_str), Some("saver"), "{commit}");
+        let head = repo.head().unwrap();
+        let read = repo.resolve(&head, &Rev::Commit(commit)).unwrap();
+        assert!(read.store_commit().secure_sig.is_none(), "{commit} is signed");
+    }
+}
+
+/// Two copies of one change that edit one file differently leave the change one commit holding both edits as a
+/// conflict, never two commits and never one edit lost.
+#[test]
+fn two_copies_of_one_change_that_disagree_leave_one_commit_with_a_conflict() {
+    let (_dir, mut history) = history();
+    let (change, letters) = new_change(history.repo(), &[("a", Some(b"base\n"))]);
+    let mut backend = MemoryBackend::over(history.trees_mut()).unwrap();
+    let one = copy_writes(&mut history, &mut backend, "one", &change, "one\n");
+    let two = copy_writes(&mut history, &mut backend, "two", &change, "two\n");
+    update(&mut history, &mut backend, one);
+    update(&mut history, &mut backend, two);
+
+    let repo = history.repo();
+    assert_eq!(repo.change_commits(&letters).unwrap().len(), 1);
+    assert_eq!(repo.show(&Rev::Change(&letters)).unwrap().conflicted_paths, vec!["a"]);
+    let sides = repo.conflict_sides(&Rev::Change(&letters), "a").unwrap();
+    for side in ["one\n", "two\n"] {
+        assert!(sides.contains(&Some(side.as_bytes().to_vec())), "{side:?} is a side: {sides:?}");
+    }
 }

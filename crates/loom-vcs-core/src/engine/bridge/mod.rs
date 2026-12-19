@@ -2,6 +2,8 @@
 
 mod remote;
 
+pub(in crate::engine) use self::remote::others_heads;
+
 pub use self::remote::{ALWAYS_PROTECTED, FetchReport, PushReport};
 
 use std::path::Path;

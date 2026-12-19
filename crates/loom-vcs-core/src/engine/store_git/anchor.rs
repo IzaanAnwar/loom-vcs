@@ -37,8 +37,9 @@ impl GitStore {
     /// The git trees that keep every tree the records at the head name.
     pub(crate) fn named_trees(&self) -> Result<BTreeSet<TreeId>> {
         let nodes = DiskNodes::new(&self.root);
-        let lanes = Records::read(&nodes, self.head()?.records)?.lanes;
-        lanes.trees(&nodes)?.iter().map(git_tree_of).collect()
+        let records = Records::read(&nodes, self.head()?.records)?;
+        let backups = records.backups(&nodes)?.into_iter().map(|(_, tree)| tree);
+        records.lanes.trees(&nodes)?.into_iter().chain(backups).map(|tree| git_tree_of(&tree)).collect()
     }
 
     /// Writes the anchor commit over `trees` and returns its id.
