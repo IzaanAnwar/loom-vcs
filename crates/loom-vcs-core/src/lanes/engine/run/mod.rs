@@ -157,7 +157,7 @@ impl<'a> Run<'a> {
     /// Removes loom's own unpublished builds; keeps, captures and records anything loom did not make.
     fn cleanup(&mut self) -> Result<Option<Step>> {
         let lane = self.lane()?;
-        for entry in area::sweep(self.history, self.backend, &lane)? {
+        for entry in area::sweep(self.history, self.backend, &lane)?.foreign {
             self.report_foreign(entry);
         }
         self.recovering = lane.pending.is_some();

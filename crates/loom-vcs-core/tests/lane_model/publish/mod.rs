@@ -267,17 +267,16 @@ fn is_done(w: &World) -> bool {
     w.process.is_none() && (w.lane.obstruction.is_some() || w.queue.is_empty())
 }
 
-/// Whether a generation of loom's is left in a slot its lane does not name, so no reclaim would ever free it.
+/// Whether a generation of loom's is left in a slot its lane does not name, so no prune would ever free it.
 fn leaks(w: &World) -> bool {
     let named = w.named_at_slots(true);
     w.names.now().into_iter().any(|(place, entry)| match (place, entry) {
         (Place::Slot(n), Entry::Gen(g)) => !named.get(&n).is_some_and(|gens| gens.contains(&g)),
         (Place::Name | Place::Away(_), _) | (_, Entry::Foreign(_)) => false,
-        (_, Entry::Gen(_)) => true,
     })
 }
 
-/// Whether every retired generation is in the slot its entry records, where a reclaim looks for it.
+/// Whether every retired generation is in the slot its entry records, where a prune looks for it.
 fn retired_in_place(w: &World) -> bool {
     w.lane.retired.iter().all(|(g, r)| w.names.at(Place::Slot(r.slot)) == Some(Entry::Gen(*g)))
 }

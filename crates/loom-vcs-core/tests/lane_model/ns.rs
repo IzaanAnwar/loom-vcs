@@ -20,7 +20,6 @@ pub enum Place {
     /// The copy's name.
     Name,
     Slot(Num),
-    Reclaim(Num),
     /// Wherever a foreign process moved something to, one place per move.
     Away(Num),
 }

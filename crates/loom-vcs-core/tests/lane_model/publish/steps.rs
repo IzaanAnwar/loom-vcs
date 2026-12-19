@@ -99,6 +99,7 @@ fn cleanup(w: &mut World, weak: Weakening) -> Option<Step> {
                 w.lane.foreign_found.insert(place);
             }
             Disposition::Keep => {}
+            Disposition::Report => unreachable!("only prune-area entries are reported"),
         }
     }
     Some(if w.lane.pending.is_some() { Step::Recover } else { Step::Ready })

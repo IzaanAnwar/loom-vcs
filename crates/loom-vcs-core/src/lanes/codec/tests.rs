@@ -47,8 +47,7 @@ fn retired_and_foreign_records_read_back_as_written() {
         generation: generation(3),
         slot: GenId(4),
         change: ChangeId::new(&[1; 16]).unwrap(),
-        boot: BootId([8; 16]),
-        unlinking: true,
+        prune: PruneState::RootRemoving,
         last_capture: TreeId::new(&[2; 20]).unwrap(),
     };
     assert_eq!(decode_retired(&encode_retired(&retired).unwrap()).unwrap(), retired);

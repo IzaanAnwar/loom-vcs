@@ -4,10 +4,11 @@
 use super::{Run, Step};
 use crate::lanes::backend::Capture;
 use crate::lanes::decide::Obstruction;
+use crate::lanes::decide::prune::State as PruneState;
 use crate::lanes::decide::publish::{BUILD_ATTEMPTS, LOST_BEFORE_LOCK};
 use crate::lanes::engine::{retired, transact, wanted_tree};
 use crate::lanes::history::ChangeTree;
-use crate::lanes::ids::{BootId, GenId};
+use crate::lanes::ids::GenId;
 use crate::lanes::lane::{Gen, Lane, LaneState, Pending, PendingKind, Retired};
 use crate::{Error, Result};
 
@@ -18,7 +19,7 @@ impl Run<'_> {
         let lane = self.lane()?;
         let live = lane.live.clone().ok_or_else(|| Error::Refused("the copy has no live generation".into()))?;
         let written = self.backend.written(&lane.place)?;
-        let captured = self.backend.capture(self.history.trees_mut(), &live, &live.seen, Capture::Live)?;
+        let captured = self.backend.capture(self.history.trees_mut(), &live, &live.seen, Capture::Whole)?;
         let copy = self.copy;
         transact::save_following(self.history, Some(&lane.change), |c| {
             if c.keep(&live.seen, &captured)?.advances_base() && captured != live.seen {
@@ -119,13 +120,12 @@ impl Run<'_> {
 
     /// Makes the observed publish the lane's state: the new generation is live and the one it replaced retires.
     pub(super) fn finish_publish(&mut self) -> Result<Option<Step>> {
-        let boot = self.backend.boot()?;
         let copy = self.copy;
         let kind = self.save_lane(|c, mut lane| {
             let pending = lane.pending.take().ok_or_else(|| Error::Refused("no publish is pending".into()))?;
             if let Some(prior) = &pending.prior {
                 let slot = pending.slotted().map_or(prior.id, |g| g.id);
-                c.lanes.put_retired(c.nodes, copy, &retire(prior, slot, &lane, boot))?;
+                c.lanes.put_retired(c.nodes, copy, &retire(prior, slot, &lane))?;
             }
             match pending.kind {
                 PendingKind::Create | PendingKind::Update => {
@@ -161,12 +161,11 @@ impl Run<'_> {
 
     /// The publish did not happen: the built generation retires, and the lane keeps its live generation.
     pub(super) fn retire_next(&mut self) -> Result<Option<Step>> {
-        let boot = self.backend.boot()?;
         let copy = self.copy;
         self.save_lane(|c, mut lane| {
             let pending = lane.pending.take().ok_or_else(|| Error::Refused("no publish is pending".into()))?;
             if let Some(next) = &pending.next {
-                c.lanes.put_retired(c.nodes, copy, &retire(next, next.id, &lane, boot))?;
+                c.lanes.put_retired(c.nodes, copy, &retire(next, next.id, &lane))?;
             }
             c.put(&lane)
         })?;
@@ -176,13 +175,12 @@ impl Run<'_> {
 }
 
 /// A generation leaving the name, or never reaching it, as a retired entry. `slot` is where it now is.
-fn retire(generation: &Gen, slot: GenId, lane: &Lane, boot: BootId) -> Retired {
+fn retire(generation: &Gen, slot: GenId, lane: &Lane) -> Retired {
     Retired {
         generation: generation.clone(),
         slot,
         change: lane.change.clone(),
-        boot,
-        unlinking: false,
+        prune: PruneState::Retired,
         last_capture: generation.seen.clone(),
     }
 }

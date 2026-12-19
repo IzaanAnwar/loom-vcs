@@ -6,22 +6,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use super::world::{AreaPath, During, Entry, Generation, State, binding, number_of};
-use crate::lanes::backend::{AreaItem, Capture, CopyBackend, CopyLock, Epoch, HeldBy, Holder};
+use crate::lanes::backend::{
+    AreaItem, Bytes, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, Holders, Measure, Moved, RootRemoval,
+};
 use crate::lanes::decide::Found;
 use crate::lanes::decide::area::{AreaEntry, Logged};
-use crate::lanes::decide::proof::{Evidence as ProofEvidence, Mounts};
-use crate::lanes::decide::reclaim::Here;
+use crate::lanes::decide::prune::{Captured, Left, Location};
 use crate::lanes::decide::recovery::Evidence;
 use crate::lanes::history::{FileBytes, Trees};
-use crate::lanes::ids::{BootId, CopyId, GenId, TreeId};
+use crate::lanes::ids::{CopyId, GenId, TreeId};
 use crate::lanes::lane::{Binding, Gen, Pending, PendingKind, Retired};
 use crate::{Error, Result};
 
-impl CopyBackend for State {
-    fn boot(&self) -> Result<BootId> {
-        Ok(self.boot)
-    }
+/// The identity a memory capture gives the base: its files are in the store already.
+const BASE: &[u8] = b"base";
 
+impl CopyBackend for State {
     fn place_for(&mut self, copy: CopyId, _name: &str) -> Result<Binding> {
         Ok(binding(copy.0))
     }
@@ -29,10 +29,7 @@ impl CopyBackend for State {
     fn lock_copy(&mut self, place: &Binding) -> Result<Box<dyn CopyLock>> {
         let number = number_of(place)?;
         self.areas.entry(number).or_default();
-        if !self.locked.borrow_mut().insert(number) {
-            return Err(Error::Unavailable(format!("copy {number} is locked")));
-        }
-        Ok(Box::new(MemoryCopyLock { locked: self.locked.clone(), number }))
+        take_lock(&self.locked, number, "copy")
     }
 
     fn build(
@@ -54,18 +51,7 @@ impl CopyBackend for State {
         let area = self.area_of_mut(place)?;
         area.log.insert(generation, identity);
         area.slots.insert(generation, Entry::Generation(identity));
-        self.generations.insert(
-            identity,
-            Generation {
-                base: target.clone(),
-                files: carried,
-                holders: vec![],
-                id: Some(generation),
-                epoch: Epoch(0),
-                captured: Epoch(0),
-                excluded: None,
-            },
-        );
+        self.generations.insert(identity, Generation::new(target.clone(), carried, Some(generation)));
         Ok(Some(binding(identity)))
     }
 
@@ -119,7 +105,7 @@ impl CopyBackend for State {
 
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>> {
         let area = self.area_of(place)?;
-        let entries = area.name.iter().chain(area.slots.values()).chain(area.reclaim.values());
+        let entries = area.name.iter().chain(area.slots.values()).chain(area.prune.values());
         let generations = entries.filter_map(|entry| self.generations.get(&entry.identity()));
         Ok(generations
             .filter(|generation| generation.epoch > generation.captured)
@@ -156,20 +142,6 @@ impl CopyBackend for State {
         trees.edit(&read.base, &edits)
     }
 
-    fn free_caches(&mut self, trees: &dyn Trees, generation: &Gen, tracked: &TreeId) -> Result<()> {
-        let mut freed = vec![];
-        for path in self.generation(&generation.binding)?.files.keys() {
-            if self.is_cache(path) && trees.file(tracked, path)?.is_none() {
-                freed.push(path.clone());
-            }
-        }
-        let files = &mut self.generation_mut(&generation.binding)?.files;
-        for path in freed {
-            files.remove(&path);
-        }
-        Ok(())
-    }
-
     fn area(&mut self, place: &Binding) -> Result<Vec<AreaItem>> {
         let area = self.area_of(place)?;
         let mut items = vec![];
@@ -184,27 +156,33 @@ impl CopyBackend for State {
                 binding: entry.binding(),
             });
         }
-        for (generation, entry) in &area.reclaim {
-            items.push(AreaItem { entry: AreaEntry::Reclaim(*generation), binding: entry.binding() });
+        for entry in area.prune.values() {
+            items.push(AreaItem { entry: AreaEntry::Prune, binding: entry.binding() });
         }
         Ok(items)
     }
 
     fn unsettled(&mut self, place: &Binding) -> Result<Vec<AreaItem>> {
         let items = self.area(place)?;
-        let current: BTreeMap<AreaPath, u64> =
-            items.iter().filter_map(|item| Some((AreaPath::of(item.entry)?, number_of(&item.binding).ok()?))).collect();
+        let paths: Vec<Option<AreaPath>> = items.iter().map(|item| self.path_of(place, item)).collect::<Result<_>>()?;
+        let current: BTreeMap<AreaPath, u64> = paths
+            .iter()
+            .zip(&items)
+            .filter_map(|(path, item)| Some(((*path)?, number_of(&item.binding).ok()?)))
+            .collect();
         let settled = &mut self.area_of_mut(place)?.settled;
         settled.retain(|path, identity| current.get(path) == Some(identity));
         Ok(items
             .into_iter()
-            .filter(|item| AreaPath::of(item.entry).is_none_or(|path| !settled.contains_key(&path)))
+            .zip(paths)
+            .filter(|(_, path)| path.is_none_or(|path| !settled.contains_key(&path)))
+            .map(|(item, _)| item)
             .collect())
     }
 
     fn settle(&mut self, place: &Binding, item: &AreaItem) -> Result<()> {
         let identity = number_of(&item.binding)?;
-        if let Some(path) = AreaPath::of(item.entry) {
+        if let Some(path) = self.path_of(place, item)? {
             self.area_of_mut(place)?.settled.insert(path, identity);
         }
         Ok(())
@@ -228,89 +206,169 @@ impl CopyBackend for State {
         Ok(())
     }
 
-    fn find_retired(&mut self, place: &Binding, retired: &Retired) -> Result<(Here, Here)> {
+    fn lock_prune(&mut self, place: &Binding) -> Result<Box<dyn CopyLock>> {
+        take_lock(&self.prune_locked, number_of(place)?, "prune of copy")
+    }
+
+    /// Memory sees every holder.
+    fn holders(&mut self, generation: &Gen) -> Result<Holders> {
+        Ok(Holders { seen: self.generation(&generation.binding)?.holders.clone(), complete: true })
+    }
+
+    fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<(Location, String)> {
+        self.run_scheduled(During::Locate)?;
+        let it = Entry::Generation(number_of(&retired.generation.binding)?);
         let area = self.area_of(place)?;
-        let identity = number_of(&retired.generation.binding)?;
-        let here = |entry: Option<&Entry>| match entry {
-            None => Here::Absent,
-            Some(Entry::Generation(at)) if *at == identity => Here::It,
-            Some(_) => Here::Foreign,
+        if area.slots.get(&retired.slot) == Some(&it) {
+            return Ok((Location::Slot, format!("slots/{}", retired.slot)));
+        }
+        let Some((name, _)) = area.prune.iter().find(|(_, entry)| **entry == it) else {
+            return Ok((Location::Nowhere, String::new()));
         };
-        Ok((here(area.slots.get(&retired.slot)), here(area.reclaim.get(&retired.generation.id))))
+        let empty = self.generation(&retired.generation.binding)?.is_empty();
+        Ok((Location::Prune { empty }, format!("prune/{name:x}")))
     }
 
-    fn move_to_reclaim(&mut self, place: &Binding, retired: &Retired) -> Result<()> {
+    fn move_to_prune(&mut self, place: &Binding, retired: &Retired) -> Result<Moved> {
+        self.run_scheduled(During::Move)?;
+        let it = Entry::Generation(number_of(&retired.generation.binding)?);
+        let name = self.new_identity();
         let area = self.area_of_mut(place)?;
-        if !area.reclaim.contains_key(&retired.generation.id)
-            && let Some(entry) = area.slots.remove(&retired.slot)
-        {
-            area.reclaim.insert(retired.generation.id, entry);
+        let Some(moved) = area.slots.remove(&retired.slot) else { return Ok(Moved::Gone) };
+        if moved == it {
+            area.prune.insert(name, moved);
+            return Ok(Moved::Moved);
         }
-        Ok(())
-    }
-
-    fn move_back_from_reclaim(&mut self, place: &Binding, retired: &Retired) -> Result<()> {
-        let area = self.area_of_mut(place)?;
-        if !area.slots.contains_key(&retired.slot)
-            && let Some(entry) = area.reclaim.remove(&retired.generation.id)
-        {
-            area.slots.insert(retired.slot, entry);
+        if let Some(taken) = area.slots.insert(retired.slot, moved) {
+            area.slots.insert(retired.slot, taken);
+            area.prune.insert(name, moved);
+            return Ok(Moved::Mismatch { found: moved.binding(), at: Some(format!("prune/{name:x}")) });
         }
-        Ok(())
+        Ok(Moved::Mismatch { found: moved.binding(), at: None })
     }
 
-    fn holders(&mut self, generation: &Gen) -> Result<Vec<Holder>> {
-        let holders = &self.generation(&generation.binding)?.holders;
-        Ok(holders.iter().filter(|h| h.how != HeldBy::Mount).cloned().collect())
+    fn fence(&mut self, _place: &Binding) -> Result<()> {
+        self.run_scheduled(During::Fence)
     }
 
-    /// Memory excludes writers as Linux leases do: a write after this breaks the exclusion, and is seen.
-    fn exclude_writers(&mut self, generation: &Gen) -> Result<()> {
-        self.generation_mut(&generation.binding)?.excluded = Some(false);
-        Ok(())
-    }
-
-    fn admit_writers(&mut self, generation: &Gen) -> Result<()> {
-        if let Ok(read) = self.generation_mut(&generation.binding) {
-            read.excluded = None;
-        }
-        Ok(())
-    }
-
-    /// Memory knows every holder exactly, as Linux leases know every open file.
-    fn prove(&mut self, generation: &Gen, _retired: &Retired) -> Result<ProofEvidence> {
-        self.run_scheduled(During::Prove)?;
+    /// Reads the generation as `capture` does, and lists each written file by its stamp. A write during the read
+    /// leaves that file out of what is removed.
+    fn capture_for_prune(
+        &mut self,
+        trees: &mut dyn Trees,
+        generation: &Gen,
+        since: &TreeId,
+        mode: Capture,
+    ) -> Result<(TreeId, CaptureSet)> {
+        let before = self.generation(&generation.binding)?.stamps.clone();
+        let tree = self.read_into(trees, &generation.binding, since, mode)?;
+        self.run_scheduled(During::Read)?;
         let read = self.generation(&generation.binding)?;
-        let mounted = read.holders.iter().any(|h| h.how == HeldBy::Mount);
-        let open = read.holders.iter().any(|h| h.how != HeldBy::Mount);
-        let mounts = if mounted { Mounts::Held } else { Mounts::None };
-        let (all_leased, broken) = match read.excluded {
-            Some(broken) => (true, broken || open),
-            None => (false, open),
-        };
-        Ok(ProofEvidence::Lease { all_leased, broken, mounts })
+        let mut set = CaptureSet::default();
+        if !read.base_removed {
+            set.entries.insert(BASE.into(), Captured::Saved { ctime: 0 });
+        }
+        for (path, bytes) in &read.files {
+            let Some(stamp) = read.stamps.get(path).copied() else { continue };
+            if bytes.is_none() {
+                continue;
+            }
+            let captured = if read.unreadable.contains(path) {
+                Captured::Left(Left::Unreadable)
+            } else if before.get(path) != Some(&stamp) {
+                Captured::Left(Left::Unstable)
+            } else {
+                Captured::Saved { ctime: i128::from(stamp) }
+            };
+            if let Captured::Left(why) = captured {
+                set.left.push((path.clone(), why));
+            }
+            set.entries.insert(file_key(path, stamp), captured);
+        }
+        Ok((tree, set))
     }
 
-    /// Unlinks only while writers are still excluded: a write since `exclude` leaves the generation for the next
-    /// attempt, which captures it.
-    fn unlink(&mut self, place: &Binding, generation: &Gen) -> Result<()> {
-        self.run_scheduled(During::Unlink)?;
-        if self.generation(&generation.binding)?.excluded != Some(false) {
-            return Ok(());
+    fn remove_captured(&mut self, generation: &Gen, set: &CaptureSet) -> Result<Vec<(String, Left)>> {
+        self.run_scheduled(During::Walk)?;
+        let read = self.generation_mut(&generation.binding)?;
+        let mut left = vec![];
+        let mut removed = vec![];
+        for (path, bytes) in &read.files {
+            let Some(stamp) = read.stamps.get(path).copied() else {
+                removed.push(path.clone());
+                continue;
+            };
+            if bytes.is_none() {
+                removed.push(path.clone());
+                continue;
+            }
+            match set.entries.get(&file_key(path, stamp)) {
+                Some(Captured::Saved { .. }) => removed.push(path.clone()),
+                Some(Captured::Left(why)) => left.push((path.clone(), *why)),
+                None if set.entries.keys().any(|key| key.starts_with(&path_prefix(path))) => {
+                    left.push((path.clone(), Left::ChangedAfterCapture));
+                }
+                None => left.push((path.clone(), Left::UnknownIdentity)),
+            }
         }
-        let identity = number_of(&generation.binding)?;
-        let reclaim = &mut self.area_of_mut(place)?.reclaim;
-        if reclaim.get(&generation.id) == Some(&Entry::Generation(identity)) {
-            reclaim.remove(&generation.id);
-            self.generations.remove(&identity);
+        for path in removed {
+            read.files.remove(&path);
+            read.stamps.remove(&path);
         }
-        Ok(())
+        if set.entries.contains_key(BASE) {
+            read.base_removed = true;
+        }
+        Ok(left)
     }
+
+    fn remove_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval> {
+        self.run_scheduled(During::RemoveRoot)?;
+        let identity = number_of(&generation.binding)?;
+        let it = Entry::Generation(identity);
+        let Some(name) = self.area_of(place)?.prune.iter().find(|(_, entry)| **entry == it).map(|(n, _)| *n) else {
+            return Ok(RootRemoval::Gone);
+        };
+        if !self.generation(&generation.binding)?.is_empty() {
+            return Ok(RootRemoval::NotEmpty);
+        }
+        self.area_of_mut(place)?.prune.remove(&name);
+        self.generations.remove(&identity);
+        Ok(RootRemoval::Removed)
+    }
+
+    /// The bytes written over the base: the base itself is shared with the store.
+    fn size(&mut self, generation: &Gen) -> Result<Bytes> {
+        let read = self.generation(&generation.binding)?;
+        let n = read.files.values().flatten().map(|bytes| bytes.len() as u64).sum();
+        Ok(Bytes { n, how: Measure::Unshared })
+    }
+}
+
+/// A file's identity in a memory capture: its path and its stamp.
+fn file_key(path: &str, stamp: u64) -> Box<[u8]> {
+    let mut key = path_prefix(path);
+    key.extend(stamp.to_be_bytes());
+    key.into()
+}
+
+fn path_prefix(path: &str) -> Vec<u8> {
+    let mut key = b"file:".to_vec();
+    key.extend(path.as_bytes());
+    key.push(0);
+    key
+}
+
+fn take_lock(locked: &Rc<RefCell<BTreeSet<u64>>>, number: u64, what: &str) -> Result<Box<dyn CopyLock>> {
+    if !locked.borrow_mut().insert(number) {
+        return Err(Error::Unavailable(format!("{what} {number} is locked")));
+    }
+    Ok(Box::new(MemoryCopyLock { locked: locked.clone(), number }))
 }
 
 impl State {
     /// What a generation holds, as a tree: its tracked files and its untracked files that are not ignored. An ignore
-    /// rule never hides a tracked file, as in git. A deleted file loom may have removed keeps its bytes in `since`.
+    /// rule never hides a tracked file, as in git. Once a prune may have removed files, what is absent keeps its bytes
+    /// in `since`, so the read starts from `since` and applies only what is there.
     fn read_into(&self, trees: &mut dyn Trees, entry: &Binding, since: &TreeId, mode: Capture) -> Result<TreeId> {
         let read = self.generation(entry)?;
         let mut edits: Vec<(String, Option<FileBytes>)> = vec![];
@@ -318,21 +376,26 @@ impl State {
             if self.is_ignored(path) && trees.file(&read.base, path)?.is_none() {
                 continue;
             }
-            let value = match bytes {
-                None if self.loom_may_have_removed(path, mode) => trees.file(since, path)?,
-                bytes => bytes.clone(),
-            };
-            edits.push((path.clone(), value));
+            if mode == Capture::AfterRemovalBegan && bytes.is_none() {
+                continue;
+            }
+            edits.push((path.clone(), bytes.clone()));
         }
-        trees.edit(&read.base, &edits)
+        let from = if mode == Capture::AfterRemovalBegan { since } else { &read.base };
+        trees.edit(from, &edits)
     }
 
-    fn loom_may_have_removed(&self, path: &str, mode: Capture) -> bool {
-        match mode {
-            Capture::Live => false,
-            Capture::Retired => self.is_cache(path),
-            Capture::Unlinking => true,
-        }
+    /// Where an area entry is: its slot, or its name in the prune area, found by identity.
+    fn path_of(&self, place: &Binding, item: &AreaItem) -> Result<Option<AreaPath>> {
+        Ok(match item.entry {
+            AreaEntry::Slot { generation, .. } => Some(AreaPath::Slot(generation)),
+            AreaEntry::Prune => {
+                let identity = number_of(&item.binding)?;
+                let prune = &self.area_of(place)?.prune;
+                prune.iter().find(|(_, entry)| entry.identity() == identity).map(|(name, _)| AreaPath::Prune(*name))
+            }
+            AreaEntry::Own | AreaEntry::Unknown => None,
+        })
     }
 
     /// The untracked and ignored files of `from` that a new generation of `target` carries: every file written there

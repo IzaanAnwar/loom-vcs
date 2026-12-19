@@ -1,7 +1,7 @@
 //! What other processes do between any two of loom's steps. They act by path from inside the generation, as a
 //! process with its working directory there does, so moving the generation does not stop them.
 
-use super::fs::{Kind, Obj};
+use super::fs::{Bytes, Kind, Obj};
 use super::{
     Action, NAME_A, NAME_C, NAME_D, NAME_G, NAME_H, NAME_M, NAME_MF, NAME_P, NAME_X, OUT, PLANT, PLANTED, PRUNE, ROOT,
     SLOT, SLOTS, Seen, Spot, State, WRITTEN, Weakening,
@@ -50,8 +50,8 @@ pub fn act(s: &mut State, event: Action, weakening: Weakening) -> bool {
             s.writes += 1;
             true
         }
-        Action::LaneCapture => lane_capture(s, weakening),
-        Action::Attempt | Action::Step | Action::Kill | Action::Cut { .. } | Action::Tick => {
+        Action::LaneCapture => lane_begin(s, weakening),
+        Action::Attempt | Action::Step | Action::LaneStep | Action::Kill | Action::Cut { .. } | Action::Tick => {
             unreachable!("not an event")
         }
     }
@@ -76,11 +76,57 @@ fn by_path(s: &State, name: u8) -> Option<Obj> {
     matches!(s.fs.kind(file), Kind::File { .. }).then_some(file)
 }
 
-/// A lane operation on the copy captures the generation while the prune holds only its own lock. It reads every
-/// file at once, and infers deletions only while nothing was removed, as the record's state says.
-fn lane_capture(s: &mut State, weakening: Weakening) -> bool {
+/// A lane operation on the copy captures the generation while the prune holds only its own lock: it picks its mode
+/// from the record's state, reads every file, and saves. It infers deletions only while nothing was removed, which it
+/// checks again when it saves, since a prune may have begun removing since it looked.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LaneCapture {
+    Begun { whole: bool },
+    Read { whole: bool, met: Vec<u8>, read: Vec<(Obj, Bytes)> },
+}
+
+pub fn lane_begin(s: &mut State, weakening: Weakening) -> bool {
     let Some(recorded) = s.record else { return false };
-    let mut met = vec![];
+    if s.lane.is_some() {
+        return false;
+    }
+    let whole = recorded == Recorded::Retired || weakening == Weakening::LaneCaptureIgnoresState;
+    s.lane = Some(LaneCapture::Begun { whole });
+    true
+}
+
+/// The lane operation's next step: its read, then its save.
+pub fn lane_step(s: &mut State, weakening: Weakening) {
+    match s.lane.take().expect("a lane capture is running") {
+        LaneCapture::Begun { whole } => {
+            let (met, read) = read_all(s);
+            s.lane = Some(LaneCapture::Read { whole, met, read });
+        }
+        LaneCapture::Read { whole, met, read } => {
+            let Some(recorded) = s.record else { return };
+            let checks = !matches!(weakening, Weakening::LaneCaptureIgnoresState | Weakening::NoLaneSaveCheck);
+            if whole && checks && recorded != Recorded::Retired {
+                return;
+            }
+            s.stored.extend(read);
+            if whole {
+                let deleted: Vec<u8> = s.tree.iter().copied().filter(|p| !met.contains(p)).collect();
+                s.false_deletion |= deleted.iter().any(|p| s.removed_by_loom.contains(p));
+                for path in deleted {
+                    s.tree.remove(&path);
+                }
+            }
+            s.tree.extend(met);
+            if recorded != Recorded::Retired && s.run.is_some() {
+                s.seen.insert(Seen::LaneCaptureDuringWalk);
+            }
+        }
+    }
+}
+
+/// Every readable file under the root, on the root's mount.
+fn read_all(s: &State) -> (Vec<u8>, Vec<(Obj, Bytes)>) {
+    let (mut met, mut read) = (vec![], vec![]);
     let mut dirs = vec![ROOT];
     while let Some(dir) = dirs.pop() {
         for name in s.fs.list(dir) {
@@ -91,22 +137,11 @@ fn lane_capture(s: &mut State, weakening: Weakening) -> bool {
                 Kind::File { bytes, readable, .. } => {
                     met.push(name);
                     if readable {
-                        s.stored.insert((obj, bytes));
+                        read.push((obj, bytes));
                     }
                 }
             }
         }
     }
-    if recorded == Recorded::Retired || weakening == Weakening::LaneCaptureIgnoresState {
-        let deleted: Vec<u8> = s.tree.iter().copied().filter(|p| !met.contains(p)).collect();
-        s.false_deletion |= deleted.iter().any(|p| s.removed_by_loom.contains(p));
-        for path in deleted {
-            s.tree.remove(&path);
-        }
-    }
-    s.tree.extend(met);
-    if recorded != Recorded::Retired && s.run.is_some() {
-        s.seen.insert(Seen::LaneCaptureDuringWalk);
-    }
-    true
+    (met, read)
 }

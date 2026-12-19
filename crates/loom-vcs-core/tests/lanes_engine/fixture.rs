@@ -3,14 +3,12 @@
 use loom_vcs_core::lanes::backend::CopyBackend;
 use loom_vcs_core::lanes::decide::Found;
 use loom_vcs_core::lanes::decide::area::AreaEntry;
-use loom_vcs_core::lanes::decide::reclaim::Here;
+use loom_vcs_core::lanes::decide::prune::Location;
 use loom_vcs_core::lanes::engine::{Lanes, Run, Step};
 use loom_vcs_core::lanes::history::{ChangeTree, History};
-use loom_vcs_core::lanes::ids::{BootId, ChangeId, CopyId, TreeId};
+use loom_vcs_core::lanes::ids::{ChangeId, CopyId, TreeId};
 use loom_vcs_core::lanes::lane::{Binding, Lane, Retired};
 use loom_vcs_core::lanes::memory::{MemoryBackend, MemoryHistory, Outside};
-
-pub const BOOT: BootId = BootId([1; 16]);
 
 pub struct Store {
     pub history: MemoryHistory,
@@ -22,7 +20,7 @@ pub struct Store {
 impl Store {
     /// A store whose change holds `files`.
     pub fn with(files: &[(&str, &str)]) -> Self {
-        let backend = MemoryBackend::new(BOOT);
+        let backend = MemoryBackend::new();
         let outside = backend.outside();
         let mut store = Self { history: MemoryHistory::new(), backend, outside, change: ChangeId::new(b"c1").unwrap() };
         store.move_change(files);
@@ -99,7 +97,7 @@ impl Store {
     }
 
     /// Every slot in the copy's area holds a retired generation, and each retired generation is in its slot: nothing
-    /// leaked, and a reclaim will find each one.
+    /// leaked, and a prune will find each one.
     pub fn assert_no_leak(&mut self, copy: CopyId) {
         let place = self.lane(copy).place;
         let retired = self.retired(copy);
@@ -109,14 +107,8 @@ impl Store {
             }
         }
         for r in &retired {
-            let found = self.backend.find_retired(&place, r).unwrap();
-            assert_eq!(
-                found,
-                (Here::It, Here::Absent),
-                "retired generation {} is not in slot {}",
-                r.generation.id,
-                r.slot
-            );
+            let (found, _) = self.backend.locate(&place, r).unwrap();
+            assert_eq!(found, Location::Slot, "retired generation {} is not in slot {}", r.generation.id, r.slot);
         }
     }
 }

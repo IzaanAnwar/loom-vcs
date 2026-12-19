@@ -1,5 +1,5 @@
 //! The lane engine over the memory backend and history: what a person and a writer in the copy see through create,
-//! update and archive, interrupted runs, foreign entries, reclaim, and a store at scale.
+//! update and archive, interrupted runs, foreign entries, prunes, and a store at scale.
 
 #[path = "lanes_engine/captures.rs"]
 mod captures;
@@ -7,8 +7,8 @@ mod captures;
 mod contention;
 #[path = "lanes_engine/fixture.rs"]
 mod fixture;
-#[path = "lanes_engine/reclaim.rs"]
-mod reclaim;
+#[path = "lanes_engine/prune.rs"]
+mod prune;
 #[path = "lanes_engine/recovery.rs"]
 mod recovery;
 #[path = "lanes_engine/scale.rs"]

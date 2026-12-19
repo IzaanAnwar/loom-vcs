@@ -1,7 +1,7 @@
 //! Captures reach the change they belong to: through divergence, and from retired generations at every operation.
 
 use loom_vcs_core::lanes::decide::Obstruction;
-use loom_vcs_core::lanes::engine::{Op, Reclaimed, Step};
+use loom_vcs_core::lanes::engine::{self, Disposition, Kept, Op, PruneOptions, Step};
 use loom_vcs_core::lanes::history::{ChangeTree, History};
 
 use super::fixture::{Store, run_to};
@@ -71,8 +71,8 @@ fn an_archive_carries_late_writes_into_retired_generations() {
     assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
 }
 
-/// A retired generation whose change is divergent is kept, and says why; once a person resolves the change, the next
-/// reclaim carries its late write and frees it.
+/// A retired generation whose change is divergent is kept, and says why, with its capture in a backup; once a person
+/// resolves the change, the next prune carries its late write and frees it.
 #[test]
 fn a_generation_is_kept_while_its_change_is_divergent_and_freed_once_it_resolves() {
     let mut store = Store::with(&[("a.txt", "1")]);
@@ -85,15 +85,19 @@ fn a_generation_is_kept_while_its_change_is_divergent_and_freed_once_it_resolves
     store.history.set_change(&change, ChangeTree::Divergent);
     store.outside.write(&old, "late.txt", Some(b"late")).unwrap();
 
-    let reclaim = |store: &mut Store| {
-        let outcomes = loom_vcs_core::lanes::engine::reclaim(&mut store.history, &mut store.backend, copy).unwrap();
-        outcomes.into_iter().map(|o| o.reclaimed).collect::<Vec<_>>()
+    let prune = |store: &mut Store| {
+        let report = engine::prune(&mut store.history, &mut store.backend, copy, PruneOptions::default()).unwrap();
+        report.generations.into_iter().map(|g| (g.disposition, g.backups)).collect::<Vec<_>>()
     };
-    assert_eq!(reclaim(&mut store), [Reclaimed::Kept("kept: change divergent".into())]);
+    let kept = prune(&mut store);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].0, Disposition::Kept(Kept::ChangeDivergent));
+    let trees = store.history.trees();
+    assert!(kept[0].1.iter().any(|t| trees.file(t, "late.txt").unwrap().is_some()), "the capture is backed up");
     assert_eq!(store.read_generation(&old, "late.txt").as_deref(), Some("late"));
 
     store.history.set_change(&change, resolved);
-    assert_eq!(reclaim(&mut store), [Reclaimed::Freed]);
+    assert_eq!(prune(&mut store)[0].0, Disposition::Freed);
     assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
     store.assert_no_leak(copy);
 }

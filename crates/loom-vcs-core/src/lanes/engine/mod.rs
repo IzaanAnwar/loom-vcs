@@ -1,12 +1,12 @@
-//! The lane engine: creating, updating and archiving copies, recovering an interrupted publish, and reclaiming
-//! retired generations (reclaim: planned, design under review), over any `History` and `CopyBackend`.
+//! The lane engine: creating, updating and archiving copies, recovering an interrupted publish, and pruning retired
+//! generations when a person or an agent asks, over any `History` and `CopyBackend`.
 //!
 //! Every operation is a run of steps in the order the model checker proved (`tests/lane_model`), and every decision is
 //! one of the `decide` functions the model calls. A run can stop after any step, as a killed process does; the next
 //! operation on the copy cleans its area and recovers first.
 
 mod area;
-mod reclaim;
+mod prune;
 mod retired;
 mod run;
 mod transact;
@@ -19,7 +19,7 @@ use crate::lanes::lane::{Binding, Lane, LaneState};
 use crate::lanes::name_key::NameKey;
 use crate::{Error, Result};
 
-pub use self::reclaim::{ReclaimOutcome, Reclaimed, reclaim};
+pub use self::prune::{ArchiveOutcome, Disposition, GenerationReport, Kept, PruneOptions, PruneReport, prune};
 pub use self::run::{Run, Step};
 
 /// What an operation on a copy did.

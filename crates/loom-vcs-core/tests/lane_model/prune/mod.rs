@@ -8,7 +8,8 @@
 //! - `nothing lost`: loom removes a file only if the bytes it holds were saved, or it is the stated residue: a file
 //!   that was swapped in or written to between loom's last check of its name and the unlink.
 //! - `contained`: nothing on another mount is removed.
-//! - `no false deletion`: no capture records as deleted a file loom removed.
+//! - `no false deletion`: no capture, by a prune or by a lane operation running beside it, records as deleted a file
+//!   loom removed.
 //! - `record outlives generation`: a run reports the generation freed only once neither the slots nor the prune area
 //!   names its root, in memory or on disk. A generation reported missing may be moved back by whoever moved it; the
 //!   area sweep then finds an entry no record names and backs it up.
@@ -110,6 +111,8 @@ pub enum Weakening {
     WholeAfterRemovalBegan,
     /// A lane operation captures the generation as if nothing was removed, whatever the record's state.
     LaneCaptureIgnoresState,
+    /// A lane operation picks its mode from the state it read first, and does not check it again when it saves.
+    NoLaneSaveCheck,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -131,6 +134,7 @@ pub enum Spot {
 pub enum Action {
     Attempt,
     Step,
+    LaneStep,
     Kill,
     Cut { kept_on_disk: u8 },
     Tick,
@@ -213,6 +217,7 @@ pub struct State {
     /// The paths the change holds.
     tree: BTreeSet<Name>,
     run: Option<Run>,
+    lane: Option<world::LaneCapture>,
     /// Runs started, which is also how many fresh names were taken.
     runs: u8,
     events_left: u8,
@@ -274,6 +279,7 @@ impl PruneModel {
             stored: [(A, SAVED), (C, SAVED)].into_iter().collect(),
             tree: [NAME_A, NAME_C].into_iter().collect(),
             run: None,
+            lane: None,
             runs: 0,
             events_left,
             ticks_left,
@@ -298,7 +304,7 @@ impl PruneModel {
             }
             Scenario::Writes => {
                 actions.extend([Action::Write(NAME_A), Action::Write(NAME_C)]);
-                if s.record.is_some() {
+                if s.record.is_some() && s.lane.is_none() {
                     actions.push(Action::LaneCapture);
                 }
             }
@@ -321,6 +327,9 @@ impl Model for PruneModel {
             Some(_) => actions.push(Action::Step),
             None if s.record.is_some() && s.runs < RUNS => actions.push(Action::Attempt),
             None => {}
+        }
+        if s.lane.is_some() {
+            actions.push(Action::LaneStep);
         }
         if s.events_left > 0 {
             self.events(s, actions);
@@ -345,6 +354,7 @@ impl Model for PruneModel {
                 s.run = Some(Run::start());
             }
             Action::Step => self.step(&mut s),
+            Action::LaneStep => world::lane_step(&mut s, self.weakening),
             Action::Kill => {
                 s.kills_left -= 1;
                 s.run = None;

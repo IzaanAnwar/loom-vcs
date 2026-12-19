@@ -53,8 +53,8 @@ another protected branch, and never deletes a branch.
 - A `git` command for tools that only know git.
 - Sharing a store between your own machines, other than by bundle files.
 - Lanes over real directories, on disk.
-- Freeing retired generations. The code that frees them after a proof runs only over the in-memory backend. It is
-  planned, and its design is under review.
+- Freeing retired generations on disk. A prune, run only when a person or an agent asks, saves each retired
+  generation and then removes only what it saved. It runs over the in-memory backend so far.
 
 loom-vcs is built on [jj-lib](https://github.com/jj-vcs/jj) (Apache-2.0).
 

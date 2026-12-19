@@ -1,0 +1,252 @@
+//! Pruning retired generations when asked: what was read is saved before anything is removed, only what was saved
+//! and has not changed since is removed, and every run resumes from what it finds.
+
+use loom_vcs_core::lanes::backend::{CopyBackend, HeldBy, Measure};
+use loom_vcs_core::lanes::decide::area::AreaEntry;
+use loom_vcs_core::lanes::decide::prune::{Left, State as PruneState};
+use loom_vcs_core::lanes::engine::{Disposition, GenerationReport, Kept, PruneOptions, PruneReport, prune};
+use loom_vcs_core::lanes::history::History;
+use loom_vcs_core::lanes::ids::CopyId;
+use loom_vcs_core::lanes::lane::Binding;
+use loom_vcs_core::lanes::memory::{Act, During};
+
+use super::fixture::Store;
+
+/// A store whose copy has one retired generation, written to since it retired; returns the copy and that generation.
+fn retired_one() -> (Store, CopyId, Binding) {
+    let mut store = Store::with(&[("a.txt", "1"), ("b.txt", "b")]);
+    let copy = store.create("main");
+    let old = store.lane(copy).live.unwrap().binding;
+    store.move_change(&[("a.txt", "2"), ("b.txt", "b")]);
+    store.lanes().update(copy).unwrap();
+    store.outside.write(&old, "late.txt", Some(b"late")).unwrap();
+    (store, copy, old)
+}
+
+fn run(store: &mut Store, copy: CopyId, held: bool) -> PruneReport {
+    prune(&mut store.history, &mut store.backend, copy, PruneOptions { held }).unwrap()
+}
+
+fn one(store: &mut Store, copy: CopyId) -> GenerationReport {
+    let mut report = run(store, copy, false);
+    assert_eq!(report.generations.len(), 1, "{report:?}");
+    report.generations.remove(0)
+}
+
+fn left_paths(disposition: &Disposition) -> Vec<(String, Left)> {
+    match disposition {
+        Disposition::Partial { left } => left.clone(),
+        other => panic!("not partial: {other:?}"),
+    }
+}
+
+#[test]
+fn a_generation_is_saved_then_freed_and_its_size_reported() {
+    let (mut store, copy, _) = retired_one();
+    let report = one(&mut store, copy);
+    assert_eq!(report.disposition, Disposition::Freed);
+    assert!(report.location.starts_with("prune/"), "where it was last: {}", report.location);
+    let size = report.size_before.expect("measured before the move");
+    assert_eq!((size.n, size.how), (4, Measure::Unshared), "the late write is all it holds over its base");
+    assert_eq!(report.left_bytes, None);
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("late"), "saved before it was removed");
+    assert!(store.retired(copy).is_empty());
+    store.assert_no_leak(copy);
+}
+
+/// Nothing was removed before the first capture, so a file deleted in the generation was deleted by its writer.
+#[test]
+fn a_deletion_made_before_the_prune_is_recorded() {
+    let (mut store, copy, old) = retired_one();
+    store.outside.write(&old, "b.txt", None).unwrap();
+    assert_eq!(one(&mut store, copy).disposition, Disposition::Freed);
+    assert_eq!(store.change_file("b.txt"), None);
+}
+
+#[test]
+fn a_generation_a_process_uses_is_skipped_unless_held_is_given() {
+    let (mut store, copy, old) = retired_one();
+    store.outside.hold(&old, HeldBy::CurrentDirectory).unwrap();
+    let report = one(&mut store, copy);
+    assert_eq!(report.disposition, Disposition::Kept(Kept::HeldBy));
+    assert_eq!(report.holders.seen.len(), 1);
+    assert!(report.holders.complete);
+    assert_eq!(store.read_generation(&old, "late.txt").as_deref(), Some("late"), "the holder still reads its files");
+
+    let report = run(&mut store, copy, true).generations.remove(0);
+    assert_eq!(report.disposition, Disposition::Freed);
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
+}
+
+/// A write that lands while the generation is read leaves that file for the next run, which saves the new bytes.
+#[test]
+fn a_file_written_during_the_read_is_left_and_saved_by_the_next_run() {
+    let (mut store, copy, old) = retired_one();
+    store.outside.write_during(During::Read, &old, "late.txt", Some(b"later"));
+    let report = one(&mut store, copy);
+    assert_eq!(left_paths(&report.disposition), [("late.txt".to_string(), Left::Unstable)]);
+    assert_eq!(report.left_bytes.map(|b| b.n), Some(5));
+    assert_eq!(store.retired(copy)[0].prune, PruneState::Removing);
+
+    assert_eq!(one(&mut store, copy).disposition, Disposition::Freed);
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("later"));
+}
+
+/// Between the capture and the removal a writer changes a saved file and makes a new one: both stay, and the next
+/// run saves both before removing them.
+#[test]
+fn files_changed_or_made_after_the_capture_are_left_and_saved_by_the_next_run() {
+    let (mut store, copy, old) = retired_one();
+    store.outside.write_during(During::Walk, &old, "late.txt", Some(b"changed"));
+    store.outside.write_during(During::Walk, &old, "new.txt", Some(b"new"));
+    let mut left = left_paths(&one(&mut store, copy).disposition);
+    left.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        left,
+        [("late.txt".to_string(), Left::ChangedAfterCapture), ("new.txt".to_string(), Left::UnknownIdentity)]
+    );
+
+    assert_eq!(one(&mut store, copy).disposition, Disposition::Freed);
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("changed"));
+    assert_eq!(store.change_file("new.txt").as_deref(), Some("new"));
+}
+
+/// Once removal began, a file missing from the generation may be one the prune removed: no later capture, by a prune
+/// or by a lane operation, records it as deleted.
+#[test]
+fn no_capture_after_removal_began_records_a_removed_file_as_deleted() {
+    let (mut store, copy, old) = retired_one();
+    store.outside.write_during(During::Walk, &old, "late.txt", Some(b"changed"));
+    assert!(matches!(one(&mut store, copy).disposition, Disposition::Partial { .. }));
+    store.outside.write(&old, "more.txt", Some(b"more")).unwrap();
+
+    store.move_change(&[("a.txt", "3"), ("b.txt", "b"), ("late.txt", "changed")]);
+    store.lanes().update(copy).unwrap();
+    assert_eq!(store.change_file("b.txt").as_deref(), Some("b"), "the lane operation's capture deleted nothing");
+    assert_eq!(store.change_file("more.txt").as_deref(), Some("more"), "and still saved what was written");
+
+    let report = run(&mut store, copy, false);
+    assert!(report.generations.iter().all(|g| g.disposition == Disposition::Freed), "{report:?}");
+    assert_eq!(store.change_file("b.txt").as_deref(), Some("b"));
+}
+
+#[test]
+fn an_unreadable_file_is_left_and_named_and_the_rest_is_freed() {
+    let (mut store, copy, old) = retired_one();
+    store.outside.make_unreadable(&old, "late.txt").unwrap();
+    for _ in 0..2 {
+        let report = one(&mut store, copy);
+        assert_eq!(left_paths(&report.disposition), [("late.txt".to_string(), Left::Unreadable)]);
+    }
+    assert_eq!(store.read_generation(&old, "late.txt").as_deref(), Some("late"), "never removed");
+    assert_eq!(store.retired(copy)[0].prune, PruneState::Removing, "the record stays while anything is left");
+}
+
+/// Another process puts its own entry in the slot between the look and the move: loom moves it, sees by identity
+/// that it is not the generation, and puts it back.
+#[test]
+fn something_else_moved_from_the_slot_is_put_back_and_reported() {
+    let (mut store, copy, _) = retired_one();
+    let place = store.lane(copy).place;
+    let slot = store.retired(copy)[0].slot;
+    let files = vec![("theirs.txt".to_string(), b"theirs".as_slice().into())];
+    store.outside.during(During::Move, Act::ReplaceSlot { place: place.clone(), generation: slot, files });
+    let report = one(&mut store, copy);
+    let Disposition::Kept(Kept::IdentityMismatch { at: None, .. }) = report.disposition else { panic!("{report:?}") };
+    let in_slot = store
+        .backend
+        .area(&place)
+        .unwrap()
+        .into_iter()
+        .any(|item| matches!(item.entry, AreaEntry::Slot { generation, .. } if generation == slot));
+    assert!(in_slot, "the other process's entry is back in the slot");
+}
+
+#[test]
+fn a_generation_moved_away_is_reported_missing_and_its_record_removed() {
+    let (mut store, copy, old) = retired_one();
+    let place = store.lane(copy).place;
+    assert!(store.outside.move_away(&place, &old).unwrap());
+    let report = one(&mut store, copy);
+    assert_eq!(report.disposition, Disposition::Missing { state: PruneState::Retired });
+    assert!(store.retired(copy).is_empty());
+    assert_eq!(store.read_generation(&old, "late.txt").as_deref(), Some("late"), "loom touched nothing of it");
+}
+
+/// A generation that leaves its slot between the look and the move is looked for again by the next run.
+#[test]
+fn a_generation_that_leaves_its_slot_during_the_run_is_kept_for_the_next_run() {
+    let (mut store, copy, old) = retired_one();
+    let place = store.lane(copy).place;
+    store.outside.during(During::Move, Act::MoveAway { place, generation: old });
+    assert_eq!(one(&mut store, copy).disposition, Disposition::Kept(Kept::Moved));
+    assert!(matches!(one(&mut store, copy).disposition, Disposition::Missing { .. }));
+}
+
+#[test]
+fn an_entry_of_the_prune_area_no_record_names_is_reported_by_every_run_and_never_touched() {
+    let (mut store, copy, _) = retired_one();
+    let place = store.lane(copy).place;
+    store.outside.plant_prune(&place, &[("theirs.txt", b"theirs")]).unwrap();
+    let first = run(&mut store, copy, false);
+    assert_eq!(first.found.len(), 1, "{first:?}");
+    let second = run(&mut store, copy, false);
+    assert_eq!(second.found, first.found);
+    let theirs = &first.found[0];
+    assert_eq!(store.read_generation(theirs, "theirs.txt").as_deref(), Some("theirs"));
+    let trees = store.history.trees();
+    let backed_up = store.history.backups().iter().any(|t| trees.file(t, "theirs.txt").unwrap().is_some());
+    assert!(!backed_up, "only reported: a person decides what it is");
+}
+
+/// The root is removed only while it is empty: a file put in it after the walk keeps it, and the next run saves the
+/// file and frees the generation.
+#[test]
+fn a_file_put_in_the_root_after_the_walk_keeps_it_for_the_next_run() {
+    let (mut store, copy, old) = retired_one();
+    store.outside.write_during(During::RemoveRoot, &old, "last.txt", Some(b"last"));
+    let report = one(&mut store, copy);
+    assert_eq!(left_paths(&report.disposition), [(String::new(), Left::NotEmpty)]);
+    assert_eq!(store.retired(copy)[0].prune, PruneState::RootRemoving);
+
+    assert_eq!(one(&mut store, copy).disposition, Disposition::Freed);
+    assert_eq!(store.change_file("last.txt").as_deref(), Some("last"));
+}
+
+#[test]
+fn ignored_files_are_backed_up_and_caches_are_not_read() {
+    let mut store = Store::with(&[("a.txt", "1"), ("build/keep.txt", "tracked")]);
+    store.backend.cache("build/");
+    store.backend.ignore("notes/");
+    let copy = store.create("main");
+    let old = store.lane(copy).live.unwrap().binding;
+    store.move_change(&[("a.txt", "2"), ("build/keep.txt", "tracked")]);
+    store.lanes().update(copy).unwrap();
+    store.outside.write(&old, "build/keep.txt", Some(b"late")).unwrap();
+    store.outside.write(&old, "build/out.o", Some(b"object")).unwrap();
+    store.outside.write(&old, "notes/late.txt", Some(b"mine")).unwrap();
+
+    let report = one(&mut store, copy);
+    assert_eq!(report.disposition, Disposition::Freed);
+    assert_eq!(store.change_file("build/keep.txt").as_deref(), Some("late"), "a tracked file is never a cache's");
+    assert_eq!(store.change_file("notes/late.txt"), None, "ignored files never enter the change");
+    let trees = store.history.trees();
+    let in_backup = |path| report.backups.iter().any(|t| trees.file(t, path).unwrap().is_some());
+    assert!(in_backup("notes/late.txt"), "the ignored file is backed up before its generation is removed");
+    assert!(!in_backup("build/out.o"), "caches are rebuilt by their tools, not saved");
+}
+
+/// Lane operations take the copy lock as usual while a prune holds its own lock for its long reads and removals.
+#[test]
+fn a_lane_operation_runs_while_a_prune_holds_its_lock() {
+    let (mut store, copy, _) = retired_one();
+    let place = store.lane(copy).place;
+    let held = store.backend.lock_prune(&place).unwrap();
+    store.move_change(&[("a.txt", "3"), ("b.txt", "b")]);
+    assert!(store.lanes().update(copy).unwrap().published);
+    assert!(
+        prune(&mut store.history, &mut store.backend, copy, PruneOptions::default()).is_err(),
+        "one prune at a time"
+    );
+    drop(held);
+}

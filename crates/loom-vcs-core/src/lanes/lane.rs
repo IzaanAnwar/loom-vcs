@@ -4,7 +4,8 @@
 //! change the copy follows. Where a generation is, and how to recognise it, is the backend's business: the lane holds
 //! it as an opaque, versioned [`Binding`] and lane code never reads one.
 
-use super::ids::{BootId, ChangeId, CopyId, GenId, TreeId};
+use super::decide::prune::State as PruneState;
+use super::ids::{ChangeId, CopyId, GenId, TreeId};
 use super::name_key::NameKey;
 
 /// One working copy.
@@ -83,7 +84,7 @@ impl Pending {
     }
 }
 
-/// A generation that is no longer at the copy's name. It is captured until it is reclaimed.
+/// A generation that is no longer at the copy's name. It is captured until a prune frees it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Retired {
     pub generation: Gen,
@@ -92,10 +93,8 @@ pub struct Retired {
     pub slot: GenId,
     /// The change the copy followed when this generation retired; late writes into it are carried there.
     pub change: ChangeId,
-    /// The boot current when it retired, never the boot it was built in: a process of this boot may still hold it.
-    pub boot: BootId,
-    /// Set durably before the first unlink of a reclaim. From then on, an absent entry is never read as a deletion.
-    pub unlinking: bool,
+    /// How far a prune got. From `Removing` on, an absent file is never read as a deletion.
+    pub prune: PruneState,
     /// The tree read at the last capture: later captures record only what was added or changed since.
     pub last_capture: TreeId,
 }

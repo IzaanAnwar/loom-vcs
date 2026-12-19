@@ -13,6 +13,9 @@ impl PruneModel {
     pub(super) fn settles(&self, s: &State) -> bool {
         let mut t = s.clone();
         (t.events_left, t.ticks_left, t.cuts_left, t.kills_left) = (0, 0, 0, 0);
+        while t.lane.is_some() {
+            super::world::lane_step(&mut t, self.weakening);
+        }
         if !self.finish(&mut t) {
             return false;
         }

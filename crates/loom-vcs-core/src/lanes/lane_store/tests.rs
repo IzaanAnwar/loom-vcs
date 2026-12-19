@@ -1,5 +1,6 @@
 use super::*;
-use crate::lanes::ids::{BootId, ChangeId, TreeId};
+use crate::lanes::decide::prune::State as PruneState;
+use crate::lanes::ids::{ChangeId, TreeId};
 use crate::lanes::lane::{BackendKind, Gen};
 use crate::lanes::trie::MemoryNodes;
 
@@ -25,8 +26,7 @@ fn retired(generation: u64) -> Retired {
         generation: Gen { id: GenId(generation), binding: binding(generation), seen: seen.clone() },
         slot: GenId(generation + 1),
         change: ChangeId::new(&[1; 16]).unwrap(),
-        boot: BootId([3; 16]),
-        unlinking: false,
+        prune: PruneState::Retired,
         last_capture: seen,
     }
 }
