@@ -194,8 +194,7 @@ fn owner_gate(command: &Command, words: &[String]) -> Option<Failure> {
 }
 
 fn context(command: &Command, globals: &Globals, env: &Env) -> Result<Context, Failure> {
-    let cwd = std::env::current_dir()
-        .map_err(|err| Failure::new(Rule::Usage, format!("the current directory cannot be read: {err}")));
+    let cwd = std::env::current_dir().map_err(|_| gone_cwd());
     let dir = match &globals.dir {
         Some(dir) if dir.is_absolute() => dir.clone(),
         Some(dir) => cwd?.join(dir),
@@ -203,6 +202,12 @@ fn context(command: &Command, globals: &Globals, env: &Env) -> Result<Context, F
     };
     let located = env.locate.locate(&dir, globals.copy.as_deref())?;
     Ok(Context { command: command.name(), globals: globals.clone(), dir, located, now: (env.now)()? })
+}
+
+/// A current directory that no longer exists is most often a retired folder that was pruned, so it is answered as
+/// one; with no copy to name, the message says where to go instead.
+fn gone_cwd() -> Failure {
+    Failure::new(Rule::CwdRetired, "the current directory no longer exists; cd into the copy, or pass -C")
 }
 
 /// A folder an update retired holds the copy's old files. Running there would act on what the person no longer

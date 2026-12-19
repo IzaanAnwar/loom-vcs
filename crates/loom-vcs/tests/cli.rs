@@ -133,6 +133,25 @@ fn a_debug_build_takes_its_clock_from_the_environment() {
     assert!(json["error"]["message"].as_str().expect("a message").contains("LOOM_VCS_NOW"), "{json}");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_current_directory_that_was_removed_is_answered_as_a_retired_one() {
+    let h = Harness::default();
+    let gone = h.home().join("pruned");
+    std::fs::create_dir(&gone).expect("folder");
+    let output = std::process::Command::new("sh")
+        .args(["-c", r#"cd "$1" && rmdir "$1" && exec "$2" status --json"#, "sh"])
+        .arg(&gone)
+        .arg(env!("CARGO_BIN_EXE_loom-vcs"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").expect("PATH"))
+        .env("HOME", h.home())
+        .output()
+        .expect("runs");
+    let json = common::check_envelope(&String::from_utf8(output.stdout).expect("UTF-8"));
+    assert_eq!(json["error"]["rule"], "cwd-retired", "{json}");
+}
+
 #[test]
 fn the_fake_host_serves_on_loopback_only() {
     let h = Harness::default();
