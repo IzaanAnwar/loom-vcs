@@ -15,6 +15,8 @@ pub struct Run {
     /// The prune area's name for the generation, once it was found there or moved there.
     at: Option<Name>,
     mode: Capture,
+    /// The record's last capture when the run looked: the capture its read is saved onto.
+    since: u8,
     capture: CaptureSet,
     /// Every name the capture found, saved or left: none of them is a deletion.
     met: BTreeSet<Name>,
@@ -64,6 +66,7 @@ impl Run {
             step: Step::Locate,
             at: None,
             mode: Capture::Whole,
+            since: 0,
             capture: CaptureSet::new(),
             met: BTreeSet::new(),
             stack: vec![],
@@ -184,6 +187,10 @@ impl PruneModel {
                 Some(Step::CaptureNext)
             }
             Step::CommitRemoving => {
+                if s.last_capture != run.since && weak != Weakening::NoCommitCheck {
+                    s.seen.insert(Seen::CapturedMeanwhile);
+                    return end(s, Outcome::Kept);
+                }
                 commit_capture(s, run);
                 Some(Step::List { delete: true })
             }
@@ -274,6 +281,7 @@ impl PruneModel {
             Location::Nowhere
         };
         run.at = in_prune;
+        run.since = s.last_capture;
         let mut row = prune::next(recorded, location);
         if self.weakening == Weakening::WholeAfterRemovalBegan {
             row = match row {
@@ -405,10 +413,16 @@ fn commit_capture(s: &mut State, run: &Run) {
         s.false_deletion |= deleted.iter().any(|p| s.removed_by_loom.contains(p));
         for path in deleted {
             s.tree.remove(&path);
+            s.change.remove(&path);
         }
     }
+    let save = s.last_capture + 1;
     for (obj, saved) in &run.capture {
         if let (Captured::Saved { .. }, Some(bytes)) = (saved.captured, saved.bytes) {
+            if let Some(&(now, by)) = s.change.get(&saved.name) {
+                s.undone |= by > run.since && now != bytes;
+            }
+            s.change.insert(saved.name, (bytes, save));
             s.stored.insert((*obj, bytes));
             s.tree.insert(saved.name);
             if saved.name == super::NAME_P {
@@ -416,6 +430,7 @@ fn commit_capture(s: &mut State, run: &Run) {
             }
         }
     }
+    s.last_capture = save;
     s.record = Some(Recorded::Removing);
 }
 

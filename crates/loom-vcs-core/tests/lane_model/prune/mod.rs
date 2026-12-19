@@ -10,6 +10,8 @@
 //! - `contained`: nothing on another mount is removed.
 //! - `no false deletion`: no capture, by a prune or by a lane operation running beside it, records as deleted a file
 //!   loom removed.
+//! - `no capture undone`: a prune's read is saved only onto the capture it started from, so it never replaces bytes a
+//!   lane operation saved after that.
 //! - `record outlives generation`: a run reports the generation freed only once neither the slots nor the prune area
 //!   names its root, in memory or on disk. A generation reported missing may be moved back by whoever moved it; the
 //!   area sweep then finds an entry no record names and backs it up.
@@ -113,6 +115,8 @@ pub enum Weakening {
     LaneCaptureIgnoresState,
     /// A lane operation picks its mode from the state it read first, and does not check it again when it saves.
     NoLaneSaveCheck,
+    /// A prune saves its read without checking that the record still holds the capture the read started from.
+    NoCommitCheck,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -171,6 +175,8 @@ pub enum Seen {
     PlantSaved,
     Missing,
     LaneCaptureDuringWalk,
+    /// A lane operation saved a capture during a prune's read, and the prune saved nothing.
+    CapturedMeanwhile,
     /// A run found removal already begun.
     Resumed,
 }
@@ -216,6 +222,10 @@ pub struct State {
     stored: BTreeSet<(Obj, Bytes)>,
     /// The paths the change holds.
     tree: BTreeSet<Name>,
+    /// The bytes the change holds at each path, and the save that wrote them.
+    change: BTreeMap<Name, (Bytes, u8)>,
+    /// The record's last capture: how many saves there were.
+    last_capture: u8,
     run: Option<Run>,
     lane: Option<world::LaneCapture>,
     /// Runs started, which is also how many fresh names were taken.
@@ -232,6 +242,8 @@ pub struct State {
     lost: bool,
     uncontained: bool,
     false_deletion: bool,
+    /// A prune saved bytes over newer ones a lane operation saved during its read.
+    undone: bool,
     seen: BTreeSet<Seen>,
 }
 
@@ -278,6 +290,8 @@ impl PruneModel {
             record: Some(Recorded::Retired),
             stored: [(A, SAVED), (C, SAVED)].into_iter().collect(),
             tree: [NAME_A, NAME_C].into_iter().collect(),
+            change: [(NAME_A, (SAVED, 0)), (NAME_C, (SAVED, 0))].into_iter().collect(),
+            last_capture: 0,
             run: None,
             lane: None,
             runs: 0,
@@ -292,6 +306,7 @@ impl PruneModel {
             lost: false,
             uncontained: false,
             false_deletion: false,
+            undone: false,
             seen: BTreeSet::new(),
         }
     }
@@ -387,6 +402,7 @@ impl Model for PruneModel {
             Property::always("nothing lost", |_, s: &State| !s.lost),
             Property::always("contained", |_, s: &State| !s.uncontained),
             Property::always("no false deletion", |_, s: &State| !s.false_deletion),
+            Property::always("no capture undone", |_, s: &State| !s.undone),
             Property::always("record outlives generation", |_, s: &State| {
                 s.last != Some(Outcome::Freed)
                     || !(s.fs.named_anywhere_in(SLOTS, ROOT) || s.fs.named_anywhere_in(PRUNE, ROOT))
@@ -424,6 +440,7 @@ impl PruneModel {
                 witness!("racy left", Seen::Left(L::Racy)),
                 witness!("changed after capture left", Seen::Left(L::ChangedAfterCapture)),
                 witness!("lane capture during walk", Seen::LaneCaptureDuringWalk),
+                witness!("captured meanwhile", Seen::CapturedMeanwhile),
             ],
             Scenario::Cut => vec![witness!("resumed after removal began", Seen::Resumed)],
             Scenario::Unreadable => vec![witness!("unreadable left", Seen::Left(L::Unreadable))],

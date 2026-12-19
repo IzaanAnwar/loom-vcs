@@ -1,7 +1,7 @@
 //! What other processes do between any two of loom's steps. They act by path from inside the generation, as a
 //! process with its working directory there does, so moving the generation does not stop them.
 
-use super::fs::{Bytes, Kind, Obj};
+use super::fs::{Bytes, Kind, Name, Obj};
 use super::{
     Action, NAME_A, NAME_C, NAME_D, NAME_G, NAME_H, NAME_M, NAME_MF, NAME_P, NAME_X, OUT, PLANT, PLANTED, PRUNE, ROOT,
     SLOT, SLOTS, Seen, Spot, State, WRITTEN, Weakening,
@@ -82,7 +82,7 @@ fn by_path(s: &State, name: u8) -> Option<Obj> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum LaneCapture {
     Begun { whole: bool },
-    Read { whole: bool, met: Vec<u8>, read: Vec<(Obj, Bytes)> },
+    Read { whole: bool, met: Vec<u8>, read: Vec<(Obj, Name, Bytes)> },
 }
 
 pub fn lane_begin(s: &mut State, weakening: Weakening) -> bool {
@@ -108,12 +108,18 @@ pub fn lane_step(s: &mut State, weakening: Weakening) {
             if whole && checks && recorded != Recorded::Retired {
                 return;
             }
-            s.stored.extend(read);
+            let save = s.last_capture + 1;
+            for (obj, name, bytes) in read {
+                s.stored.insert((obj, bytes));
+                s.change.insert(name, (bytes, save));
+            }
+            s.last_capture = save;
             if whole {
                 let deleted: Vec<u8> = s.tree.iter().copied().filter(|p| !met.contains(p)).collect();
                 s.false_deletion |= deleted.iter().any(|p| s.removed_by_loom.contains(p));
                 for path in deleted {
                     s.tree.remove(&path);
+                    s.change.remove(&path);
                 }
             }
             s.tree.extend(met);
@@ -125,7 +131,7 @@ pub fn lane_step(s: &mut State, weakening: Weakening) {
 }
 
 /// Every readable file under the root, on the root's mount.
-fn read_all(s: &State) -> (Vec<u8>, Vec<(Obj, Bytes)>) {
+fn read_all(s: &State) -> (Vec<u8>, Vec<(Obj, Name, Bytes)>) {
     let (mut met, mut read) = (vec![], vec![]);
     let mut dirs = vec![ROOT];
     while let Some(dir) = dirs.pop() {
@@ -137,7 +143,7 @@ fn read_all(s: &State) -> (Vec<u8>, Vec<(Obj, Bytes)>) {
                 Kind::File { bytes, readable, .. } => {
                     met.push(name);
                     if readable {
-                        read.push((obj, bytes));
+                        read.push((obj, name, bytes));
                     }
                 }
             }

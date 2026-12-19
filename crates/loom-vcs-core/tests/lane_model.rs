@@ -231,6 +231,7 @@ fn each_prune_guard_removed_gives_a_counterexample() {
         (PruneWeakening::WholeAfterRemovalBegan, Writes, "no false deletion"),
         (PruneWeakening::LaneCaptureIgnoresState, Writes, "no false deletion"),
         (PruneWeakening::NoLaneSaveCheck, Writes, "no false deletion"),
+        (PruneWeakening::NoCommitCheck, Writes, "no capture undone"),
     ];
     for (weakening, scenario, property) in cases {
         let checker = prune_until(scenario, weakening, property);
