@@ -243,6 +243,7 @@ mod tests {
             size,
             ino,
             dev: 1,
+            mount: 1,
             mtime: Time { sec: mtime, nsec: 0 },
             ctime: Time { sec: ctime, nsec: 0 },
             blocks: 0,

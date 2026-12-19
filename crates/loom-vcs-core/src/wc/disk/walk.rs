@@ -112,14 +112,14 @@ pub fn walk_all(root: &Dir, rules: &Rules, visit: &mut Visit) -> Result<Listing>
 
 fn walk_with(root: &Dir, rules: &Rules, into_caches: bool, visit: &mut Visit) -> Result<Listing> {
     let root_stat = root.stat().map_err(Error::io("stat a generation's root"))?;
-    let mut walker = Walker { rules, dev: root_stat.dev, into_caches, listing: Listing::default(), visit };
+    let mut walker = Walker { rules, mount: root_stat.mount, into_caches, listing: Listing::default(), visit };
     walker.dir(root, "", rules.ignores.clone(), None, 0)?;
     Ok(walker.listing)
 }
 
 struct Walker<'a, 'v> {
     rules: &'a Rules<'a>,
-    dev: u64,
+    mount: u64,
     into_caches: bool,
     listing: Listing,
     visit: &'a mut Visit<'v>,
@@ -161,7 +161,7 @@ impl Walker<'_, '_> {
                 self.listing.entries.push(listed);
                 continue;
             }
-            if stat.dev != self.dev || depth >= MAX_DEPTH {
+            if stat.mount != self.mount || depth >= MAX_DEPTH {
                 self.listing.incomplete.push(path);
                 continue;
             }
@@ -173,7 +173,7 @@ impl Walker<'_, '_> {
                 continue;
             }
             match dir.open_at(&name) {
-                Ok(child) if child.stat().is_ok_and(|s| s.ino == stat.ino && s.dev == stat.dev) => {
+                Ok(child) if child.stat().is_ok_and(|s| s.ino == stat.ino && s.mount == stat.mount) => {
                     let inherited = matches!(class, Class::Ignored | Class::Cache).then_some(class);
                     self.dir(&child, &path, ignores.clone(), inherited, depth + 1)?;
                 }

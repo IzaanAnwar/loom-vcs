@@ -187,8 +187,8 @@ impl DiskBackend {
     ) -> Result<Vec<(String, Left)>> {
         let Some((_, root)) = self.open_generation(&generation.binding)? else { return Ok(vec![]) };
         sys::raise_descriptor_limit();
-        let dev = root.stat().map_err(Error::io("stat a generation's root"))?.dev;
-        let mut walk = Removal { dev, trees, committed, left: vec![] };
+        let mount = root.stat().map_err(Error::io("stat a generation's root"))?.mount;
+        let mut walk = Removal { mount, trees, committed, left: vec![] };
         walk.under(&root, "")?;
         Ok(walk.left)
     }
@@ -276,9 +276,9 @@ fn read_admitted(dir: &Dir, name: &CStr, listed: &Stat, now: i128) -> (Captured,
     attempt().unwrap_or((Captured::Left(Left::Unreadable), None))
 }
 
-/// One delete walk: the generation's device, and the committed capture whose set and trees decide what goes.
+/// One delete walk: the generation's mount, and the committed capture whose set and trees decide what goes.
 struct Removal<'a> {
-    dev: u64,
+    mount: u64,
     trees: &'a dyn Trees,
     committed: &'a PruneCapture,
     left: Vec<(String, Left)>,
@@ -320,7 +320,7 @@ impl Removal<'_> {
                 None => Held::Nowhere,
             };
             let directory = stat.kind == Kind::Dir;
-            let met = Met { directory, same_mount: stat.dev == self.dev, ctime: stat.ctime.nanos() };
+            let met = Met { directory, same_mount: stat.mount == self.mount, ctime: stat.ctime.nanos() };
             if let Err(why) = prune::may_remove(met, captured, held) {
                 self.left.push((path, why));
                 continue;

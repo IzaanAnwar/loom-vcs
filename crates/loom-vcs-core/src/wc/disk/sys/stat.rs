@@ -26,6 +26,9 @@ pub struct Stat {
     pub size: u64,
     pub ino: u64,
     pub dev: u64,
+    /// The mount the entry is reached through: on Linux its mount id, since a bind mount shares its source's device;
+    /// elsewhere its device, as only root can bind-mount there. Two entries on different mounts are never one tree.
+    pub mount: u64,
     pub mtime: Time,
     pub ctime: Time,
     /// 512-byte blocks allocated, shared with clones or not.
@@ -51,6 +54,7 @@ impl From<&libc::stat> for Stat {
             size: st.st_size as u64,
             ino: st.st_ino,
             dev: st.st_dev as u64,
+            mount: st.st_dev as u64,
             mtime: Time { sec: st.st_mtime, nsec: st.st_mtime_nsec },
             ctime: Time { sec: st.st_ctime, nsec: st.st_ctime_nsec },
             blocks: st.st_blocks as u64,
@@ -68,6 +72,7 @@ impl From<&std::fs::Metadata> for Stat {
             size: m.size(),
             ino: m.ino(),
             dev: m.dev(),
+            mount: m.dev(),
             mtime: Time { sec: m.mtime(), nsec: m.mtime_nsec() },
             ctime: Time { sec: m.ctime(), nsec: m.ctime_nsec() },
             blocks: m.blocks(),
@@ -76,7 +81,7 @@ impl From<&std::fs::Metadata> for Stat {
     }
 }
 
-fn kind_of(mode: libc::mode_t) -> Kind {
+pub(super) fn kind_of(mode: libc::mode_t) -> Kind {
     match mode & libc::S_IFMT {
         libc::S_IFDIR => Kind::Dir,
         libc::S_IFREG => Kind::File,

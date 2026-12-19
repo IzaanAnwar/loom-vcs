@@ -3,7 +3,7 @@
 use std::ffi::CStr;
 use std::io;
 
-use super::{Dir, Fence, Time, check};
+use super::{Dir, Fence, Stat, Time, check};
 
 /// `CLONE_NOFOLLOW` from `<sys/clonefile.h>`: a link is cloned as a link, never followed.
 const CLONE_NOFOLLOW: u32 = 0x0001;
@@ -26,6 +26,17 @@ pub fn boot_id() -> io::Result<Vec<u8>> {
         return Err(io::Error::last_os_error());
     }
     Ok(buf[..len].iter().copied().take_while(|b| *b != 0).collect())
+}
+
+/// `name` in `dir` without following a link, or `dir` itself when `itself`.
+pub fn stat_at(dir: &Dir, name: &CStr, itself: bool) -> io::Result<Stat> {
+    let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+    if itself {
+        check(unsafe { libc::fstat(dir.fd(), &raw mut st) })?;
+    } else {
+        check(unsafe { libc::fstatat(dir.fd(), name.as_ptr(), &raw mut st, libc::AT_SYMLINK_NOFOLLOW) })?;
+    }
+    Ok(Stat::from(&st))
 }
 
 pub fn exchange(from_dir: &Dir, from: &CStr, to_dir: &Dir, to: &CStr) -> io::Result<()> {

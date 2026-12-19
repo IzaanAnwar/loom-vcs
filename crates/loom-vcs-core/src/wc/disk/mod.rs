@@ -168,11 +168,11 @@ impl DiskBackend {
         }
         let area = Area::open_or_make(&wanted.area)?;
         let parent = Dir::open(&wanted.parent)?;
-        let same_volume = parent.stat().map_err(Error::io(wanted.parent.display()))?.dev
-            == area.dir.stat().map_err(Error::io(wanted.area.display()))?.dev;
-        if !same_volume {
+        let same_mount = parent.stat().map_err(Error::io(wanted.parent.display()))?.mount
+            == area.dir.stat().map_err(Error::io(wanted.area.display()))?.mount;
+        if !same_mount {
             return Err(Error::Refused(format!(
-                "{} and {} are on different volumes: a publish is a rename between them",
+                "{} and {} are on different mounts: a publish is a rename between them",
                 wanted.parent.display(),
                 wanted.area.display()
             )));

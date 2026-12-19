@@ -77,16 +77,13 @@ impl Dir {
     }
 
     pub fn stat(&self) -> io::Result<Stat> {
-        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
-        check(unsafe { libc::fstat(self.fd(), &raw mut st) })?;
-        Ok(Stat::from(&st))
+        platform::stat_at(self, c"", true)
     }
 
     /// What `name` is, without following a link. `None` when nothing is there.
     pub fn stat_at(&self, name: &CStr) -> io::Result<Option<Stat>> {
-        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
-        match check(unsafe { libc::fstatat(self.fd(), name.as_ptr(), &raw mut st, libc::AT_SYMLINK_NOFOLLOW) }) {
-            Ok(()) => Ok(Some(Stat::from(&st))),
+        match platform::stat_at(self, name, false) {
+            Ok(stat) => Ok(Some(stat)),
             Err(e) if is_missing(&e) => Ok(None),
             Err(e) => Err(e),
         }
