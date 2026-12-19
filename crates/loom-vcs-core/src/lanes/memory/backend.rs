@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use super::world::{AreaPath, During, Entry, Generation, State, binding, number_of};
 use crate::lanes::backend::{
-    AreaItem, Bytes, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, Holders, Measure, Moved, RootRemoval,
+    AreaItem, Bytes, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, Holders, Measure, Moved, RootRemoval, Size,
 };
 use crate::lanes::decide::Found;
 use crate::lanes::decide::area::{AreaEntry, Logged};
@@ -56,14 +56,14 @@ impl CopyBackend for State {
     }
 
     fn act(&mut self, place: &Binding, pending: &Pending) -> Result<()> {
-        let slotted = pending.slotted().ok_or_else(|| Error::Refused("a pending publish names no slot".into()))?;
+        let slot = pending.slot;
         let area = self.area_of_mut(place)?;
         match pending.kind {
-            PendingKind::Update => exchange(area.name.as_mut(), area.slots.get_mut(&slotted.id)),
-            PendingKind::Create if area.name.is_none() => area.name = area.slots.remove(&slotted.id),
-            PendingKind::Archive if !area.slots.contains_key(&slotted.id) => {
+            PendingKind::Update => exchange(area.name.as_mut(), area.slots.get_mut(&slot)),
+            PendingKind::Create if area.name.is_none() => area.name = area.slots.remove(&slot),
+            PendingKind::Archive if !area.slots.contains_key(&slot) => {
                 if let Some(entry) = area.name.take() {
-                    area.slots.insert(slotted.id, entry);
+                    area.slots.insert(slot, entry);
                 }
             }
             PendingKind::Create | PendingKind::Archive => {}
@@ -77,21 +77,20 @@ impl CopyBackend for State {
         Ok(())
     }
 
-    fn rename_back(&mut self, place: &Binding, archived: &Gen) -> Result<()> {
+    fn rename_back(&mut self, place: &Binding, slot: GenId) -> Result<()> {
         let area = self.area_of_mut(place)?;
         if area.name.is_none() {
-            area.name = area.slots.remove(&archived.id);
+            area.name = area.slots.remove(&slot);
         }
         Ok(())
     }
 
     fn observe(&mut self, place: &Binding, pending: &Pending) -> Result<Evidence> {
-        let slotted = pending.slotted().ok_or_else(|| Error::Refused("a pending publish names no slot".into()))?;
         let area = self.area_of(place)?;
         let (next, prior) = (pending.next.as_ref(), pending.prior.as_ref());
         Ok(Evidence {
             at_name: found(area.name, next, prior)?,
-            in_slot: found(area.slots.get(&slotted.id).copied(), next, prior)?,
+            in_slot: found(area.slots.get(&pending.slot).copied(), next, prior)?,
         })
     }
 
@@ -336,11 +335,11 @@ impl CopyBackend for State {
         Ok(RootRemoval::Removed)
     }
 
-    /// The bytes written over the base: the base itself is shared with the store.
-    fn size(&mut self, generation: &Gen) -> Result<Bytes> {
+    /// The bytes written over the base: the base itself is shared with the store. Memory files have one name each.
+    fn size(&mut self, generation: &Gen) -> Result<Size> {
         let read = self.generation(&generation.binding)?;
         let n = read.files.values().flatten().map(|bytes| bytes.len() as u64).sum();
-        Ok(Bytes { n, how: Measure::Unshared })
+        Ok(Size { bytes: Bytes { n, how: Measure::Unshared }, shared_names: 0 })
     }
 }
 

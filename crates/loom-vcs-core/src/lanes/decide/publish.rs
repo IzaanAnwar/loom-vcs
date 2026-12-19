@@ -37,7 +37,12 @@ mod tests {
     fn lane(state: LaneState, pending: bool) -> Lane {
         let binding = Binding { backend: BackendKind::Memory, version: 1, bytes: Box::new([1]) };
         let live = Gen { id: GenId(1), binding: binding.clone(), seen: TreeId::new(&[1]).unwrap() };
-        let pending = pending.then(|| Pending { kind: PendingKind::Update, next: None, prior: Some(live.clone()) });
+        let pending = pending.then(|| Pending {
+            kind: PendingKind::Update,
+            slot: GenId(2),
+            next: None,
+            prior: Some(live.clone()),
+        });
         Lane {
             id: CopyId(1),
             name_key: NameKey::of("a").unwrap(),

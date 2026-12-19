@@ -61,6 +61,9 @@ pub enum BackendKind {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Pending {
     pub kind: PendingKind,
+    /// The slot it names: the one `next` was built in, or, for an archive, a number never used before, so the copy
+    /// never meets a retired generation's slot.
+    pub slot: GenId,
     /// The generation being published by a create or an update.
     pub next: Option<Gen>,
     /// The generation at the name before: the one an update replaces, or the one an archive moves away.
@@ -72,16 +75,6 @@ pub enum PendingKind {
     Create,
     Update,
     Archive,
-}
-
-impl Pending {
-    /// The generation whose slot this publish names: `next` for a create or an update, the archived one otherwise.
-    pub fn slotted(&self) -> Option<&Gen> {
-        match self.kind {
-            PendingKind::Create | PendingKind::Update => self.next.as_ref(),
-            PendingKind::Archive => self.prior.as_ref(),
-        }
-    }
 }
 
 /// A generation that is no longer at the copy's name. It is captured until a prune frees it.

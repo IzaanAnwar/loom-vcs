@@ -28,6 +28,8 @@ pub type Recorded = (Num, u8);
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Pending {
     pub kind: PendingKind,
+    /// The slot it names: the one `next` was built in, or the fresh one an archive moves the copy into.
+    pub slot: Num,
     pub next: Option<Recorded>,
     pub prior: Option<Recorded>,
 }
@@ -95,6 +97,7 @@ pub struct Process {
     pub op: Op,
     pub kind: PendingKind,
     pub at: Step,
+    /// The number being built, or the fresh slot an archive moves the copy into.
     pub building: Num,
     /// Slots tried for the generation being built.
     pub build_attempts: usize,
@@ -137,11 +140,7 @@ impl World {
             named.entry(r.slot).or_default().push(*g);
         }
         if let Some(p) = &self.lane.pending {
-            let slot = match p.kind {
-                PendingKind::Archive => p.prior.map(|(g, _)| g),
-                _ if with_pending_build => p.next.map(|(g, _)| g),
-                _ => None,
-            };
+            let slot = (p.kind == PendingKind::Archive || with_pending_build).then_some(p.slot);
             if let Some(slot) = slot {
                 let gens = p.next.iter().chain(&p.prior).map(|(g, _)| *g);
                 named.entry(slot).or_default().extend(gens);

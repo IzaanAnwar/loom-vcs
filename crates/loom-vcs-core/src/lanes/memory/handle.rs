@@ -7,7 +7,7 @@ use std::rc::Rc;
 use super::world::{Act, During, State};
 use crate::Result;
 use crate::lanes::backend::{
-    AreaItem, Bytes, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, HeldBy, Holders, Moved, RootRemoval,
+    AreaItem, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, HeldBy, Holders, Moved, RootRemoval, Size,
 };
 use crate::lanes::decide::Found;
 use crate::lanes::decide::prune::{Left, Location};
@@ -157,8 +157,8 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().swap_back(place, next)
     }
 
-    fn rename_back(&mut self, place: &Binding, archived: &Gen) -> Result<()> {
-        self.state.borrow_mut().rename_back(place, archived)
+    fn rename_back(&mut self, place: &Binding, slot: GenId) -> Result<()> {
+        self.state.borrow_mut().rename_back(place, slot)
     }
 
     fn observe(&mut self, place: &Binding, pending: &Pending) -> Result<Evidence> {
@@ -251,7 +251,7 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().remove_root(place, generation)
     }
 
-    fn size(&mut self, generation: &Gen) -> Result<Bytes> {
+    fn size(&mut self, generation: &Gen) -> Result<Size> {
         self.state.borrow_mut().size(generation)
     }
 }

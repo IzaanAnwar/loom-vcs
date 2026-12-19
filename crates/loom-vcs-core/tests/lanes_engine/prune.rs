@@ -1,10 +1,15 @@
-//! Pruning retired generations when asked: what was read is saved before anything is removed, only what was saved
-//! and has not changed since is removed, and every run resumes from what it finds.
+//! Pruning and closing when asked: what was read is saved before anything is removed, only what was saved and has not
+//! changed since is removed, every run resumes from what it finds, and a close never prunes a copy it did not mean.
 
+use loom_vcs_core::Error;
 use loom_vcs_core::lanes::backend::{CopyBackend, HeldBy, Measure};
+use loom_vcs_core::lanes::decide::Obstruction;
 use loom_vcs_core::lanes::decide::area::AreaEntry;
-use loom_vcs_core::lanes::decide::prune::{Left, State as PruneState};
-use loom_vcs_core::lanes::engine::{Disposition, GenerationReport, Kept, PruneOptions, PruneReport, prune};
+use loom_vcs_core::lanes::decide::prune::{Left, Location, State as PruneState};
+use loom_vcs_core::lanes::engine::{
+    ArchiveOutcome, CloseTarget, Disposition, GenerationReport, Kept, PruneOptions, PruneReport, close, close_target,
+    costs, prune,
+};
 use loom_vcs_core::lanes::history::History;
 use loom_vcs_core::lanes::ids::CopyId;
 use loom_vcs_core::lanes::lane::Binding;
@@ -47,8 +52,9 @@ fn a_generation_is_saved_then_freed_and_its_size_reported() {
     assert_eq!(report.disposition, Disposition::Freed);
     assert!(report.location.starts_with("prune/"), "where it was last: {}", report.location);
     let size = report.size_before.expect("measured before the move");
-    assert_eq!((size.n, size.how), (4, Measure::Unshared), "the late write is all it holds over its base");
-    assert_eq!(report.left_bytes, None);
+    assert_eq!((size.bytes.n, size.bytes.how), (4, Measure::Unshared), "the late write is all it holds over its base");
+    assert_eq!(size.shared_names, 0);
+    assert_eq!(report.left, None);
     assert_eq!(store.change_file("late.txt").as_deref(), Some("late"), "saved before it was removed");
     assert!(store.retired(copy).is_empty());
     store.assert_no_leak(copy);
@@ -85,7 +91,7 @@ fn a_file_written_during_the_read_is_left_and_saved_by_the_next_run() {
     store.outside.write_during(During::Read, &old, "late.txt", Some(b"later"));
     let report = one(&mut store, copy);
     assert_eq!(left_paths(&report.disposition), [("late.txt".to_string(), Left::Unstable)]);
-    assert_eq!(report.left_bytes.map(|b| b.n), Some(5));
+    assert_eq!(report.left.map(|left| left.bytes.n), Some(5));
     assert_eq!(store.retired(copy)[0].prune, PruneState::Removing);
 
     assert_eq!(one(&mut store, copy).disposition, Disposition::Freed);
@@ -249,4 +255,100 @@ fn a_lane_operation_runs_while_a_prune_holds_its_lock() {
         "one prune at a time"
     );
     drop(held);
+}
+
+/// What a person sees before deciding to prune: each generation's state, where it is and what it holds, as a prune
+/// moves it along.
+#[test]
+fn costs_follow_each_generation_through_a_prune() {
+    let (mut store, copy, old) = retired_one();
+    let cost = |store: &mut Store| costs(&store.history, &mut store.backend, copy).unwrap();
+    let [before] = &cost(&mut store)[..] else { panic!("one retired generation") };
+    assert_eq!((before.state, before.location), (PruneState::Retired, Location::Slot));
+    assert!(before.at.starts_with("slots/"), "{}", before.at);
+    assert_eq!(before.size.map(|size| size.bytes.n), Some(4));
+
+    store.outside.write_during(During::Read, &old, "late.txt", Some(b"later"));
+    one(&mut store, copy);
+    let [during] = &cost(&mut store)[..] else { panic!("one retired generation") };
+    assert_eq!((during.state, during.location), (PruneState::Removing, Location::Prune { empty: false }));
+    assert_eq!(during.size.map(|size| size.bytes.n), Some(5), "only the file left for the next run");
+
+    let place = store.lane(copy).place;
+    assert!(store.outside.move_away(&place, &old).unwrap());
+    let [gone] = &cost(&mut store)[..] else { panic!("one retired generation") };
+    assert_eq!((gone.location, gone.at.as_str(), gone.size), (Location::Nowhere, "", None));
+
+    assert_eq!(one(&mut store, copy).disposition, Disposition::Missing { state: PruneState::Removing });
+    assert!(cost(&mut store).is_empty());
+}
+
+#[test]
+fn close_archives_then_frees_every_generation_and_frees_the_name() {
+    let (mut store, copy, _) = retired_one();
+    store.write(copy, "mine.txt", "edit");
+    assert_eq!(close_target(&store.history, "main").unwrap(), CloseTarget::Copy(copy));
+
+    let report = close(&mut store.history, &mut store.backend, copy, PruneOptions::default()).unwrap();
+    assert_eq!(report.archive, Some(ArchiveOutcome::Archived));
+    assert_eq!(report.generations.len(), 2, "the generation retired before, and the one the archive retired");
+    assert!(report.generations.iter().all(|g| g.disposition == Disposition::Freed), "{report:?}");
+    assert_eq!(store.change_file("mine.txt").as_deref(), Some("edit"));
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
+    assert!(store.retired(copy).is_empty());
+
+    let again = store.create("main");
+    assert_ne!(again, copy, "the name is free for a new copy");
+}
+
+/// A close whose archive is stopped reports why and prunes nothing; once the obstruction is gone, closing again
+/// finishes.
+#[test]
+fn close_prunes_nothing_until_the_archive_is_durable() {
+    let (mut store, copy, old) = retired_one();
+    let place = store.lane(copy).place;
+    store.outside.take_name(&place, &[("theirs.txt", b"theirs")]).unwrap();
+
+    let report = close(&mut store.history, &mut store.backend, copy, PruneOptions::default()).unwrap();
+    assert_eq!(report.archive, Some(ArchiveOutcome::Pending(Obstruction::ForeignAtName)));
+    assert!(report.generations.is_empty());
+    assert_eq!(store.read_generation(&old, "late.txt").as_deref(), Some("late"));
+    assert_eq!(store.retired(copy).len(), 1);
+}
+
+/// A close cut between its archive and its prune, after which a new copy takes the name: a retry by name could mean
+/// either copy, so it does nothing and names both; a retry by id finishes the old copy, after which the name means the
+/// new copy again.
+#[test]
+fn a_close_retried_by_name_after_the_name_was_reused_names_both_copies_and_frees_nothing() {
+    let (mut store, old_copy, old) = retired_one();
+    store.lanes().archive(old_copy).unwrap();
+    let new_copy = store.create("main");
+
+    let target = close_target(&store.history, "MAIN").unwrap();
+    assert_eq!(target, CloseTarget::Unclear { copies: vec![new_copy, old_copy] });
+    assert_eq!(store.read_generation(&old, "late.txt").as_deref(), Some("late"), "nothing freed");
+    assert!(store.lane(new_copy).live.is_some(), "the new copy is untouched");
+
+    let report = close(&mut store.history, &mut store.backend, old_copy, PruneOptions::default()).unwrap();
+    assert_eq!(report.archive, Some(ArchiveOutcome::Archived));
+    assert!(report.generations.iter().all(|g| g.disposition == Disposition::Freed), "{report:?}");
+    assert_eq!(close_target(&store.history, "main").unwrap(), CloseTarget::Copy(new_copy));
+}
+
+/// A name no copy holds still means the archived copy that had it: a close cut short is finished by name, and a close
+/// of a copy already closed does nothing.
+#[test]
+fn a_name_no_copy_holds_means_the_archived_copy_that_had_it() {
+    let (mut store, copy, _) = retired_one();
+    store.lanes().archive(copy).unwrap();
+    assert_eq!(close_target(&store.history, "main").unwrap(), CloseTarget::Copy(copy));
+    close(&mut store.history, &mut store.backend, copy, PruneOptions::default()).unwrap();
+
+    assert_eq!(close_target(&store.history, "main").unwrap(), CloseTarget::Copy(copy));
+    let report = close(&mut store.history, &mut store.backend, copy, PruneOptions::default()).unwrap();
+    assert_eq!((report.archive, report.generations.len()), (Some(ArchiveOutcome::Archived), 0));
+
+    let err = close_target(&store.history, "never").unwrap_err();
+    assert!(matches!(err, Error::NotFound(_)), "{err}");
 }

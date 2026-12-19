@@ -6,6 +6,8 @@
 //! operation on the copy cleans its area and recovers first.
 
 mod area;
+mod close;
+mod costs;
 mod prune;
 mod retired;
 mod run;
@@ -19,6 +21,8 @@ use crate::lanes::lane::{Binding, Lane, LaneState};
 use crate::lanes::name_key::NameKey;
 use crate::{Error, Result};
 
+pub use self::close::{CloseTarget, close, close_target};
+pub use self::costs::{Cost, costs};
 pub use self::prune::{ArchiveOutcome, Disposition, GenerationReport, Kept, PruneOptions, PruneReport, prune};
 pub use self::run::{Run, Step};
 

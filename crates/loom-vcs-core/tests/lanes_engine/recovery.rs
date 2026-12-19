@@ -146,23 +146,24 @@ fn entries_planted_in_the_area_are_kept_backed_up_and_never_reused_as_a_slot() {
     assert_eq!(held.count(), report.foreign.len(), "each planted entry is backed up");
 }
 
+/// Another process takes the fresh slot an archive recorded, before the archive's rename: the copy stays at its
+/// name, and the entry is kept, backed up once and reported by every run until a person clears the slot.
 #[test]
 fn an_entry_planted_in_the_slot_an_archive_names_is_kept_backed_up_and_reported() {
     let mut store = Store::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let place = store.lane(copy).place;
-    let live = store.lane(copy).live.unwrap();
 
-    let outside = store.outside.clone();
-    let mut lanes = store.lanes();
-    let mut run = lanes.start(copy, Op::Archive).unwrap();
-    run_to(&mut run, Step::Act);
-    outside.plant_slot(&place, live.id, &[("held.txt", b"a process's file")]).unwrap();
-    let first = run.finish().unwrap();
+    run_to(&mut store.lanes().start(copy, Op::Archive).unwrap(), Step::Act);
+    let slot = store.lane(copy).pending.unwrap().slot;
+    store.outside.plant_slot(&place, slot, &[("held.txt", b"a process's file")]).unwrap();
+    let first = store.lanes().archive(copy).unwrap();
 
     let second = store.lanes().archive(copy).unwrap();
-    let reported = first.foreign.len() + second.foreign.len();
-    assert_eq!(reported, 1, "the planted entry is reported: {first:?} {second:?}");
+    for report in [&first, &second] {
+        assert_eq!(report.obstruction, Some(Obstruction::ForeignInSlot), "{report:?}");
+        assert_eq!(report.foreign.len(), 1, "reported by every run while the archive names its slot: {report:?}");
+    }
     let trees = store.history.trees();
     let held = store.history.backups().iter().filter(|t| trees.file(t, "held.txt").unwrap().is_some()).count();
     assert_eq!(held, 1, "and backed up once");
@@ -185,4 +186,25 @@ fn a_build_replaced_after_the_area_was_listed_is_not_removed() {
     store.backend.remove_build(&place, generation, &build.binding).unwrap();
     let after = store.backend.area(&place).unwrap();
     assert!(after.iter().any(|i| matches!(i.entry, AreaEntry::Slot { generation: g, .. } if g == generation)));
+}
+
+/// An update leaves the replaced generation in the slot of the one now at the name, so an archive that moved the copy
+/// into its own generation's slot would meet it. Each archive takes a number never used before.
+#[test]
+fn an_archive_after_an_update_moves_the_copy_into_a_fresh_slot() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    store.move_change(&[("a.txt", "2")]);
+    store.lanes().update(copy).unwrap();
+    let live = store.lane(copy).live.unwrap();
+    let replaced = store.retired(copy).remove(0);
+    assert_eq!(replaced.slot, live.id, "the replaced generation sits in the slot the live one was built in");
+
+    let report = store.lanes().archive(copy).unwrap();
+    assert_eq!(report.obstruction, None, "{report:?}");
+    assert_eq!(store.lane(copy).state, LaneState::Archived);
+    let retired = store.retired(copy);
+    let archived = retired.iter().find(|r| r.generation.id == live.id).expect("the archived generation retired");
+    assert!(archived.slot > live.id, "a fresh slot: {}", archived.slot);
+    store.assert_no_leak(copy);
 }

@@ -24,9 +24,14 @@ fn lane(pending: Option<Pending>) -> Lane {
 fn every_lane_shape_reads_back_as_written() {
     let shapes = [
         None,
-        Some(Pending { kind: PendingKind::Create, next: Some(generation(2)), prior: None }),
-        Some(Pending { kind: PendingKind::Update, next: Some(generation(2)), prior: Some(generation(1)) }),
-        Some(Pending { kind: PendingKind::Archive, next: None, prior: Some(generation(1)) }),
+        Some(Pending { kind: PendingKind::Create, slot: GenId(2), next: Some(generation(2)), prior: None }),
+        Some(Pending {
+            kind: PendingKind::Update,
+            slot: GenId(2),
+            next: Some(generation(2)),
+            prior: Some(generation(1)),
+        }),
+        Some(Pending { kind: PendingKind::Archive, slot: GenId(3), next: None, prior: Some(generation(1)) }),
     ];
     for pending in shapes {
         let lane = lane(pending);

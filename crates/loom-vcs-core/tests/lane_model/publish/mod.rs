@@ -27,7 +27,7 @@ use loom_vcs_core::lanes::lane::PendingKind;
 use stateright::{Model, Property};
 
 pub use self::world::World;
-use self::world::{Content, Lane, LaneState, Op, Process, Step, TORN, WRITTEN};
+use self::world::{Content, Lane, LaneState, Op, Process, RetiredAt, Step, TORN, WRITTEN};
 use crate::ns::{Entry, Names, Num, Place};
 
 /// A guard removed from the protocol, to show the guard is needed: the model must then find a counterexample.
@@ -100,15 +100,26 @@ impl Model for PublishModel {
             Scenario::Update => {
                 (Names::with(&[(Place::Name, Entry::Gen(1))]), LaneState::Active, Some((1, 0)), 1, Op::Update)
             }
-            Scenario::Archive => {
-                (Names::with(&[(Place::Name, Entry::Gen(1))]), LaneState::Active, Some((1, 0)), 0, Op::Archive)
-            }
+            // After an update: generation 1 retired into the slot of generation 2, which is at the name.
+            Scenario::Archive => (
+                Names::with(&[(Place::Name, Entry::Gen(2)), (Place::Slot(2), Entry::Gen(1))]),
+                LaneState::Active,
+                Some((2, 0)),
+                0,
+                Op::Archive,
+            ),
         };
+        let retired: BTreeMap<Num, RetiredAt> = match self.scenario {
+            Scenario::Archive => [(1, RetiredAt { seen: 0, slot: 2 })].into(),
+            Scenario::Create | Scenario::Update => BTreeMap::new(),
+        };
+        let content = live.iter().map(|(g, _)| *g).chain(retired.keys().copied()).map(|g| (g, original)).collect();
+        let next_number = live.map_or(1, |(g, _)| g) + 1;
         let lane = Lane {
             state,
             live,
             pending: None,
-            retired: BTreeMap::new(),
+            retired,
             tree,
             obstruction: None,
             build_log: Default::default(),
@@ -117,10 +128,10 @@ impl Model for PublishModel {
         vec![World {
             names,
             lane,
-            content: live.map(|(g, _)| (g, original)).into_iter().collect(),
+            content,
             process: None,
             queue: vec![op],
-            next_number: 2,
+            next_number,
             writes_left: 1,
             faults_left: self.faults,
             takes_left: self.takes,

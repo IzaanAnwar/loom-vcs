@@ -9,7 +9,7 @@
 use super::transact::{self, Saved};
 use super::{area, lane_at};
 use crate::Result;
-use crate::lanes::backend::{Bytes, CopyBackend, CopyLock, Holders, Moved, RootRemoval};
+use crate::lanes::backend::{CopyBackend, CopyLock, Holders, Moved, RootRemoval, Size};
 use crate::lanes::decide::prune::{self, Capture, Left, Next, State as PruneState};
 use crate::lanes::history::History;
 use crate::lanes::ids::{CopyId, GenId, TreeId};
@@ -39,11 +39,11 @@ pub struct GenerationReport {
     /// Where it was found, for a person to look: empty when it was nowhere loom keeps generations.
     pub location: String,
     pub disposition: Disposition,
-    pub size_before: Option<Bytes>,
+    /// Measured before the move; `None` when nothing was measured. Its count of files with other names is what this
+    /// prune does not release, and no report claims disk space was freed.
+    pub size_before: Option<Size>,
     /// What is still there after a partial run.
-    pub left_bytes: Option<Bytes>,
-    /// Files with other names outside the generation, whose bytes this prune does not release.
-    pub shared_names: u64,
+    pub left: Option<Size>,
     pub holders: Holders,
     /// Backups this run saved: ignored files, and captures a change could not take.
     pub backups: Vec<TreeId>,
@@ -127,8 +127,7 @@ impl Run<'_> {
             location: String::new(),
             disposition: Disposition::Freed,
             size_before: None,
-            left_bytes: None,
-            shared_names: 0,
+            left: None,
             holders: Holders::default(),
             backups: vec![],
         };
@@ -171,7 +170,7 @@ impl Run<'_> {
             }
         };
         if let Disposition::Partial { .. } = report.disposition {
-            report.left_bytes = Some(self.backend.size(&retired_generation)?);
+            report.left = Some(self.backend.size(&retired_generation)?);
         }
         Ok(report)
     }
@@ -195,7 +194,6 @@ impl Run<'_> {
             Capture::Whole => self.backend.archive_ignored(self.history.trees_mut(), generation)?,
             Capture::AfterRemovalBegan => None,
         };
-        report.shared_names = set.shared_names;
         let lock = self.backend.lock_copy(self.place)?;
         let Some(saved) = self.commit_capture(&retired, &tree, ignored, report)? else {
             return Ok(Disposition::Kept(Kept::ChangeDivergent));

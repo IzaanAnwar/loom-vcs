@@ -71,7 +71,7 @@ fn names_of(history: &dyn History, backend: &dyn CopyBackend, lane: &Lane, item:
     };
     if let AreaEntry::Slot { .. } = item.entry
         && let Some(pending) = &lane.pending
-        && pending.slotted().is_some_and(|slotted| Some(slotted.id) == path)
+        && Some(pending.slot) == path
     {
         names.pending = pending.next.iter().chain(&pending.prior).map(|g| g.binding.clone()).collect();
     }

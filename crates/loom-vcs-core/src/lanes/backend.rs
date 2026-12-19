@@ -39,13 +39,13 @@ pub trait CopyBackend {
         from: Option<&Gen>,
     ) -> Result<Option<Binding>>;
     /// The act of a durable pending publish: an exchange for an update, a rename that never replaces for a create, and
-    /// for an archive a rename of the name into the archived generation's slot. A failed act is not an error: the
+    /// for an archive a rename of the name into the pending record's fresh slot. A failed act is not an error: the
     /// observation that follows judges what happened.
     fn act(&mut self, place: &Binding, pending: &Pending) -> Result<()>;
     /// Exchanges the name and `next`'s slot again, after an exchange moved a foreign entry into the slot.
     fn swap_back(&mut self, place: &Binding, next: &Gen) -> Result<()>;
-    /// Renames what an archive moved into `archived`'s slot back to the name, never over anything.
-    fn rename_back(&mut self, place: &Binding, archived: &Gen) -> Result<()>;
+    /// Renames what an archive moved into `slot` back to the name, never over anything.
+    fn rename_back(&mut self, place: &Binding, slot: GenId) -> Result<()>;
 
     /// Flushes the copy's parent and area, then matches the name and the pending publish's slot by identity.
     fn observe(&mut self, place: &Binding, pending: &Pending) -> Result<Evidence>;
@@ -115,8 +115,8 @@ pub trait CopyBackend {
     /// Removes the generation's root from the prune area, only while it is the generation and empty, then flushes the
     /// prune area.
     fn remove_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval>;
-    /// The generation's size, and how it was measured.
-    fn size(&mut self, generation: &Gen) -> Result<Bytes>;
+    /// The generation's size, how it was measured, and how many of its files have other names.
+    fn size(&mut self, generation: &Gen) -> Result<Size>;
 }
 
 /// One entry of a copy's area, and the backend's binding for it.
@@ -172,7 +172,13 @@ pub struct CaptureSet {
     pub entries: BTreeMap<Box<[u8]>, Captured>,
     /// What the capture left, by path, with why: never removed by this run.
     pub left: Vec<(String, Left)>,
-    /// Files with other names outside the generation: removing this name frees none of their bytes.
+}
+
+/// What a generation holds on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size {
+    pub bytes: Bytes,
+    /// Files with other names outside the generation: removing the generation frees none of their bytes.
     pub shared_names: u64,
 }
 

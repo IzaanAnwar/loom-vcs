@@ -11,7 +11,7 @@ use crate::lanes::backend::{CopyBackend, CopyLock};
 use crate::lanes::decide::recovery::{self, Recovery};
 use crate::lanes::decide::{Obstruction, publish};
 use crate::lanes::history::{History, PublisherLock};
-use crate::lanes::ids::{CopyId, TreeId};
+use crate::lanes::ids::{CopyId, GenId, TreeId};
 use crate::lanes::lane::{Gen, Lane, LaneState, PendingKind};
 use crate::{Error, Result};
 
@@ -42,6 +42,8 @@ pub struct Run<'a> {
     kind: PendingKind,
     target: Option<TreeId>,
     building: Option<Gen>,
+    /// The fresh slot an archive moves the copy into.
+    archive_slot: Option<GenId>,
     finish_with: Option<Obstruction>,
     /// A publish an earlier run left pending is being recovered; the op itself runs after it.
     recovering: bool,
@@ -71,6 +73,7 @@ impl<'a> Run<'a> {
             kind: kind_of(op),
             target: None,
             building: None,
+            archive_slot: None,
             finish_with: None,
             recovering: false,
             report: Report::default(),

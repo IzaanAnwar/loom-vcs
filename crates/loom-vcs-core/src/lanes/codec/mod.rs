@@ -25,7 +25,7 @@ pub fn encode_lane(lane: &Lane) -> Result<Vec<u8>> {
     match &lane.pending {
         None => w.u8(0),
         Some(p) => {
-            w.u8(1).u8(pending_code(p.kind));
+            w.u8(1).u8(pending_code(p.kind)).u64(p.slot.0);
             put_optional_gen(&mut w, p.next.as_ref());
             put_optional_gen(&mut w, p.prior.as_ref());
             &mut w
@@ -49,7 +49,8 @@ pub fn decode_lane(bytes: &[u8]) -> Result<Lane> {
         1 => {
             let kind_code = r.u8()?;
             let kind = pending_kind(&r, kind_code)?;
-            Some(Pending { kind, next: get_optional_gen(&mut r)?, prior: get_optional_gen(&mut r)? })
+            let slot = GenId(r.u64()?);
+            Some(Pending { kind, slot, next: get_optional_gen(&mut r)?, prior: get_optional_gen(&mut r)? })
         }
         n => return Err(r.corrupt(&format!("pending marker {n}"))),
     };

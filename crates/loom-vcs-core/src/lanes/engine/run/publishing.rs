@@ -31,6 +31,8 @@ impl Run<'_> {
         })?;
         retired::capture_written(self.history, self.backend, copy, &written)?;
         if self.kind == PendingKind::Archive {
+            let (number, _) = transact::save(self.history, |c| Ok(c.lanes.allocate()))?;
+            self.archive_slot = Some(GenId(number));
             return Ok(Some(Step::WritePending));
         }
         let head = self.history.head()?;
@@ -67,6 +69,11 @@ impl Run<'_> {
     /// removed and made again from the new tree.
     pub(super) fn write_pending(&mut self) -> Result<Option<Step>> {
         let (kind, next) = (self.kind, self.building.clone());
+        let slot = match (&next, self.archive_slot) {
+            (Some(built), _) => built.id,
+            (None, Some(slot)) => slot,
+            (None, None) => return Err(Error::Refused("a publish names no slot".into())),
+        };
         let wanted = self.target.clone().map(ChangeTree::One);
         let lane = self.lane()?;
         let copy = self.copy;
@@ -76,7 +83,7 @@ impl Run<'_> {
             }
             let mut lane = c.lane(copy)?;
             let prior = if kind == PendingKind::Create { None } else { lane.live.clone() };
-            lane.pending = Some(Pending { kind, next: next.clone(), prior });
+            lane.pending = Some(Pending { kind, slot, next: next.clone(), prior });
             c.put(&lane)?;
             Ok(true)
         })?;
@@ -113,7 +120,7 @@ impl Run<'_> {
         let missing = || Error::Refused("the pending publish names no generation to move back".into());
         match step {
             Step::SwapBack => self.backend.swap_back(&lane.place, pending.next.as_ref().ok_or_else(missing)?)?,
-            _ => self.backend.rename_back(&lane.place, pending.prior.as_ref().ok_or_else(missing)?)?,
+            _ => self.backend.rename_back(&lane.place, pending.slot)?,
         }
         Ok(Some(Step::Recover))
     }
@@ -124,8 +131,7 @@ impl Run<'_> {
         let kind = self.save_lane(|c, mut lane| {
             let pending = lane.pending.take().ok_or_else(|| Error::Refused("no publish is pending".into()))?;
             if let Some(prior) = &pending.prior {
-                let slot = pending.slotted().map_or(prior.id, |g| g.id);
-                c.lanes.put_retired(c.nodes, copy, &retire(prior, slot, &lane))?;
+                c.lanes.put_retired(c.nodes, copy, &retire(prior, pending.slot, &lane))?;
             }
             match pending.kind {
                 PendingKind::Create | PendingKind::Update => {
@@ -165,7 +171,7 @@ impl Run<'_> {
         self.save_lane(|c, mut lane| {
             let pending = lane.pending.take().ok_or_else(|| Error::Refused("no publish is pending".into()))?;
             if let Some(next) = &pending.next {
-                c.lanes.put_retired(c.nodes, copy, &retire(next, next.id, &lane))?;
+                c.lanes.put_retired(c.nodes, copy, &retire(next, pending.slot, &lane))?;
             }
             c.put(&lane)
         })?;

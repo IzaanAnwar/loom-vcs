@@ -60,6 +60,23 @@ fn archiving_frees_the_name_for_a_new_copy() {
     assert_eq!(root.copy_named(&nodes, &NameKey::of("a").unwrap()).unwrap(), Some(CopyId(2)));
 }
 
+/// A name freed by an archive keeps every copy archived under it, oldest first, whether or not a new copy took it;
+/// archiving a copy again adds nothing.
+#[test]
+fn an_archived_copy_is_found_by_its_name_after_the_name_is_reused() {
+    let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
+    let key = NameKey::of("a").unwrap();
+    assert!(root.archived_named(&nodes, &key).unwrap().is_empty());
+    root.put_lane(&mut nodes, &lane(1, "a", LaneState::Active)).unwrap();
+    assert!(root.archived_named(&nodes, &key).unwrap().is_empty(), "a live copy is not archived");
+    root.put_lane(&mut nodes, &lane(1, "a", LaneState::Archived)).unwrap();
+    root.put_lane(&mut nodes, &lane(2, "A", LaneState::Active)).unwrap();
+    root.put_lane(&mut nodes, &lane(2, "A", LaneState::Archived)).unwrap();
+    root.put_lane(&mut nodes, &lane(1, "a", LaneState::Archived)).unwrap();
+    assert_eq!(root.archived_named(&nodes, &key).unwrap(), [CopyId(1), CopyId(2)]);
+    assert!(root.archived_named(&nodes, &NameKey::of("b").unwrap()).unwrap().is_empty());
+}
+
 #[test]
 fn a_copy_name_never_changes() {
     let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
@@ -107,6 +124,7 @@ fn the_root_reads_back_as_written() {
     let (mut nodes, mut root) = (MemoryNodes::default(), LaneRoot::default());
     root.put_lane(&mut nodes, &lane(1, "a", LaneState::Active)).unwrap();
     root.put_retired(&mut nodes, CopyId(1), &retired(1)).unwrap();
+    root.put_lane(&mut nodes, &lane(2, "b", LaneState::Archived)).unwrap();
     root.allocate();
     assert_eq!(LaneRoot::decode(&root.encode().unwrap()).unwrap(), root);
 }
