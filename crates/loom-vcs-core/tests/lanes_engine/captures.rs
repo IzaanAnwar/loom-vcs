@@ -97,3 +97,26 @@ fn a_generation_is_kept_while_its_change_is_divergent_and_freed_once_it_resolves
     assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
     store.assert_no_leak(copy);
 }
+
+/// A write into a retired generation whose capture the change could not take, because it was divergent, is captured
+/// again at later operations until the change takes it.
+#[test]
+fn a_late_write_a_divergent_change_could_not_take_is_captured_again_once_it_resolves() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let old = store.lane(copy).live.unwrap().binding;
+    store.move_change(&[("a.txt", "2")]);
+    store.lanes().update(copy).unwrap();
+    let resolved = change_tree(&store);
+    let change = store.change.clone();
+
+    store.history.set_change(&change, ChangeTree::Divergent);
+    store.outside.write(&old, "late.txt", Some(b"late")).unwrap();
+    let report = store.lanes().update(copy).unwrap();
+    assert_eq!(report.obstruction, Some(Obstruction::ChangeDivergent));
+    store.lanes().update(copy).unwrap();
+
+    store.history.set_change(&change, resolved);
+    store.lanes().update(copy).unwrap();
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
+}

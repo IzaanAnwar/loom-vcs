@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use super::world::{During, State};
 use crate::Result;
-use crate::lanes::backend::{AreaItem, Capture, CopyBackend, CopyLock, HeldBy, Holder};
+use crate::lanes::backend::{AreaItem, Capture, CopyBackend, CopyLock, Epoch, HeldBy, Holder};
 use crate::lanes::decide::Found;
 use crate::lanes::decide::proof;
 use crate::lanes::decide::reclaim::Here;
@@ -168,12 +168,32 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().area(place)
     }
 
+    fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>> {
+        self.state.borrow().written(place)
+    }
+
+    fn captured(&mut self, generation: &Gen, epoch: Epoch) -> Result<()> {
+        self.state.borrow_mut().captured(generation, epoch)
+    }
+
     fn archive_ignored(&mut self, trees: &mut dyn Trees, generation: &Gen) -> Result<Option<TreeId>> {
         self.state.borrow_mut().archive_ignored(trees, generation)
     }
 
     fn capture_entry(&mut self, trees: &mut dyn Trees, entry: &Binding) -> Result<TreeId> {
         self.state.borrow_mut().capture_entry(trees, entry)
+    }
+
+    fn unsettled(&mut self, place: &Binding) -> Result<Vec<AreaItem>> {
+        self.state.borrow_mut().unsettled(place)
+    }
+
+    fn settle(&mut self, place: &Binding, item: &AreaItem) -> Result<()> {
+        self.state.borrow_mut().settle(place, item)
+    }
+
+    fn built_as(&self, entry: &Binding) -> Result<Option<GenId>> {
+        self.state.borrow().built_as(entry)
     }
 
     fn same_entry(&self, entry: &Binding, generation: &Binding) -> Result<bool> {

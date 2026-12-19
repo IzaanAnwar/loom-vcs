@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use super::trees::tree_of;
-use crate::lanes::backend::{HeldBy, Holder};
+use crate::lanes::backend::{Epoch, HeldBy, Holder};
+use crate::lanes::decide::area::AreaEntry;
 use crate::lanes::history::{FileBytes, Trees};
 use crate::lanes::ids::{BootId, GenId, TreeId};
 use crate::lanes::lane::{BackendKind, Binding};
@@ -24,8 +25,12 @@ pub(super) enum Entry {
 
 impl Entry {
     pub(super) fn binding(self) -> Binding {
+        binding(self.identity())
+    }
+
+    pub(super) fn identity(self) -> u64 {
         match self {
-            Entry::Generation(identity) | Entry::Foreign(identity) => binding(identity),
+            Entry::Generation(identity) | Entry::Foreign(identity) => identity,
         }
     }
 }
@@ -37,6 +42,25 @@ pub(super) struct Area {
     pub reclaim: BTreeMap<GenId, Entry>,
     /// The build log: each build's number and the identity it was made with.
     pub log: BTreeMap<GenId, u64>,
+    /// What a sweep judged at each path, by identity.
+    pub settled: BTreeMap<AreaPath, u64>,
+}
+
+/// A path in a copy's area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum AreaPath {
+    Slot(GenId),
+    Reclaim(GenId),
+}
+
+impl AreaPath {
+    pub(super) fn of(entry: AreaEntry) -> Option<Self> {
+        match entry {
+            AreaEntry::Slot { generation, .. } => Some(AreaPath::Slot(generation)),
+            AreaEntry::Reclaim(generation) => Some(AreaPath::Reclaim(generation)),
+            AreaEntry::Own | AreaEntry::Unknown => None,
+        }
+    }
 }
 
 /// A generation, or an entry loom did not make: a base tree that is never enumerated, and what was written over it.
@@ -45,6 +69,11 @@ pub(super) struct Generation {
     /// Paths written (`Some`) or deleted (`None`) since the generation was built.
     pub files: BTreeMap<String, Option<FileBytes>>,
     pub holders: Vec<Holder>,
+    /// The number loom built it under; `None` for an entry another process made.
+    pub id: Option<GenId>,
+    /// Counts writes; `captured` is the count a saved capture held.
+    pub epoch: Epoch,
+    pub captured: Epoch,
     /// While a reclaim excludes writers: whether one wrote anyway, which breaks the exclusion as a write breaks a
     /// lease.
     pub excluded: Option<bool>,
@@ -136,6 +165,7 @@ impl State {
     pub fn write(&mut self, generation: &Binding, path: &str, bytes: Option<&[u8]>) -> Result<()> {
         let generation = self.generation_mut(generation)?;
         generation.files.insert(path.into(), bytes.map(Into::into));
+        generation.epoch.0 += 1;
         if let Some(broken) = &mut generation.excluded {
             *broken = true;
         }
@@ -190,7 +220,18 @@ impl State {
     fn foreign_entry(&mut self, files: &[(&str, &[u8])]) -> u64 {
         let identity = self.new_identity();
         let files = files.iter().map(|(path, bytes)| (path.to_string(), Some(FileBytes::from(*bytes)))).collect();
-        self.generations.insert(identity, Generation { base: tree_of(None), files, holders: vec![], excluded: None });
+        self.generations.insert(
+            identity,
+            Generation {
+                base: tree_of(None),
+                files,
+                holders: vec![],
+                id: None,
+                epoch: Epoch(0),
+                captured: Epoch(0),
+                excluded: None,
+            },
+        );
         identity
     }
 

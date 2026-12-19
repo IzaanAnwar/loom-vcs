@@ -53,15 +53,14 @@ fn cost_of_one_update(population: &Population) -> Costs {
     store.history.costs().since(before)
 }
 
-/// A store a thousand times larger in files, copies and changes. Every trie lookup is a hash path, which a thousand
-/// times the entries lengthens by log16(1000), about 2.5 levels; three times the small store's reads and writes
-/// leaves room for that and for nothing that grows with the store.
-/// The updated copy keeps three retired generations in both: an update captures each of them again, so that cost
-/// follows their number, not the store's size.
+/// A store a thousand times larger in files, copies and changes, and a copy with a hundred times the retired
+/// generations. Every trie lookup is a hash path, which a thousand times the entries lengthens by log16(1000), about
+/// 2.5 levels; three times the small store's reads and writes leaves room for that and for nothing that grows with the
+/// store. An update captures only the retired generations written since the last one.
 #[test]
 fn an_update_costs_the_same_in_a_store_a_thousand_times_larger() {
     let small = cost_of_one_update(&Population { files: 1_000, copies: 10, retired: 3 });
-    let large = cost_of_one_update(&Population { files: 1_000_000, copies: 10_000, retired: 3 });
+    let large = cost_of_one_update(&Population { files: 1_000_000, copies: 10_000, retired: 300 });
     println!("one update, 1k files and 10 copies: {small:?}; 1M files and 10k copies: {large:?}");
     assert_eq!(large.tree_edits, small.tree_edits, "captures and merges do not depend on the store");
     assert!(large.node_reads <= 3 * small.node_reads, "reads: {small:?} then {large:?}");
