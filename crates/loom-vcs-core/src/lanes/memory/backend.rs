@@ -245,16 +245,20 @@ impl CopyBackend for State {
         let name = self.new_identity();
         let area = self.area_of_mut(place)?;
         let Some(moved) = area.slots.remove(&retired.slot) else { return Ok(Moved::Gone) };
+        area.prune.insert(name, moved);
         if moved == it {
-            area.prune.insert(name, moved);
             return Ok(Moved::Moved);
         }
-        if let Some(taken) = area.slots.insert(retired.slot, moved) {
-            area.slots.insert(retired.slot, taken);
-            area.prune.insert(name, moved);
-            return Ok(Moved::Mismatch { found: moved.binding(), at: Some(format!("prune/{name:x}")) });
+        self.run_scheduled(During::MoveBack)?;
+        let area = self.area_of_mut(place)?;
+        let found = moved.binding();
+        // The way back is an exclusive move too: whatever took the slot meanwhile stays, and the entry stays here.
+        if area.slots.contains_key(&retired.slot) {
+            return Ok(Moved::Mismatch { found, at: Some(format!("prune/{name:x}")) });
         }
-        Ok(Moved::Mismatch { found: moved.binding(), at: None })
+        area.prune.remove(&name);
+        area.slots.insert(retired.slot, moved);
+        Ok(Moved::Mismatch { found, at: None })
     }
 
     fn fence(&mut self, _place: &Binding) -> Result<()> {

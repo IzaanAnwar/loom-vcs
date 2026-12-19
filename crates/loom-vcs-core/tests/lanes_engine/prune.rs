@@ -195,6 +195,29 @@ fn something_else_moved_from_the_slot_is_put_back_and_reported() {
     assert!(in_slot, "the other process's entry is back in the slot");
 }
 
+/// A third entry takes the slot while loom moves back the one it moved by mistake: that one stays in the prune area,
+/// named in the report, and every later run reports it and touches nothing of it.
+#[test]
+fn something_else_that_cannot_be_put_back_is_left_in_the_prune_area_and_reported() {
+    let (mut store, copy, _) = retired_one();
+    let place = store.lane(copy).place;
+    let slot = store.retired(copy)[0].slot;
+    let theirs = vec![("theirs.txt".to_string(), b"theirs".as_slice().into())];
+    let third = vec![("third.txt".to_string(), b"third".as_slice().into())];
+    store.outside.during(During::Move, Act::ReplaceSlot { place: place.clone(), generation: slot, files: theirs });
+    store.outside.during(During::MoveBack, Act::ReplaceSlot { place: place.clone(), generation: slot, files: third });
+    let report = one(&mut store, copy);
+    let Disposition::Kept(Kept::IdentityMismatch { found, at: Some(at) }) = report.disposition else {
+        panic!("{report:?}")
+    };
+    assert!(at.starts_with("prune/"), "{at}");
+
+    let next = run(&mut store, copy, false);
+    let stranded = next.found.iter().find(|entry| entry.binding == found).expect("reported by the next run");
+    assert_eq!((stranded.at, &stranded.backup), (AreaEntry::Prune, &None));
+    assert_eq!(store.read_generation(&found, "theirs.txt").as_deref(), Some("theirs"), "never touched");
+}
+
 #[test]
 fn a_generation_moved_away_is_reported_missing_and_its_record_removed() {
     let (mut store, copy, old) = retired_one();

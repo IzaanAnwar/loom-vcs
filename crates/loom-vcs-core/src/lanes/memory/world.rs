@@ -180,6 +180,8 @@ pub enum During {
     Captured,
     Locate,
     Move,
+    /// An entry that is not the generation was moved out of the slot, and is not yet moved back.
+    MoveBack,
     Fence,
     Read,
     Walk,
