@@ -49,7 +49,7 @@ pub(in crate::engine) use self::versions::DESCRIPTION_CONFLICT;
 pub use self::versions::{ChangeNote, Landed, Landing, Note};
 use super::store::{BackendKind, FsckDepth, FsckReport};
 use super::store_git::head::StoreHead;
-use super::store_git::locks::{Holder, OpenHold, StoreLock};
+use super::store_git::locks::{Holder, OPEN_WAIT, OpenHold, StoreLock};
 use super::store_git::sweep::SweepReport;
 use super::store_git::{self, FoldReport, GitStore, RecoveryReport, durable};
 use crate::error::{EngineContext as _, Error, Result};
@@ -221,7 +221,7 @@ impl Repo {
     /// remote, so either may drop what the other pushed.
     pub fn open(root: &Path, opts: &StoreOptions) -> Result<Self> {
         store_git::check_layout(root)?;
-        Self::open_held(root, opts, OpenHold::shared(root)?)
+        Self::open_held(root, opts, OpenHold::shared(root, OPEN_WAIT)?)
     }
 
     /// Opens a store nobody else has open, and keeps it so: refused as busy, naming who has it open, when anyone does.
