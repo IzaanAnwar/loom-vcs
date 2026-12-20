@@ -1,0 +1,167 @@
+//! The git map over generated lines, in process with the real command table: a dropped verb answers the same whatever
+//! its arguments, its examples carry the caller's location flags and nothing else of the line, and a shared verb's
+//! git-only flag names its help.
+
+mod common;
+
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use common::{NOW, check_envelope};
+use loom_vcs::commands::{self, OwnerOnly};
+use loom_vcs::{Env, run};
+use loom_vcs_core::locate::{Locate, Located};
+use loom_vcs_core::rule::Failure;
+use serde_json::Value;
+
+/// Finds no copy anywhere, so a command that gets past parsing runs without one.
+struct Nowhere;
+
+impl Locate for Nowhere {
+    fn locate(&self, _: &Path, _: Option<&str>) -> Result<Option<Located>, Failure> {
+        Ok(None)
+    }
+}
+
+fn reply(line: &[String]) -> (u8, Value) {
+    let env =
+        Env { locate: Box::new(Nowhere), reports: None, now: || Ok(SystemTime::UNIX_EPOCH + Duration::from_secs(NOW)) };
+    let argv: Vec<String> = std::iter::once("--json".to_owned()).chain(line.iter().cloned()).collect();
+    let printed = run(&commands::registry(), &argv, &env);
+    (printed.code, check_envelope(&printed.stdout))
+}
+
+fn words(line: &[&str]) -> Vec<String> {
+    line.iter().map(|word| (*word).to_owned()).collect()
+}
+
+/// The map's verbs of one kind, as `help git` lists them.
+fn verbs(kind: &str) -> Vec<String> {
+    let (_, json) = reply(&words(&["help", "git"]));
+    let rows = json["data"]["verbs"].as_array().expect("verbs").iter();
+    rows.filter(|row| row["kind"] == kind).map(|row| row["verb"].as_str().expect("verb").to_owned()).collect()
+}
+
+/// Words a git line is made of: flags, paths, revisions, the separator and odd names.
+const PIECES: &[&str] = &[
+    "-f",
+    "--force",
+    "-a",
+    "-b",
+    "-d",
+    "-D",
+    "-n",
+    "--dry-run",
+    "--delete",
+    "--tags",
+    "--all",
+    "-u",
+    "--hard",
+    "--soft",
+    "-x",
+    "-p",
+    "-i",
+    "--continue",
+    "--abort",
+    "-C",
+    "-m",
+    "--amend",
+    "--no-verify",
+    "-c",
+    "--copy",
+    "src/a.rs",
+    "b c.rs",
+    "-odd.rs",
+    ".",
+    "",
+    "../x",
+    "--",
+    "HEAD",
+    "HEAD~2",
+    "@",
+    "@-",
+    "origin/main",
+    "main",
+    "a1b2c3d",
+    "@{u}",
+    "HEAD@{1}",
+    "a..b",
+    "trunk",
+    "origin",
+    "fix",
+];
+
+/// Argument lists from a fixed seed, so every run tests the same lines.
+fn generated(count: usize) -> Vec<Vec<String>> {
+    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = move |bound: usize| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(state >> 33).expect("fits") % bound
+    };
+    (0..count).map(|_| (0..next(6)).map(|_| PIECES[next(PIECES.len())].to_owned()).collect()).collect()
+}
+
+/// Location flags before the verb, as given, and as each example must carry them.
+const LOCATIONS: &[(&[&str], &[&str])] = &[
+    (&[], &[]),
+    (&["-C", "../x"], &["-C", "../x"]),
+    (&["--copy", "task"], &["--copy", "task"]),
+    (&["-qC", "/a b", "--copy=t"], &["-C", "/a b", "--copy=t"]),
+    (&["-C/r", "--at-op", "o"], &["-C/r"]),
+];
+
+/// `help git <verb>`'s intents, each `loom-vcs` example carrying these location flags after the program's name.
+fn intents_with(verb: &str, location: &[&str]) -> Value {
+    let (_, json) = reply(&words(&["help", "git", verb]));
+    let mut intents = json["data"]["intents"].clone();
+    for intent in intents.as_array_mut().expect("intents") {
+        if intent["kind"].is_null()
+            && let Some(example) = intent["example"].as_array_mut()
+        {
+            example.splice(1..1, location.iter().map(|flag| Value::from(*flag)));
+        }
+    }
+    intents
+}
+
+#[test]
+fn a_dropped_verb_answers_the_same_whatever_its_arguments_and_wherever_it_was_aimed() {
+    let dropped = verbs("dropped");
+    assert_eq!(dropped.len(), 24, "{dropped:?}");
+    let lines = generated(16);
+    for verb in &dropped {
+        for (given, carried) in LOCATIONS {
+            let intents = intents_with(verb, carried);
+            assert!(!intents.as_array().expect("intents").is_empty(), "{verb}");
+            for args in &lines {
+                let line: Vec<String> = words(given).into_iter().chain([verb.clone()]).chain(args.clone()).collect();
+                let (code, json) = reply(&line);
+                assert_eq!((code, &json["error"]["rule"]), (2, &Value::from("dropped-command")), "{line:?}");
+                assert_eq!(json["error"]["next"], serde_json::json!([["loom-vcs", "help", "git", verb]]), "{line:?}");
+                assert_eq!(json["error"]["intents"], intents, "{line:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_git_only_flag_on_a_shared_verb_names_its_help() {
+    let shared = verbs("shared");
+    assert_eq!(shared, ["status", "diff", "log", "show", "commit", "restore", "revert", "clone", "gc"]);
+    let git_only: &[&[&str]] =
+        &[&["-a"], &["--oneline"], &["--cached"], &["--staged"], &["-C", "HEAD"], &["HEAD"], &["--", "a.rs"]];
+    for verb in &shared {
+        let owner_only = common::named(&[verb]).expect("registered").owner_only != OwnerOnly::Never;
+        for args in git_only {
+            let line: Vec<String> = [verb.as_str()].iter().chain(args.iter()).map(|w| (*w).to_owned()).collect();
+            let (code, json) = reply(&line);
+            if owner_only {
+                assert_eq!((code, &json["error"]["rule"]), (4, &Value::from("not-owner")), "{line:?}");
+                continue;
+            }
+            assert_eq!((code, &json["error"]["rule"]), (2, &Value::from("usage")), "{line:?}");
+            assert_eq!(json["error"]["next"], serde_json::json!([["loom-vcs", "help", "git", verb]]), "{line:?}");
+            assert_eq!(json["error"]["intents"], serde_json::json!([]), "{line:?}");
+        }
+    }
+}
