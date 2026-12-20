@@ -1,9 +1,8 @@
 //! The store's locks between processes.
 //!
 //! Every lock file is opened without truncating, locked and never removed: the kernel releases a lock when its holder
-//! dies, so on a file system that honours it a held lock always has a live
-//! holder, and nothing is ever removed to break one. Each time the store lock is taken, the probe refuses a file system
-//! where that does not hold.
+//! dies, so on a file system that honours it a held lock always has a live holder, and nothing is ever removed to
+//! break one. Each time the store lock is taken, the probe refuses a file system where that does not hold.
 //!
 //! - `open`: every process holds it shared while it has the store open, with a record of itself in `open.d/` that it
 //!   holds locked; `gc` takes it exclusive, so it runs only when nobody has the store open, and can name who has.

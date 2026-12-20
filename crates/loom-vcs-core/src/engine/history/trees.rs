@@ -148,7 +148,8 @@ impl JjTrees {
     }
 }
 
-/// The git tree that keeps what `id` names reachable: the tree itself, or the conflict tree whose entries are its terms.
+/// The git tree that keeps what `id` names reachable: the tree itself, or the conflict tree whose entries are its
+/// terms.
 pub(crate) fn git_tree_of(id: &TreeId) -> Result<jj_lib::backend::TreeId> {
     git_tree_id(conflict_tree_of(id).unwrap_or(id.as_bytes()))
 }

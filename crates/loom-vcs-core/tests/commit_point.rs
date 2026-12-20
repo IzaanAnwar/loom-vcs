@@ -15,8 +15,8 @@ use loom_vcs_core::engine::{BackendKind, Holder, JjHistory, Repo, Rev};
 use loom_vcs_core::lanes::history::History as _;
 
 /// Taken by every test here that starts processes. A child started by fork shares the parent's open files, and with
-/// them its locks, until it runs its program; a test that needs a store alone would meet another test's child holding it
-/// open for that moment.
+/// them its locks, until it runs its program; a test that needs a store alone would meet another test's child holding
+/// it open for that moment.
 static SPAWNING: Mutex<()> = Mutex::new(());
 
 fn spawning() -> std::sync::MutexGuard<'static, ()> {
