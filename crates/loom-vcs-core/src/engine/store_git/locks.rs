@@ -258,8 +258,11 @@ impl OpenHold {
         if try_lock(&open, true, &path)? {
             return Ok(Self { _open: open, record: None });
         }
-        let holders = open_holders(&root.join(OPEN_DIR))?;
-        let named: Vec<String> = holders.iter().map(ToString::to_string).collect();
+        let (holders, unnamed) = open_holders(&root.join(OPEN_DIR))?;
+        let mut named: Vec<String> = holders.iter().map(ToString::to_string).collect();
+        if unnamed > 0 {
+            named.push(format!("{unnamed} more"));
+        }
         Err(Error::Busy(format!(
             "the store is open in {}",
             if named.is_empty() { "a process".into() } else { named.join(", ") }
@@ -276,20 +279,26 @@ impl Drop for OpenHold {
     }
 }
 
-/// The holders whose records in `dir` are locked; a record nobody holds was left by a process that died, and goes.
-fn open_holders(dir: &Path) -> Result<Vec<Holder>> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Ok(vec![]) };
-    let mut holders = vec![];
+/// The holders whose records in `dir` are locked, and how many more hold one that cannot be opened: on Windows, a
+/// record its owner is deleting on the way out. A record nobody holds was left by a process that died, and goes.
+fn open_holders(dir: &Path) -> Result<(Vec<Holder>, usize)> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Ok((vec![], 0)) };
+    let (mut holders, mut unnamed) = (vec![], 0);
     for entry in entries.flatten() {
         let path = entry.path();
-        let file = lock_file(&path)?;
+        let Ok(file) = lock_file(&path) else {
+            unnamed += 1;
+            continue;
+        };
         if try_lock(&file, true, &path)? {
             let _ = std::fs::remove_file(&path);
         } else if let Some(holder) = holder(&path) {
             holders.push(holder);
+        } else {
+            unnamed += 1;
         }
     }
-    Ok(holders)
+    Ok((holders, unnamed))
 }
 
 /// The store lock, held by the one writer that publishes.
@@ -414,6 +423,18 @@ mod tests {
         assert_eq!(command(&["loom-vcs", "https://me:token@host/repo"]), "loom-vcs");
         assert_eq!(command(&["loom-vcs", "--token=secret", "push"]), "loom-vcs");
         assert_eq!(command(&[]), "");
+    }
+
+    /// A record that cannot be opened, as on Windows while its owner deletes it on the way out, is a holder whose name
+    /// is unknown: the store is busy, never an I/O error.
+    #[test]
+    fn a_record_that_cannot_be_opened_counts_as_a_holder_without_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = OpenHold::shared(dir.path(), Duration::ZERO).unwrap();
+        std::fs::create_dir_all(dir.path().join(OPEN_DIR).join("unopenable")).unwrap();
+        let err = OpenHold::alone(dir.path()).unwrap_err();
+        assert!(matches!(&err, Error::Busy(why) if why.contains("1 more")), "{err}");
+        drop(open);
     }
 
     #[test]
