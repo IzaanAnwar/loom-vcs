@@ -329,7 +329,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn an_area_is_refused_on_a_volume_without_birth_times() {
-        let err = Area::open_or_make(Path::new("/proc/self/loom-area")).err().expect("refused");
+        let err = Area::open_or_make(Path::new("/proc/loom-area")).err().expect("refused");
         assert!(matches!(&err, Error::Refused(why) if why.contains("no birth times")), "{err:?}");
     }
 
