@@ -4,8 +4,9 @@
 //! content is there too, whoever wrote it. jj and gix flush neither objects nor refs, so they write both into a
 //! private git directory (`incoming`). `Durability::place_written` moves them into the store, each under its own name:
 //! content first, then the objects, then the refs that name them. An object already in the store under its name is
-//! read back and its hash checked before it is relied on: a power cut can leave a name with no or part of its content. `git` flushes what it writes before naming it once it is
-//! told to (`git_cmd`), and jj does the same for its operations, metadata tables and index.
+//! read back and its hash checked before it is relied on: a power cut can leave a name with no or part of its content.
+//! One that fails is replaced by the write's own copy, never trusted. `git` flushes what it writes before naming it
+//! once it is told to (`git_cmd`), and jj does the same for its operations, metadata tables and index.
 //!
 //! A name is an entry of its directory, and stays only once that is flushed. A process flushes the directory of every
 //! object it relies on, also of one it found there: whoever named it may have been killed before doing so.
@@ -210,19 +211,21 @@ impl Durability {
         order(&objects)
     }
 
-    /// Moves `paths`, whose content is flushed, into the store and flushes the directories they are in. `verify` checks
-    /// what is there already under a name, which another writer may have named before a power cut took its content.
-    fn place(&self, paths: &[PathBuf], verify: impl Fn(&Path) -> Result<()>) -> Result<()> {
+    /// Moves `paths`, whose content is flushed, into the store and flushes the directories they are in. `intact` says
+    /// whether a file under a name in a git directory holds what the name says: one already in the store that does not
+    /// (another writer named it before a power cut took its content) is replaced by this write's copy when that one is
+    /// whole, and refuses the write otherwise.
+    fn place(&self, paths: &[PathBuf], intact: impl Fn(&Path, &Path) -> Result<bool>) -> Result<()> {
         let mut dirs = BTreeSet::new();
         for path in paths {
             let (from, to) = (self.incoming.git_dir().join(path), self.git_dir.join(path));
             dirs.extend(to.ancestors().skip(1).take_while(|dir| *dir != self.git_dir).map(Path::to_path_buf));
             loop {
-                let moved = if to.exists() {
-                    verify(path)?;
-                    std::fs::remove_file(&from)
-                } else {
-                    std::fs::rename(&from, &to)
+                let moved = match to.exists() {
+                    true if intact(&self.git_dir, path)? => std::fs::remove_file(&from),
+                    true if from.exists() && intact(self.incoming.git_dir(), path)? => std::fs::rename(&from, &to),
+                    true => return Err(damaged_object(path)),
+                    false => std::fs::rename(&from, &to),
                 };
                 match moved {
                     Err(e) if e.kind() == ErrorKind::NotFound && from.exists() => {
@@ -263,10 +266,10 @@ impl Durability {
         kill_point("flush.contents.after");
         // An object jj found in the store may be in a pack that a killed import left.
         sync_dir(&self.git_dir.join("objects/pack"))?;
-        self.place(&written.objects, |object| verify_object(&self.git_dir, object))?;
+        self.place(&written.objects, intact_object)?;
         kill_point("flush.objects.after");
         // A keep ref is named by the commit it holds, so one already there is the same.
-        self.place(&written.refs, |_| Ok(()))
+        self.place(&written.refs, |_, _| Ok(true))
     }
 
     /// Puts everything written so far into the store under its names, flushed and ordered before anything written
@@ -291,21 +294,30 @@ impl Durability {
     }
 }
 
-/// Checks that the loose object at `path` in `git_dir` holds what its name says. One that does not is a fault: jj
-/// and gix skip writing an object the store already names, so there is nothing to replace it with.
-fn verify_object(git_dir: &Path, path: &Path) -> Result<()> {
-    let damaged = |why: String| Error::Engine { context: format!("checking {}", path.display()), message: why };
-    let hex: String = path.iter().skip(1).map(|part| part.to_string_lossy()).collect();
-    let id = gix::ObjectId::from_hex(hex.as_bytes()).map_err(|e| damaged(e.to_string()))?;
+/// Whether the loose object at `path` in `git_dir` reads and holds what its name says.
+fn intact_object(git_dir: &Path, path: &Path) -> Result<bool> {
+    let hex = object_hex(path);
+    let id = gix::ObjectId::from_hex(hex.as_bytes())
+        .map_err(|e| Error::Bug(format!("{} is not an object's path: {e}", path.display())))?;
     let store = gix::odb::loose::Store::at(git_dir.join("objects"), gix::hash::Kind::Sha1);
     let mut buf = vec![];
-    let found = store.try_find(&id, &mut buf).map_err(|e| damaged(format!("the store's copy does not read: {e}")))?;
-    let object = found.ok_or_else(|| damaged("the store's copy is gone".into()))?;
-    gix::objs::compute_hash(gix::hash::Kind::Sha1, object.kind, object.data)
-        .ok()
-        .filter(|actual| *actual == id)
-        .map(drop)
-        .ok_or_else(|| damaged("the store's copy fails its hash check".into()))
+    let Ok(Some(object)) = store.try_find(&id, &mut buf) else { return Ok(false) };
+    Ok(gix::objs::compute_hash(gix::hash::Kind::Sha1, object.kind, object.data).is_ok_and(|actual| actual == id))
+}
+
+/// A damaged object in the store that this write has no whole copy of: jj and gix skip writing an object the store
+/// already names.
+fn damaged_object(path: &Path) -> Error {
+    Error::Engine {
+        context: format!("placing object {}", object_hex(path)),
+        message: "the store's copy fails its hash check and this write has no whole copy to replace it with; \
+                  `fsck` lists what it damages"
+            .into(),
+    }
+}
+
+fn object_hex(path: &Path) -> String {
+    path.iter().skip(1).map(|part| part.to_string_lossy()).collect()
 }
 
 /// The parent file a file of jj's metadata table names, if any. Reads only the header: a length, the parent's name
@@ -443,23 +455,47 @@ mod tests {
         }
     }
 
-    /// A name kept by a power cut without its content: jj skips writing an object the store names, so trusting the
-    /// name would lose the object for good.
+    /// A loose object holding `bytes` written into `git_dir` as git would, and its path under it.
+    fn loose_blob(git_dir: &Path, bytes: &[u8]) -> PathBuf {
+        use gix::objs::Write as _;
+        let store = gix::odb::loose::Store::at(git_dir.join("objects"), gix::hash::Kind::Sha1);
+        let id = store.write_buf(gix::objs::Kind::Blob, bytes).unwrap();
+        object_path(&id.to_string())
+    }
+
+    /// A name kept by a power cut without its content is replaced by the whole copy this write has, never trusted.
     #[test]
-    fn an_object_in_the_store_that_fails_its_hash_check_refuses_the_write_and_is_left_as_it_is() {
+    fn an_object_in_the_store_that_fails_its_hash_check_is_replaced_by_the_whole_copy_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let durability = durability(dir.path());
+        let path = loose_blob(durability.incoming.git_dir(), b"x");
+        let stored = dir.path().join("bridge").join(&path);
+        let whole = std::fs::read(durability.incoming.git_dir().join(&path)).unwrap();
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, b"").unwrap();
+        let hex: String = path.iter().skip(1).map(|part| part.to_string_lossy()).collect();
+        durability.object(&hex);
+        durability.place_written().unwrap();
+        assert_eq!(std::fs::read(&stored).unwrap(), whole);
+    }
+
+    /// With no whole copy to put in its place (jj skips writing an object the store names), the write is refused
+    /// with the object named and `fsck` as the way on, and the damaged file is left for the check to report.
+    #[test]
+    fn an_object_in_the_store_that_fails_its_hash_check_with_no_whole_copy_refuses_and_names_it() {
         let dir = tempfile::tempdir().unwrap();
         let durability = durability(dir.path());
         let blob = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, b"x").unwrap().to_string();
         let path = object_path(&blob);
         let (incoming, stored) = (durability.incoming.git_dir().join(&path), dir.path().join("bridge").join(&path));
-        for (file, bytes) in [(&incoming, &b"whole"[..]), (&stored, &b""[..])] {
+        for (file, bytes) in [(&incoming, &b"torn"[..]), (&stored, &b""[..])] {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, bytes).unwrap();
         }
         durability.object(&blob);
-        let err = durability.place_written().unwrap_err();
-        assert!(err.to_string().contains("does not read") || err.to_string().contains("hash check"), "{err}");
-        assert_eq!(std::fs::read(&stored).unwrap(), b"", "nothing replaced");
+        let err = durability.place_written().unwrap_err().to_string();
+        assert!(err.contains(&blob) && err.contains("fsck"), "{err}");
+        assert_eq!(std::fs::read(&stored).unwrap(), b"");
     }
 
     #[test]
