@@ -19,6 +19,7 @@ impl Run<'_> {
     pub(super) fn save(&mut self) -> Result<Option<Step>> {
         let lane = self.lane()?;
         let live = lane.live.clone().ok_or_else(|| Error::Refused("the copy has no live generation".into()))?;
+        self.backend.look(&lane.place)?;
         let written = self.backend.written(&lane.place)?;
         let captured = self.backend.capture(self.history.trees_mut(), &live, &live.seen, Capture::Whole)?;
         let copy = self.state.copy;

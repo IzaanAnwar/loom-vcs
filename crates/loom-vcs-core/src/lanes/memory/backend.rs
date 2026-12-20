@@ -106,6 +106,11 @@ impl CopyBackend for State {
         self.read_into(trees, &generation.binding, since, mode)
     }
 
+    /// Every write reaches a memory generation's counter, so there is nothing to look at.
+    fn look(&mut self, _place: &Binding) -> Result<()> {
+        Ok(())
+    }
+
     /// Only generations written since their last saved capture are looked at; the build log, not the entry, says
     /// which number each was built under.
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>> {

@@ -34,7 +34,6 @@ mod sys;
 mod walk;
 mod watch;
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -99,14 +98,21 @@ pub struct DiskBackend {
     settings: Settings,
     /// Each copy this process has opened, by its area's id, so a generation's identity leads to its copy.
     copies: HashMap<AreaId, Rc<Copy>>,
-    /// What the last listing's holder scan found writable under each generation it looked at, by the generation's
-    /// path, each kept for that generation's next capture only.
-    writable: RefCell<HashMap<PathBuf, HashSet<String>>>,
+    /// What the operation's look saw.
+    look: Look,
+}
+
+/// What a look at the processes saw: the generations held, and the files writable under each place it looked at, by
+/// that place's path, each kept for the place's next capture only.
+#[derive(Default)]
+struct Look {
+    held: HashSet<GenId>,
+    writable: HashMap<PathBuf, HashSet<String>>,
 }
 
 impl DiskBackend {
     pub fn new(settings: Settings) -> Self {
-        Self { settings, copies: HashMap::new(), writable: RefCell::default() }
+        Self { settings, copies: HashMap::new(), look: Look::default() }
     }
 
     pub fn settings(&self) -> &Settings {

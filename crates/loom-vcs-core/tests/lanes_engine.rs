@@ -365,8 +365,8 @@ fn a_write_through_a_live_mapping_reaches_the_change_while_the_record_holds() {
     unsafe { libc::munmap(mapped, 4) };
 }
 
-/// A save reads a retired generation only while a process holds it, and once more after the last one lets go, so what
-/// a save costs follows what is in use, not how many generations the copy has had.
+/// A save reads a retired generation while the operation's look sees a process holding it, and once more after the
+/// last one lets go, so what a save costs follows what is in use, not how many generations the copy has had.
 #[cfg(unix)]
 #[test]
 fn a_save_reads_a_retired_generation_only_while_a_process_holds_it_and_once_after() {
@@ -380,17 +380,20 @@ fn a_save_reads_a_retired_generation_only_while_a_process_holds_it_and_once_afte
         store.move_change(&[("a.txt", text)]);
         store.lanes().update(copy).unwrap();
     }
-    let listed = |store: &Store<on_disk::Directory>| store.backend.written(&place).unwrap().len();
-    assert_eq!(listed(&store), 0, "each was read once after it retired, and no process holds any");
+    let listed = |store: &mut Store<on_disk::Directory>| {
+        store.backend.look(&place).unwrap();
+        store.backend.written(&place).unwrap().len()
+    };
+    assert_eq!(listed(&mut store), 0, "each was read once after it retired, and no process holds any");
 
     store.outside.hold(&retired[0], HeldBy::CurrentDirectory).unwrap();
-    assert_eq!(listed(&store), 1, "a process holds it");
+    assert_eq!(listed(&mut store), 1, "a process holds it");
     store.lanes().update(copy).unwrap();
-    assert_eq!(listed(&store), 1, "still held after a save read it");
+    assert_eq!(listed(&mut store), 1, "still held after a save read it");
     store.outside.release(&retired[0]).unwrap();
-    assert_eq!(listed(&store), 1, "read once more after its last holder left");
+    assert_eq!(listed(&mut store), 1, "read once more after its last holder left");
     store.lanes().update(copy).unwrap();
-    assert_eq!(listed(&store), 0);
+    assert_eq!(listed(&mut store), 0);
 }
 
 /// A process that writes into a retired generation and lets go before the next save is not seen by that save: the

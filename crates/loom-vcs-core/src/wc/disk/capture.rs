@@ -9,7 +9,6 @@ use std::ffi::CStr;
 use std::sync::Arc;
 
 use super::binding::Entry;
-use super::holders::Scan;
 use super::ignores::{Caches, NoIgnores};
 use super::read::{Read, read_entry};
 use super::stats::{Record, Seen};
@@ -49,12 +48,7 @@ impl DiskBackend {
         let taken = records.start(generation.id, &self.settings.stamp)?;
         let last = records.of(generation.id, since, taken)?;
         let path = copy.path_of(&super::binding::identity_of(&generation.binding)?)?;
-        let listed = path.as_ref().and_then(|path| self.writable.borrow_mut().remove(path));
-        let writable = match (&last, path, listed) {
-            (_, _, Some(listed)) => listed,
-            (Some(_), Some(path), None) => Scan::of(std::slice::from_ref(&path)).writable(&path),
-            _ => HashSet::new(),
-        };
+        let writable = path.and_then(|path| self.look.writable.remove(&path)).unwrap_or_default();
         let tracked = Tracked::of(trees, since)?;
         let rules = Rules { ignores: self.settings.ignores.clone(), caches: &self.settings.caches, tracked: &tracked };
         let mut found = Found::default();
