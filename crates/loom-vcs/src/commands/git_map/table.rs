@@ -271,12 +271,6 @@ const PUBLISH_DRAFT: Intent = runs(
     &["publish", "--draft"],
     "publish --draft pushes and opens the PR as a draft; a non-empty working change is sent too",
 );
-const DELETE_REMOTE: Intent = runs(
-    "delete a remote branch",
-    "abandon",
-    &["abandon", "<change>"],
-    "loom-vcs never deletes a remote branch; abandon drops the change and keeps it recoverable",
-);
 const TAG: Intent = later("tag a release", "tag", SLICE_3, "tag makes annotated tags, and only the owner moves one");
 const TEAMMATE: Intent = runs(
     "take a teammate's branch",
@@ -341,7 +335,7 @@ pub const GIT_VERBS: &[GitVerb] = &[
     GitVerb { verb: "cherry-pick", intents: &[PICK] },
     GitVerb { verb: "reset", intents: &[UNSTAGE, DISCARD_ALL, UNCOMMIT, GO_BACK] },
     GitVerb { verb: "revert", intents: &[REVERT, DROP_CHANGE] },
-    GitVerb { verb: "push", intents: &[PUBLISH, PUBLISH_DRAFT, DELETE_REMOTE, TAG] },
+    GitVerb { verb: "push", intents: &[PUBLISH, PUBLISH_DRAFT, TAG] },
     GitVerb { verb: "pull", intents: &[SYNC, UPDATE, TEAMMATE] },
     GitVerb { verb: "fetch", intents: &[SYNC] },
     GitVerb { verb: "clone", intents: &[CLONE] },

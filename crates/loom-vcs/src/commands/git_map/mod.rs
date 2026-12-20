@@ -266,6 +266,11 @@ mod tests {
     }
 
     #[test]
+    fn push_never_offers_to_drop_a_change() {
+        assert!(intents("push").iter().all(|intent| intent.command != "abandon"));
+    }
+
+    #[test]
     fn an_intent_names_its_own_command_and_every_verb_has_one() {
         let commands = registry();
         for row in GIT_VERBS {
