@@ -94,7 +94,7 @@ writes are refused.
   - `example` is a whole command line with `<placeholders>` to fill in. A `loom-vcs` example carries the caller's
     `-C` and `--copy` as given, so it acts where the caller's line would have;
   - when no command does it yet, `example` is `null` and `available` says when one comes;
-  - a shell answer has `"kind": "shell"`, and is never a step;
+  - a shell answer has `"kind": "shell"`, and is never a step; when `-C` was given, its `effect` names that folder;
   - an example only the owner can run has `"needs_owner": true`.
 
   `help git <verb>` prints the same list, and with `--json` gives it as `data.intents`, in the same shape, with

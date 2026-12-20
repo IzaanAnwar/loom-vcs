@@ -63,7 +63,7 @@ pub struct Offered {
     pub intent: &'static str,
     pub command: &'static str,
     pub example: Option<Vec<String>>,
-    pub effect: &'static str,
+    pub effect: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub available: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,8 +74,12 @@ pub struct Offered {
 
 impl Intent {
     /// The intent offered to a caller who gave these location flags: a `loom-vcs` example runs where the caller's line
-    /// would have.
+    /// would have, and a shell answer, which the caller runs by hand, names the folder `-C` gave.
     fn offered(&self, location: &[String]) -> Offered {
+        let effect = match (&self.example, folder(location)) {
+            (Example::Shell(_), Some(folder)) => format!("run it in {folder}: {}", self.effect),
+            _ => self.effect.to_owned(),
+        };
         let (example, available, kind) = match self.example {
             Example::LoomVcs(line) => {
                 let head = std::iter::once("loom-vcs").chain(location.iter().map(String::as_str));
@@ -88,12 +92,26 @@ impl Intent {
             intent: self.intent,
             command: self.command,
             example,
-            effect: self.effect,
+            effect,
             available,
             kind,
             needs_owner: self.needs_owner,
         }
     }
+}
+
+/// The folder the last `-C` in the location flags names, as `-C dir` or `-Cdir`.
+fn folder(location: &[String]) -> Option<&str> {
+    let mut words = location.iter().map(String::as_str);
+    let mut folder = None;
+    while let Some(word) = words.next() {
+        match word.strip_prefix("-C") {
+            Some("") => folder = words.next(),
+            Some(joined) => folder = Some(joined),
+            None => {}
+        }
+    }
+    folder
 }
 
 fn offered(intents: &[Intent], location: &[String]) -> Vec<Offered> {
@@ -291,6 +309,19 @@ mod tests {
         let text = lines(&offered(intents("cherry-pick"), &[])) + &lines(&offered(intents("pull"), &[]));
         assert!(text.contains("--base <rev>-") && text.contains("--at <branch>@origin"), "{text}");
         assert!(lines(&offered(intents("pull"), &["-C".to_owned(), "a b".to_owned()])).contains("-C 'a b'"));
+    }
+
+    #[test]
+    fn a_shell_answer_names_the_folder_the_caller_aimed_at() {
+        let location = |line: &[&str]| line.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+        for given in [location(&["-C", "../x"]), location(&["--copy", "t", "-C../x"])] {
+            let rm = offered(intents("rm"), &given);
+            assert!(rm[0].effect.starts_with("run it in ../x: "), "{}", rm[0].effect);
+            assert!(lines(&rm).contains("in ../x"));
+            assert!(!rm[1].effect.contains("../x"), "only a shell answer is run by hand");
+        }
+        let rm = offered(intents("rm"), &location(&["--copy", "t"]));
+        assert_eq!(rm[0].effect, intents("rm")[0].effect, "--copy names no folder");
     }
 
     #[test]

@@ -136,14 +136,21 @@ const LOCATIONS: &[(&[&str], &[&str])] = &[
     (&["-C/r", "--at-op", "o"], &["-C/r"]),
 ];
 
-/// `help git <verb>`'s intents, each `loom-vcs` example carrying these location flags after the program's name.
+/// `help git <verb>`'s intents, each `loom-vcs` example carrying these location flags after the program's name, and
+/// each shell answer's effect naming the folder a `-C` among them gives.
 fn intents_with(verb: &str, location: &[&str]) -> Value {
     let (_, json) = reply(&words(&["help", "git", verb]));
+    let folder = location.iter().enumerate().find_map(|(at, word)| match word.strip_prefix("-C") {
+        Some("") => location.get(at + 1).copied(),
+        joined => joined,
+    });
     let mut intents = json["data"]["intents"].clone();
     for intent in intents.as_array_mut().expect("intents") {
-        if intent["kind"].is_null()
-            && let Some(example) = intent["example"].as_array_mut()
-        {
+        if intent["kind"] == "shell" {
+            if let Some(folder) = folder {
+                intent["effect"] = format!("run it in {folder}: {}", intent["effect"].as_str().expect("effect")).into();
+            }
+        } else if let Some(example) = intent["example"].as_array_mut() {
             example.splice(1..1, location.iter().map(|flag| Value::from(*flag)));
         }
     }
