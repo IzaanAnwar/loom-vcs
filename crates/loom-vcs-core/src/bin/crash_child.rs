@@ -20,12 +20,17 @@
 //!   records <n>               publish n records-only writes, each handing out one more number
 //!   carry <change> <f> <text> save a file into a change through the lanes history, restacking what is above it
 //!   sweep                     sweep the records' nodes
+//!   journal-append <path>     append a path of generation 1 to the save journal in <store>, a plain directory
+//!   journal-open              print the number of the journal's last open entry
+//!   journal-clear <through>   clear the journal's entries up to <through>
 
 use std::path::Path;
 
 use loom_vcs_core::engine::{BackendKind, Identity, JjHistory, Provenance, Repo, Rev, StoreOptions};
+use loom_vcs_core::lanes::dirty::{Dirty, Touched};
 use loom_vcs_core::lanes::history::{Carry, ChangeTree, Edit, File, History as _, Published};
-use loom_vcs_core::lanes::ids::ChangeId;
+use loom_vcs_core::lanes::ids::{ChangeId, GenId};
+use loom_vcs_core::lanes::journal::{FileJournal, Journal as _};
 use loom_vcs_core::network::Network;
 
 fn main() {
@@ -42,6 +47,13 @@ fn main() {
         signer: None,
         network: Network::isolated(),
     };
+    if let Some(journaled) = journal(Path::new(store), action, rest) {
+        if let Err(e) = journaled {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if action == "init" {
         if let Err(e) = Repo::init(Path::new(store), BackendKind::Git, &opts) {
             eprintln!("{e}");
@@ -122,4 +134,17 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(1);
     }
+}
+
+/// The journal actions, which need no store.
+fn journal(dir: &Path, action: &str, rest: &[String]) -> Option<loom_vcs_core::Result<()>> {
+    let mut journal = FileJournal::at(dir);
+    Some(match (action, rest) {
+        ("journal-append", [path]) => {
+            journal.append(&Dirty::Paths([Touched { generation: GenId(1), path: path.clone() }].into()))
+        }
+        ("journal-open", []) => journal.open().map(|open| println!("{}", open.through)),
+        ("journal-clear", [through]) => journal.clear_through(through.parse().expect("a number")),
+        _ => return None,
+    })
 }
