@@ -60,8 +60,8 @@ impl Repo {
         self.writer(lock, base, provenance)
     }
 
-    /// A writer under a store lock the caller holds, for a write built on the store's head at `version`. `None` when the
-    /// head moved since: nothing is loaded or written then.
+    /// A writer under a store lock the caller holds, for a write built on the store's head at `version`. `None` when
+    /// the head moved since: nothing is loaded or written then.
     pub(in crate::engine) fn write_held<'a>(
         &'a self,
         lock: &'a StoreLock,

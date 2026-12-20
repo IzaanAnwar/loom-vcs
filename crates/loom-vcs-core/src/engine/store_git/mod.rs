@@ -14,8 +14,8 @@
 //! ```
 //!
 //! Durability: every object, operation, view, metadata file and provenance record a write makes is in the store and
-//! flushed before the `HEAD` that names it is renamed in (`durable`, `head`). Keep refs are folded into an archive chain
-//! once there are more than a bound (`keep`), so fetch stays fast. Nothing is ever pruned: the engine cannot
+//! flushed before the `HEAD` that names it is renamed in (`durable`, `head`). Keep refs are folded into an archive
+//! chain once there are more than a bound (`keep`), so fetch stays fast. Nothing is ever pruned: the engine cannot
 //! garbage-collect, and repacking keeps unreachable objects.
 
 pub(crate) mod anchor;
@@ -330,9 +330,10 @@ impl GitStore {
         StoreHead::read(&self.root)
     }
 
-    /// The publisher's last step, under the store lock (`_lock`): when `HEAD` is still at `base_version`, makes everything the
-    /// write put down durable, then current the head naming `op` (a content write; a records-only write keeps the
-    /// operation) and, when given, the records at a new root. `None` when another write came first, naming nothing.
+    /// The publisher's last step, under the store lock (`_lock`): when `HEAD` is still at `base_version`, makes
+    /// everything the write put down durable, then current the head naming `op` (a content write; a records-only write
+    /// keeps the operation) and, when given, the records at a new root. `None` when another write came first, naming
+    /// nothing.
     pub(crate) fn publish(
         &self,
         _lock: &StoreLock,
