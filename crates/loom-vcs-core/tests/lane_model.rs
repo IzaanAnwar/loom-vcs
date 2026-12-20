@@ -361,12 +361,30 @@ fn the_engine_on_real_directories_follows_the_prune_model_on_each_example() {
     the_engine_follows::<prune::replay::OnDisk>(&DISK_EXAMPLES);
 }
 
-/// A counterexample of a removed guard, from the replay mode, does not replay: the engine keeps the guard, so the two
-/// agree up to the step where the guard acts and part there, on what the guard protects.
+/// A removed guard, the property its counterexample breaks, and where the engine, which keeps the guard, parts from
+/// that counterexample: the step that ran last and the field the two hold differently.
+type Parting = (PruneWeakening, PruneScenario, &'static str, PruneStep, &'static str);
+
+/// A counterexample of a removed guard, from the replay mode that keeps to what `W`'s backend can do, does not replay:
+/// the engine keeps the guard, so the two agree up to the step where the guard acts and part there, on what the guard
+/// protects.
+fn the_engine_parts<W: PruneWorld>(cases: &[Parting]) {
+    let mut parted_elsewhere = vec![];
+    for &(weakening, scenario, property, step, field) in cases {
+        let path = prune_path_to(PruneModel { scenario, weakening, replay: Some(W::BACKEND) }, property);
+        let divergence = prune::replay::replay::<W>(scenario, &path)
+            .expect_err(&format!("the engine followed {weakening:?} to break {property:?}"));
+        if (divergence.step, divergence.field) != (Some(step), field) {
+            parted_elsewhere.push(format!("{weakening:?}: {divergence:?}\n{}", prune::replay::describe(&path)));
+        }
+    }
+    assert!(parted_elsewhere.is_empty(), "{}", parted_elsewhere.join("\n\n"));
+}
+
 #[test]
 fn the_engine_parts_from_a_prune_counterexample_where_the_guard_acts() {
     use PruneScenario::{Names, Writes};
-    let cases = [
+    the_engine_parts::<InMemory>(&[
         (PruneWeakening::NoCommitCheck, Writes, "no capture undone", PruneStep::Commit, "step"),
         (PruneWeakening::NoReadCheck, Writes, "nothing lost", PruneStep::Commit, "backups"),
         (PruneWeakening::NoCtimeCheck, Writes, "nothing lost", PruneStep::Remove, "step"),
@@ -375,15 +393,21 @@ fn the_engine_parts_from_a_prune_counterexample_where_the_guard_acts() {
         (PruneWeakening::NoMoveBack, Names, "foreign put back", PruneStep::Move, "foreign"),
         (PruneWeakening::NoHeldCheck, Writes, "nothing lost", PruneStep::Commit, "backups"),
         (PruneWeakening::LaneCaptureIgnoresState, Writes, "no false deletion", PruneStep::Remove, "change"),
-    ];
-    let mut parted_elsewhere = vec![];
-    for (weakening, scenario, property, step, field) in cases {
-        let path = prune_path_to(PruneModel { scenario, weakening, replay: Some(prune::Backend::Memory) }, property);
-        let divergence = prune::replay::replay::<InMemory>(scenario, &path)
-            .expect_err(&format!("the engine followed {weakening:?} to break {property:?}"));
-        if (divergence.step, divergence.field) != (Some(step), field) {
-            parted_elsewhere.push(format!("{weakening:?}: {divergence:?}\n{}", prune::replay::describe(&path)));
-        }
-    }
-    assert!(parted_elsewhere.is_empty(), "{}", parted_elsewhere.join("\n\n"));
+    ]);
+}
+
+/// The guard beside each example only real directories reach: the racy rule, which keeps a file written too recently
+/// to read; the ctime check, which keeps a file written after its read but before the walk's check, the step before
+/// the gap; the capture set, which keeps what loom never read; and the prune area left alone, which keeps what a killed
+/// run stranded there.
+#[cfg(all(unix, feature = "test-fault"))]
+#[test]
+fn the_engine_on_real_directories_parts_from_a_prune_counterexample_where_the_guard_acts() {
+    use PruneScenario::{Names, Writes};
+    the_engine_parts::<prune::replay::OnDisk>(&[
+        (PruneWeakening::NoRacyRule, Writes, "nothing lost", PruneStep::Commit, "backups"),
+        (PruneWeakening::NoCtimeCheck, Writes, "nothing lost", PruneStep::Remove, "step"),
+        (PruneWeakening::NoCaptureSet, Names, "nothing lost", PruneStep::Remove, "step"),
+        (PruneWeakening::ClearsPruneArea, Names, "stranded kept", PruneStep::Look, "foreign"),
+    ]);
 }
