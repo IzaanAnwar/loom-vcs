@@ -46,6 +46,8 @@ pub struct Report {
     pub behind: Option<Behind>,
     /// The backups this operation saved, each with why.
     pub backups: Vec<Backup>,
+    /// Why the sweep due after the operation failed. The operation stands; the next one runs the sweep again.
+    pub sweep_failed: Option<String>,
 }
 
 /// A tree kept whole in the history, because no change could take it.
@@ -108,8 +110,8 @@ pub enum Op {
     Archive,
 }
 
-/// Lane operations over one history and one backend. `create`, `update` and `archive` first run a sweep of the
-/// history when one is due, since a person or an agent asked for them; a hook's save never does.
+/// Lane operations over one history and one backend. `create`, `update` and `archive` then run a sweep of the history
+/// when one is due, since a person or an agent asked for them; a hook's save never does.
 pub struct Lanes<'a> {
     history: &'a mut dyn History,
     backend: &'a mut dyn CopyBackend,
@@ -122,22 +124,31 @@ impl<'a> Lanes<'a> {
 
     /// Makes a copy named `name` that follows `change`. The name is claimed first, so two copies never share one.
     pub fn create(&mut self, name: &str, change: &ChangeId) -> Result<(CopyId, Report)> {
-        self.history.sweep_if_due()?;
-        let copy = self.reserve(name, change)?;
-        let report = self.start(copy, Op::Create)?.finish()?;
-        Ok((copy, report))
+        let made = self.reserve(name, change).and_then(|copy| Ok((copy, self.start(copy, Op::Create)?.finish()?)));
+        self.then_sweep(made, |(_, report)| report)
     }
 
     /// Publishes the change's tree into the copy, after carrying the copy's own edits into the change.
     pub fn update(&mut self, copy: CopyId) -> Result<Report> {
-        self.history.sweep_if_due()?;
-        self.start(copy, Op::Update)?.finish()
+        let updated = self.start(copy, Op::Update).and_then(Run::finish);
+        self.then_sweep(updated, |report| report)
     }
 
     /// Closes the copy: its edits are carried into the change, the copy leaves its name, and the name is free again.
     pub fn archive(&mut self, copy: CopyId) -> Result<Report> {
-        self.history.sweep_if_due()?;
-        self.start(copy, Op::Archive)?.finish()
+        let archived = self.start(copy, Op::Archive).and_then(Run::finish);
+        self.then_sweep(archived, |report| report)
+    }
+
+    /// Runs a due sweep once the operation is done, whatever became of it. The sweep is upkeep: it never fails the
+    /// operation or holds up its publish, and a sweep that fails is reported in the operation's report.
+    fn then_sweep<T>(&mut self, done: Result<T>, report: impl FnOnce(&mut T) -> &mut Report) -> Result<T> {
+        let swept = self.history.sweep_if_due();
+        let mut done = done?;
+        if let Err(err) = swept {
+            report(&mut done).sweep_failed = Some(err.to_string());
+        }
+        Ok(done)
     }
 
     /// An operation as single steps, for a caller that stops between them.
