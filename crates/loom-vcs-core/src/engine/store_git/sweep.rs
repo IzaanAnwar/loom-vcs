@@ -36,7 +36,7 @@ pub struct SweepReport {
     /// Nodes on disk when it ended.
     pub left: u64,
     pub steps: u64,
-    /// The longest any step held the store lock: what a writer waited at most.
+    /// The longest any step, the last one among them, held the store lock: what a writer waited at most.
     pub longest_hold: Duration,
 }
 
@@ -65,8 +65,10 @@ impl GitStore {
         }
         let nodes = DiskNodes::new(&self.root);
         let mut marked = HashSet::new();
-        mark(&nodes, &self.head()?, &mut marked)?;
-        let unmarked: Vec<NodeId> = nodes.named()?.into_iter().filter(|id| !marked.contains(id)).collect();
+        let start = self.head()?;
+        mark(&nodes, &start, &mut marked)?;
+        let listed = nodes.named()?;
+        let unmarked: Vec<NodeId> = listed.iter().filter(|id| !marked.contains(*id)).cloned().collect();
         let mut report = SweepReport { ran: true, ..SweepReport::default() };
         for step in unmarked.chunks(STEP) {
             let _held = lock()?;
@@ -81,14 +83,19 @@ impl GitStore {
             kill_point("sweep.step");
         }
         let held = lock()?;
+        let held_since = Instant::now();
         let head = self.head()?;
-        mark(&nodes, &head, &mut marked)?;
         // No write places nodes while the store lock is held, so what is left in `incoming` was left by one that died.
         nodes.clear_incoming()?;
-        report.left = nodes.named()?.len() as u64;
+        // What is on disk now was listed and not removed, or placed since, which HEAD counts: no listing under the
+        // lock. A write between the first read of HEAD and the listing is counted twice, which only delays the next
+        // sweep by that much.
+        let placed_since = head.written_since_sweep.saturating_sub(start.written_since_sweep);
+        report.left = listed.len() as u64 - report.removed + placed_since;
         let counted = StoreHead { swept_nodes: report.left, written_since_sweep: 0, ..head };
         // The records are the same, so the version stays and no writer has to build again.
         counted.install(&self.root)?;
+        report.longest_hold = report.longest_hold.max(held_since.elapsed());
         drop(held);
         Ok(report)
     }

@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::time::Duration;
 
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::merge::Merge;
@@ -171,6 +172,21 @@ fn a_due_sweep_removes_what_no_head_names_in_bounded_steps_and_counts_what_it_le
     assert_eq!((after.swept_nodes as usize, after.written_since_sweep), (on_disk(&history), 0));
     assert!(!history.repo().sweep_if_due().unwrap().ran, "not due again until enough is written");
     assert_eq!(states(history.repo().root(), LANES), vec![LaneState::Active; LANES as usize]);
+}
+
+/// The sweep's last hold of the store lock, which counts what is left and installs the count, is a hold like the
+/// steps': reported, even when no step ran, and it counts without listing the nodes on disk.
+#[test]
+fn a_sweep_reports_its_last_hold_of_the_store_lock_and_counts_what_is_left_exactly() {
+    let (_dir, mut history) = history();
+    put_lanes(&mut history, LANES, LaneState::Active);
+    let first = history.repo().sweep().unwrap();
+    assert_eq!(first.steps, 0, "nothing to remove");
+    assert!(first.longest_hold > Duration::ZERO, "{first:?}");
+    churn(&mut history, 3);
+    let second = history.repo().sweep().unwrap();
+    assert_eq!(second.left as usize, on_disk(&history));
+    assert_eq!(history.repo().git_store().head().unwrap().swept_nodes as usize, on_disk(&history));
 }
 
 /// A write between two steps names nodes the sweep listed as unnamed, by writing the same records again: each step
