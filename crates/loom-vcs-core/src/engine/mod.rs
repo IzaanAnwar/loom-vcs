@@ -21,7 +21,7 @@ mod history;
 mod model;
 pub mod op_context;
 pub mod store;
-mod store_git;
+pub(crate) mod store_git;
 
 pub use self::bridge::{ALWAYS_PROTECTED, FetchReport, PushReport};
 pub use self::history::JjHistory;
