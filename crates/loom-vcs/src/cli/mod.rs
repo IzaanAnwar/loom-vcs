@@ -117,7 +117,7 @@ impl Ran {
 
 fn execute(commands: &[&Command], argv: &[String], line: &Line, env: &Env) -> Ran {
     let words = &line.words;
-    if let Some(dropped) = git_map::dropped(commands, words, &line.location) {
+    if let Some(dropped) = words.first().and_then(|verb| git_map::dropped(commands, verb, &line.location)) {
         return Ran { intents: dropped.intents, ..Ran::unparsed(Err(dropped.failure)) };
     }
     let matches = match parse(commands, argv) {
@@ -149,7 +149,7 @@ fn execute(commands: &[&Command], argv: &[String], line: &Line, env: &Env) -> Ra
 pub fn runnable<'a>(commands: &[&'a Command], argv: &[String]) -> Result<&'a Command, String> {
     let refused = |failure: Failure| format!("{}: {}", failure.rule.name(), failure.message);
     let line = globals::strip(argv);
-    if let Some(dropped) = git_map::dropped(commands, &line.words, &line.location) {
+    if let Some(dropped) = line.words.first().and_then(|verb| git_map::dropped(commands, verb, &line.location)) {
         return Err(refused(dropped.failure));
     }
     let command = match parse(commands, argv).map_err(refused)? {

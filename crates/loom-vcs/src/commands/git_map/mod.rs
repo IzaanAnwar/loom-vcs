@@ -106,10 +106,9 @@ pub struct Refusal {
     pub intents: Vec<Offered>,
 }
 
-/// The refusal for a dropped git verb, if `words` start with one. `words` are the command line after the global flags,
-/// and `location` the caller's `-C` and `--copy`, which every `loom-vcs` example carries as given.
-pub fn dropped(commands: &[&Command], words: &[String], location: &[String]) -> Option<Refusal> {
-    let verb = words.first()?;
+/// The refusal for a dropped git verb, if `verb` is one. It is given the verb alone, never the line's arguments, and
+/// `location`, the caller's `-C` and `--copy`, which every `loom-vcs` example carries as given.
+pub fn dropped(commands: &[&Command], verb: &str, location: &[String]) -> Option<Refusal> {
     if kind(commands, verb)? != Kind::Dropped {
         return None;
     }
@@ -212,10 +211,6 @@ mod tests {
     use super::*;
     use crate::commands::{named, registry};
 
-    fn words(line: &str) -> Vec<String> {
-        line.split_whitespace().map(str::to_owned).collect()
-    }
-
     #[test]
     fn a_git_verb_loom_vcs_registers_is_shared_and_every_other_is_dropped() {
         let commands = registry();
@@ -227,33 +222,20 @@ mod tests {
     }
 
     #[test]
-    fn no_argument_changes_the_answer_to_a_dropped_verb() {
+    fn a_dropped_verb_names_its_help_and_its_rows_intents() {
         let commands = registry();
-        let lines: &[&[&str]] = &[
-            &[],
-            &["--dry-run"],
-            &["origin", "--delete", "x"],
-            &["-b", "fix"],
-            &["--", "-odd.rs"],
-            &["HEAD~1", "--", "a.rs"],
-            &["origin", "main"],
-        ];
         for row in GIT_VERBS.iter().filter(|row| kind(&commands, row.verb) == Some(Kind::Dropped)) {
-            for args in lines {
-                let line: Vec<String> =
-                    std::iter::once(row.verb).chain(args.iter().copied()).map(str::to_owned).collect();
-                let refusal = dropped(&commands, &line, &[]).expect(row.verb);
-                assert_eq!(refusal.failure.next, [Next::loom_vcs(&["help", "git", row.verb])], "{line:?}");
-                assert_eq!(refusal.intents, offered(row.intents, &[]), "{line:?}");
-            }
+            let refusal = dropped(&commands, row.verb, &[]).expect(row.verb);
+            assert_eq!(refusal.failure.next, [Next::loom_vcs(&["help", "git", row.verb])]);
+            assert_eq!(refusal.intents, offered(row.intents, &[]), "{}", row.verb);
         }
     }
 
     #[test]
     fn commands_loom_vcs_has_are_not_dropped() {
         let commands = registry();
-        for line in ["commit -m done", "commit --amend", "commit -- --amend", "new", "status", "move @ --onto trunk"] {
-            assert!(dropped(&commands, &words(line), &[]).is_none(), "{line}");
+        for verb in ["commit", "new", "status", "move", "publish", "pubish"] {
+            assert!(dropped(&commands, verb, &[]).is_none(), "{verb}");
         }
     }
 
