@@ -55,6 +55,11 @@ impl LaneRoot {
         trie::get(nodes, self.lanes, &copy.0.to_be_bytes())?.map(|b| codec::decode_lane(&b)).transpose()
     }
 
+    /// Every lane, archived ones included.
+    pub fn lanes(&self, nodes: &dyn NodeStore) -> Result<Vec<Lane>> {
+        trie::entries(nodes, self.lanes)?.iter().map(|(_, bytes)| codec::decode_lane(bytes)).collect()
+    }
+
     /// Stores a lane. Its name key must be free, or already its own, unless the lane is archived, which frees it. A
     /// copy's name never changes.
     pub fn put_lane(&mut self, nodes: &mut dyn NodeStore, lane: &Lane) -> Result<()> {

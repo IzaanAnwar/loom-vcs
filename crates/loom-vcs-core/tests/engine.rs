@@ -102,7 +102,7 @@ store_test!(provenance_is_on_every_operation_and_queryable_per_agent, |kind| {
     assert!(ops.iter().filter(|o| o.is_snapshot).all(|o| o.attributes.contains_key("loom-vcs.via")));
 });
 
-store_test!(stack_rebase_records_conflicts_resolve_clears_and_a_restore_never_shows_a_replaced_version, |kind| {
+store_test!(stack_rebase_records_conflicts_resolve_clears_and_going_back_reaches_every_state, |kind| {
     let env = Env::new(kind);
     let p = prov("a");
     let trunk0 = env
@@ -152,15 +152,28 @@ store_test!(stack_rebase_records_conflicts_resolve_clears_and_a_restore_never_sh
     assert!(env.store.show(&Rev::Change(&c3.change_id)).unwrap().conflicted_paths.is_empty());
     let after_resolve = env.store.oplog(1).unwrap()[0].id.clone();
 
-    // A restore that would show a replaced version of a change again publishes nothing.
-    let before = env.store.oplog(1).unwrap()[0].id.clone();
-    for at in [&before_rebase, &after_rebase] {
-        let err = env.store.restore(at, &p).unwrap_err();
-        assert!(matches!(err, loom_vcs_core::Error::Superseded(_)), "{err}");
-    }
-    assert_eq!(env.store.oplog(1).unwrap()[0].id, before);
-    assert_eq!(after_resolve, before);
-    assert_eq!(env.store.show(&Rev::Change(&c1.change_id)).unwrap().parent_commit_ids, vec![trunk1.commit_id]);
+    // Every earlier state comes back, and so does every later one: each change goes back to its parent edge and own
+    // patch there, in a new commit, never a replaced version shown again.
+    let back_to = |op: &str| drop(env.store.undo_to(op, false, &common::NoLandings, &p).unwrap());
+    back_to(&before_rebase);
+    let c1_back = env.store.show(&Rev::Change(&c1.change_id)).unwrap();
+    assert_eq!(c1_back.parent_commit_ids, vec![trunk0.commit_id.clone()]);
+    assert!(c1_back.conflicted_paths.is_empty());
+    assert_ne!(c1_back.commit_id, c1.commit_id, "a new commit, not the version the rebase replaced");
+    env.store.update("w", &wc, &p).unwrap();
+    assert_eq!(file(&wc, "f.txt").unwrap(), "one\n");
+
+    back_to(&after_rebase);
+    let c1_again = env.store.show(&Rev::Change(&c1.change_id)).unwrap();
+    assert_eq!(c1_again.conflicted_paths, vec!["f.txt"]);
+    assert_eq!(c1_again.parent_commit_ids, vec![trunk1.commit_id.clone()]);
+
+    back_to(&after_resolve);
+    assert!(env.store.show(&Rev::Change(&c1.change_id)).unwrap().conflicted_paths.is_empty());
+    env.store.update("w", &wc, &p).unwrap();
+    assert_eq!(file(&wc, "f.txt").unwrap(), "one\n");
+    assert_eq!(file(&wc, "g.txt").unwrap(), "two\n");
+    assert_eq!(file(&wc, "h.txt").unwrap(), "three\n");
 });
 
 store_test!(unsaved_edits_survive_their_change_moving_underneath, |kind| {
@@ -217,8 +230,11 @@ store_test!(a_bundle_keeps_change_ids_and_a_change_another_store_wrote_is_not_re
     let bundle2 = a.dir.path().join("two.bundle");
     a.store.bundle_export(&Rev::Commit(&edited_on_a.commit_id), &[], &bundle2).unwrap();
     b.store.bundle_import(&bundle2, &p).unwrap();
-    let commits = b.store.change_commits(&change.change_id).unwrap();
-    assert!(commits.contains(&edited_on_a.commit_id), "{commits:?}");
+    let mut commits = b.store.change_commits(&change.change_id).unwrap();
+    let mut both = vec![change.commit_id.clone(), edited_on_a.commit_id.clone()];
+    commits.sort();
+    both.sort();
+    assert_eq!(commits, both, "both of a's versions, neither picked over the other");
 });
 
 store_test!(an_edit_reverted_and_redone_within_one_second_is_saved_every_time, |kind| {

@@ -26,8 +26,8 @@ mod store_git;
 pub use self::bridge::{ALWAYS_PROTECTED, FetchReport, PushReport};
 pub use self::history::JjHistory;
 pub use self::model::{
-    Alone, ArchiveFile, ChangeInfo, Identity, OpInfo, Provenance, Repo, Rev, SignCallback, SignFn, SnapshotOutcome,
-    StoreOptions, StoreStats, WaitFn,
+    Alone, ArchiveFile, ChangeInfo, ChangeNote, Identity, Landed, Landing, ModelReport, Note, OpInfo, Provenance, Repo,
+    Rev, SignCallback, SignFn, SnapshotOutcome, StoreOptions, StoreStats, UndoTarget, WaitFn,
 };
 pub use self::op_context::OperationContext;
 pub use self::store::{BackendKind, FsckDepth, FsckReport};

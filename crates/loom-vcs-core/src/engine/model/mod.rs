@@ -12,6 +12,8 @@ mod revs;
 mod rewrite;
 pub(crate) mod settings;
 pub(crate) mod signing;
+mod undo;
+mod versions;
 mod working_copy;
 
 use std::collections::BTreeMap;
@@ -26,7 +28,6 @@ use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
-use jj_lib::operation::Operation;
 use jj_lib::ref_name::{GitRefNameBuf, RefName, WorkspaceNameBuf};
 use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoader};
 use jj_lib::repo_path::RepoPathBuf;
@@ -43,6 +44,9 @@ pub(in crate::engine) use self::invariants::{Immutable, only_commit, visible_com
 pub(in crate::engine) use self::publisher::Writer;
 pub use self::settings::{Identity, StoreOptions};
 pub use self::signing::{SignCallback, SignFn};
+pub use self::undo::{ModelReport, UndoTarget};
+pub(in crate::engine) use self::versions::DESCRIPTION_CONFLICT;
+pub use self::versions::{ChangeNote, Landed, Landing, Note};
 use super::store::{BackendKind, FsckDepth, FsckReport};
 use super::store_git::head::StoreHead;
 use super::store_git::locks::{Holder, OpenHold, StoreLock};
@@ -1074,51 +1078,6 @@ impl Repo {
             });
         }
         Ok(out)
-    }
-
-    /// A published operation: one the operation log holds. A killed writer leaves others in the store.
-    fn load_op(&self, hex: &str) -> Result<Operation> {
-        let id = OperationId::try_from_hex(hex).ok_or_else(|| Error::NotFound(format!("operation {hex}")))?;
-        let head = self.head()?;
-        let mut log = Box::pin(jj_lib::op_walk::walk_ancestors(std::slice::from_ref(head.operation())));
-        while let Some(operation) = block_on(log.next()) {
-            let operation = operation.ctx("reading the operation log")?;
-            if *operation.id() == id {
-                return Ok(operation);
-            }
-        }
-        Err(Error::NotFound(format!("operation {hex}")))
-    }
-
-    /// Reverts one operation, keeping every operation after it. The files of the working copies follow with their next
-    /// `update`.
-    pub fn undo(&self, op_hex: &str, provenance: &Provenance) -> Result<String> {
-        let bad = self.load_op(op_hex)?;
-        let [parent_id] = bad.parent_ids() else {
-            return Err(Error::Refused(format!(
-                "operation {op_hex} merges operations; restore to an operation instead"
-            )));
-        };
-        let parent = block_on(self.loader.load_operation(parent_id)).ctx("loading the operation's parent")?;
-        let bad_repo = block_on(self.loader.load_at(&bad)).ctx("loading the undone operation")?;
-        let parent_repo = block_on(self.loader.load_at(&parent)).ctx("loading the operation's parent")?;
-        let writer = self.write(provenance)?;
-        let mut tx = writer.head.start_transaction();
-        block_on(tx.repo_mut().merge(&bad_repo, &parent_repo)).ctx("undoing the operation")?;
-        let repo = writer.commit(tx, &format!("undo operation {op_hex}"))?;
-        Ok(repo.op_id().hex())
-    }
-
-    /// Returns the whole store (changes, bookmarks, working copies' changes) to how it was after `op_hex`, as a new
-    /// operation. Nothing after it is lost: it stays in the operation log.
-    pub fn restore(&self, op_hex: &str, provenance: &Provenance) -> Result<String> {
-        let op = self.load_op(op_hex)?;
-        let view = block_on(op.view()).ctx("loading the operation's view")?;
-        let writer = self.write(provenance)?;
-        let mut tx = writer.head.start_transaction();
-        tx.repo_mut().set_view(view.store_view().clone());
-        let repo = writer.commit(tx, &format!("restore to operation {op_hex}"))?;
-        Ok(repo.op_id().hex())
     }
 
     /// Ids of the operations jj sees as heads: always the one `HEAD` names.

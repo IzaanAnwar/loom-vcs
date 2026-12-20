@@ -11,7 +11,7 @@ use std::process::Command;
 
 use common::other::Other;
 use common::{Env, file, prov};
-use loom_vcs_core::engine::{BackendKind, ChangeInfo, Repo, Rev};
+use loom_vcs_core::engine::{BackendKind, ChangeInfo, Repo, Rev, UndoTarget};
 use loom_vcs_core::fault::KILLED_AT;
 use loom_vcs_fixtures::write;
 
@@ -187,22 +187,24 @@ fn one_directory_has_one_name() {
     assert!(env.store.show(&Rev::WorkingCopy("other")).is_err());
 }
 
+/// Copies sit outside undo: undoing the operation that made one keeps the copy, and what was typed in it saves.
 #[test]
-fn an_undone_copy_is_not_taken_for_an_interrupted_one() {
+fn undoing_the_operation_that_made_a_copy_keeps_the_copy_and_its_typed_file() {
     let (env, [x, _]) = two_changes();
     let wc = env.wc_path("w");
     let on_x = Rev::Commit(&x.commit_id);
     env.store.add_working_copy("w", &wc, Some(&on_x), &prov("a")).unwrap();
     let made = env.store.oplog(1).unwrap().remove(0).id;
     write(&wc, "typed.txt", "unsaved\n");
-    env.store.undo(&made, &prov("a")).unwrap();
-    for (name, dir) in [("w", "fresh"), ("other", "w")] {
-        let err = env.store.add_working_copy(name, &env.wc_path(dir), Some(&on_x), &prov("a"));
-        assert!(err.unwrap_err().to_string().contains("undone"));
-    }
-    assert_eq!(file(&wc, "typed.txt").as_deref(), Some("unsaved\n"));
-    let err = env.store.restore(&made, &prov("a")).unwrap_err();
-    assert!(matches!(err, loom_vcs_core::Error::Superseded(_)), "a restore never shows the undone copy again: {err}");
+    let undone = env.store.undo(UndoTarget::Op(&made), &common::NoLandings, &prov("a")).unwrap();
+    let err = env.store.add_working_copy("w", &env.wc_path("fresh"), Some(&on_x), &prov("a")).unwrap_err();
+    assert!(err.to_string().contains("already exists"), "{err}");
+    env.store.snapshot("w", &wc, &prov("a")).unwrap();
+    assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), "typed.txt").unwrap().unwrap(), b"unsaved\n");
+    env.store.undo(UndoTarget::Op(&undone.op), &common::NoLandings, &prov("a")).unwrap();
+    env.store.snapshot("w", &wc, &prov("a")).unwrap();
+    assert_eq!(env.store.read_file(&Rev::WorkingCopy("w"), "typed.txt").unwrap().unwrap(), b"unsaved\n");
+    assert_eq!(env.store.show(&Rev::WorkingCopy("w")).unwrap().parent_commit_ids, vec![x.commit_id.clone()]);
 }
 
 #[test]
@@ -527,11 +529,15 @@ fn a_copy_whose_update_stops_again_and_again_can_always_be_saved_by_the_next_pro
 fn files_an_update_wrote_before_it_was_cut_short_are_never_taken_for_edits() {
     let next: &[(&str, Option<&[u8]>)] = &[("a.txt", Some(b"a2\n")), ("b.txt", None), ("gone.txt", Some(b"back\n"))];
     for point in update_points() {
-        for then in ["moves on", "is resolved", "moves on while the next update is cut short too"] {
+        for then in ["moves on", "goes back", "is resolved", "moves on while the next update is cut short too"] {
             let (env, wc) = behind_by_eight_files();
             let p = prov("a");
             kill(&env, "w", &wc, &["update"], &point);
             match then {
+                "goes back" => {
+                    let rebased = env.store.oplog(1).unwrap().remove(0).id;
+                    env.store.undo(UndoTarget::Op(&rebased), &common::NoLandings, &p).unwrap();
+                }
                 "is resolved" => {
                     env.store.resolve_take(&Rev::WorkingCopy("w"), "mine.txt", 0, &p).unwrap();
                 }

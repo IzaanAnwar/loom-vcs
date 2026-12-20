@@ -7,7 +7,8 @@ pub mod power;
 
 use std::path::{Path, PathBuf};
 
-use loom_vcs_core::engine::{BackendKind, Identity, Provenance, Repo, StoreOptions};
+use loom_vcs_core::engine::{BackendKind, Identity, Landed, Landing, Provenance, Repo, StoreOptions};
+use loom_vcs_core::lanes::ids::ChangeId;
 use loom_vcs_core::network::Network;
 
 pub const TIME: &str = "2026-01-02T03:04:05Z";
@@ -20,6 +21,15 @@ pub fn opts(seed: u64) -> StoreOptions {
         keep: Default::default(),
         signer: None,
         network: Network::isolated(),
+    }
+}
+
+/// The landings of a store whose changes never reached trunk.
+pub struct NoLandings;
+
+impl Landed for NoLandings {
+    fn landed(&self, _: &ChangeId) -> loom_vcs_core::Result<Option<Landing>> {
+        Ok(None)
     }
 }
 

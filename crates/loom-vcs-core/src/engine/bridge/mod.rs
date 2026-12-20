@@ -16,8 +16,9 @@ use jj_lib::op_store::RefTarget;
 use jj_lib::ref_name::RefName;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::revset::{RevsetExpression, RevsetFilterPredicate};
+use jj_lib::str_util::{StringExpression, StringPattern};
 
-use super::model::{ChangeInfo, Provenance, Repo, Rev, block_on};
+use super::model::{ChangeInfo, DESCRIPTION_CONFLICT, Provenance, Repo, Rev, block_on};
 use super::store_git::import_check;
 use crate::error::{EngineContext as _, Error, Result};
 use crate::git_cmd;
@@ -63,17 +64,22 @@ impl Repo {
         Ok(commit.id().hex())
     }
 
-    /// The first conflicted commit that sending `commit` to git would carry along: the commit itself or any ancestor.
-    /// A clean commit on a conflicted parent would otherwise hand the engine's conflict encoding to plain git through
-    /// that parent. No ref excuses an ancestor: one that names a commit does not say that git has it.
+    /// The first conflicted commit that sending `commit` to git would carry along: the commit itself or any ancestor,
+    /// with a conflict in its tree or in its description. A clean commit on a conflicted parent would otherwise hand
+    /// the engine's conflict encoding to plain git through that parent. No ref excuses an ancestor: one that names a
+    /// commit does not say that git has it.
     pub(in crate::engine) fn conflicted_in_history(
         &self,
         repo: &ReadonlyRepo,
         commit: &Commit,
     ) -> Result<Option<String>> {
+        let markers = StringPattern::regex(DESCRIPTION_CONFLICT)
+            .map_err(|err| Error::Bug(format!("the description conflict pattern: {err}")))?;
+        let either = RevsetExpression::filter(RevsetFilterPredicate::HasConflict)
+            .union(&RevsetExpression::filter(RevsetFilterPredicate::Description(StringExpression::pattern(markers))));
         let conflicted = RevsetExpression::commits(vec![commit.id().clone()])
             .ancestors()
-            .filtered(RevsetFilterPredicate::HasConflict)
+            .intersection(&either)
             .evaluate(repo)
             .ctx("finding the commit's conflicted ancestors")?;
         let first = block_on(conflicted.stream().next());
