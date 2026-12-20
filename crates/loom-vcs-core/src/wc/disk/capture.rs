@@ -47,8 +47,8 @@ impl DiskBackend {
         let records = copy.area.records();
         let taken = records.start(generation.id, &self.settings.stamp)?;
         let last = records.of(generation.id, since, taken)?;
-        let path = copy.path_of(&super::binding::identity_of(&generation.binding)?)?;
-        let writable = path.and_then(|path| self.look.writable.remove(&path)).unwrap_or_default();
+        let identity = super::binding::identity_of(&generation.binding)?;
+        let writable = self.look.writable.remove(&identity).unwrap_or_default();
         let tracked = Tracked::of(trees, since)?;
         let rules = Rules { ignores: self.settings.ignores.clone(), caches: &self.settings.caches, tracked: &tracked };
         let mut found = Found::default();

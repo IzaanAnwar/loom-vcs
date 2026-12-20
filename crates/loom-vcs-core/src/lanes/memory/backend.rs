@@ -111,6 +111,10 @@ impl CopyBackend for State {
         Ok(())
     }
 
+    fn looked(&mut self, _place: &Binding) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Only generations written since their last saved capture are looked at; the build log, not the entry, says
     /// which number each was built under.
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>> {

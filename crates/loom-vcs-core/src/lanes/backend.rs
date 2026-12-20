@@ -56,14 +56,20 @@ pub trait CopyBackend {
     /// a declared cache never hides a tracked file. A file absent now but present in `since` is a deletion only while
     /// `mode` says loom removed nothing; otherwise it is kept as it was in `since`.
     fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, mode: Capture) -> Result<TreeId>;
-    /// Looks once at the processes holding the copy's generations, as an update or an archive begins. What it sees
-    /// steers that operation's saves, and no other save looks: a save costs a walk, not a scan of every process. A
-    /// backend whose writers cannot slip past a save has nothing to look at.
+    /// Starts one look at the processes holding the copy's generations, as an update or an archive begins. What it sees
+    /// steers that operation's captures, and no other save looks: a save costs a walk, not a scan of every process. The
+    /// look runs beside the save and the build, so a capture taken before it ends reads as if it saw nothing; it ends
+    /// at `looked` or before the act, whichever comes first. A backend whose writers cannot slip past a save has
+    /// nothing to look at.
     fn look(&mut self, place: &Binding) -> Result<()>;
+    /// Waits for the look and acts on what it saw: a retired generation it saw held is watched, and the files it found
+    /// a process can write without moving their stamps wait for their generation's next capture. Returns whether this
+    /// call ended a look that saw either, which the captures taken before it could not act on.
+    fn looked(&mut self, place: &Binding) -> Result<bool>;
     /// The copy's retired generations a save reads, each with its write epoch, listed before any capture so a write
     /// during the reads leaves a later epoch. An operation captures only these. A backend that cannot tell lists every
-    /// generation it holds. The directory backend lists a retired generation while the last look named a process
-    /// holding it, and until its first capture after a look found none; a write by a process that came and went
+    /// generation it holds. The directory backend lists a retired generation while the last look that ended named a
+    /// process holding it, and until its first capture after a look found none; a write by a process that came and went
     /// between two looks waits in the generation for a prune, which reads every generation whole.
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>>;
     /// Records that a saved capture holds the generation's writes up to `epoch`. Called only after the save, so a

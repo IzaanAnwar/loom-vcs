@@ -1,6 +1,5 @@
 //! The directory backend's protocol steps, as lane code calls them.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 
 use super::binding::{self, Place};
@@ -9,7 +8,7 @@ use super::identity::Identity;
 use super::settled;
 use super::sys;
 use super::watch;
-use super::{DiskBackend, Look};
+use super::{DiskBackend, Look, Running, Under};
 use crate::lanes::backend::{
     AreaItem, Capture, CopyBackend, CopyLock, Epoch, Holders, Moved, PruneCapture, RootRemoval, Size,
 };
@@ -44,6 +43,7 @@ impl CopyBackend for DiskBackend {
     }
 
     fn act(&mut self, place: &Binding, pending: &Pending) -> Result<()> {
+        self.look.end()?;
         let copy = self.copy(place)?;
         let ((name_dir, name), (slots, slot)) = (copy.at_name(), copy.slot(pending.slot));
         let acted = match pending.kind {
@@ -85,38 +85,37 @@ impl CopyBackend for DiskBackend {
         self.capture_generation(trees, generation, since, mode)
     }
 
-    /// One holder scan of the copy's name and of its retired generations still in the area: a generation a process
-    /// holds is watched again, and the files the scan finds writable under each place wait for that place's next
-    /// capture.
+    /// Starts one holder scan, on its own thread, of the copy's name and of its retired generations still in the area.
     fn look(&mut self, place: &Binding) -> Result<()> {
+        self.look.end()?;
+        self.look = Look::default();
         let wanted = Place::of(place)?;
-        let Some(copy) = self.copies.values().find(|c| c.place == wanted) else { return Ok(()) };
-        let retired = retired_in(copy)?;
-        let roots: Vec<PathBuf> =
-            retired.iter().map(|(_, path)| path.clone()).chain([wanted.parent.join(&wanted.name)]).collect();
-        let scan = Scan::of(&roots);
-        let watches = copy.area.watches();
-        let mut held = HashSet::new();
-        for (generation, path) in &retired {
-            if scan.holders(path).seen.is_empty() {
-                continue;
-            }
-            let io = |e| Error::io(format!("the watch on generation {generation}"))(e);
-            watches.set(*generation, watches.of(*generation).map_err(io)?.unwrap_or(0) + 1).map_err(io)?;
-            held.insert(*generation);
+        let Some(copy) = self.copies.values().find(|c| c.place == wanted).cloned() else { return Ok(()) };
+        let mut under: Vec<Under> = retired_in(&copy)?
+            .into_iter()
+            .map(|(generation, identity, path)| Under { identity, retired: Some(generation), path })
+            .collect();
+        if let Some(live) = copy.identity_at(copy.at_name())? {
+            under.push(Under { identity: live, retired: None, path: wanted.parent.join(&wanted.name) });
         }
-        let writable = roots.iter().map(|root| (root.clone(), scan.writable(root))).collect();
-        self.look = Look { held, writable };
+        let roots: Vec<PathBuf> = under.iter().map(|u| u.path.clone()).collect();
+        let scan = std::thread::spawn(move || Scan::of(&roots));
+        self.look.running = Some(Running { scan, copy, under });
         Ok(())
     }
 
-    /// Lists the watched generations still in the area, each marked held when the last look saw a process holding it.
+    fn looked(&mut self, _place: &Binding) -> Result<bool> {
+        self.look.end()
+    }
+
+    /// Lists the watched generations still in the area, each marked held when the last look that ended saw a process
+    /// holding it.
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>> {
         let wanted = Place::of(place)?;
         let Some(copy) = self.copies.values().find(|c| c.place == wanted) else { return Ok(vec![]) };
         let watches = copy.area.watches();
         let mut written = vec![];
-        for (generation, _) in retired_in(copy)? {
+        for (generation, _, _) in retired_in(copy)? {
             let sightings =
                 watches.of(generation).map_err(Error::io(format!("the watch on generation {generation}")))?;
             if let Some(sightings) = sightings {
@@ -253,17 +252,41 @@ fn found(at: Option<Identity>, next: Option<Identity>, prior: Option<Identity>) 
     }
 }
 
-/// The copy's generations loom built that are still in its area, each with its path.
-fn retired_in(copy: &super::Copy) -> Result<Vec<(GenId, PathBuf)>> {
+/// The copy's generations loom built that are still in its area, each with its identity and path.
+fn retired_in(copy: &super::Copy) -> Result<Vec<(GenId, Identity, PathBuf)>> {
     let mut retired = vec![];
     for (generation, made) in copy.area.build_log()? {
         if let Some(made) = made
             && let Some(at) = copy.area.path_of(&made, Some(generation))?
         {
-            retired.push((generation, copy.area.path.join(at)));
+            retired.push((generation, made, copy.area.path.join(at)));
         }
     }
     Ok(retired)
+}
+
+impl Look {
+    /// Waits for a running look and acts on what it saw: each retired generation it saw held is watched again, and the
+    /// files it found writable wait for their generation's next capture. Returns whether it saw either.
+    pub(super) fn end(&mut self) -> Result<bool> {
+        let Some(Running { scan, copy, under }) = self.running.take() else { return Ok(false) };
+        let scan = scan.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let watches = copy.area.watches();
+        for looked in &under {
+            let writable = scan.writable(&looked.path);
+            if !writable.is_empty() {
+                self.writable.insert(looked.identity, writable);
+            }
+            let Some(generation) = looked.retired else { continue };
+            if scan.holders(&looked.path).seen.is_empty() {
+                continue;
+            }
+            let io = |e| Error::io(format!("the watch on generation {generation}"))(e);
+            watches.set(generation, watches.of(generation).map_err(io)?.unwrap_or(0) + 1).map_err(io)?;
+            self.held.insert(generation);
+        }
+        Ok(!self.writable.is_empty() || !self.held.is_empty())
+    }
 }
 
 #[cfg(test)]

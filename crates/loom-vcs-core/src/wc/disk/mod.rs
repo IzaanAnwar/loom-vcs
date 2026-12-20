@@ -102,12 +102,28 @@ pub struct DiskBackend {
     look: Look,
 }
 
-/// What a look at the processes saw: the generations held, and the files writable under each place it looked at, by
-/// that place's path, each kept for the place's next capture only.
+/// The operation's look at the processes: the scan while it runs, then what it saw. That is the retired generations
+/// held, and the files writable under each generation it looked at, by that generation's identity, since a
+/// generation's path changes when an exchange retires it. Each generation's files are kept for its next capture only.
 #[derive(Default)]
 struct Look {
+    running: Option<Running>,
     held: HashSet<GenId>,
-    writable: HashMap<PathBuf, HashSet<String>>,
+    writable: HashMap<Identity, HashSet<String>>,
+}
+
+/// A scan of the processes on its own thread, and the generations it looks under.
+struct Running {
+    scan: std::thread::JoinHandle<holders::Scan>,
+    copy: Rc<Copy>,
+    under: Vec<Under>,
+}
+
+/// A generation a look scans under: the live one at the copy's name, or a retired one in the area.
+struct Under {
+    identity: Identity,
+    retired: Option<GenId>,
+    path: PathBuf,
 }
 
 impl DiskBackend {

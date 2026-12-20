@@ -365,6 +365,65 @@ fn a_write_through_a_live_mapping_reaches_the_change_while_the_record_holds() {
     unsafe { libc::munmap(mapped, 4) };
 }
 
+/// The look at the processes runs beside an update's save and build, so a retired generation only it sees held is
+/// watched once it ends: the capture after the exchange reads it, and what the holder wrote is carried and published.
+#[cfg(unix)]
+#[test]
+fn a_generation_the_update_s_look_sees_held_is_read_before_the_update_ends() {
+    use loom_vcs_core::lanes::backend::CopyBackend as _;
+    let mut store = Store::<on_disk::Directory>::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let old = store.lane(copy).live.unwrap().binding;
+    for text in ["2", "3"] {
+        store.move_change(&[("a.txt", text)]);
+        store.lanes().update(copy).unwrap();
+    }
+    let place = store.lane(copy).place;
+    store.backend.look(&place).unwrap();
+    store.backend.looked(&place).unwrap();
+    assert_eq!(store.backend.written(&place).unwrap(), vec![], "no process holds it, and it was read since");
+
+    store.outside.hold(&old, HeldBy::CurrentDirectory).unwrap();
+    store.outside.write(&old, "late.txt", Some(b"late")).unwrap();
+    store.move_change(&[("a.txt", "4")]);
+    let report = store.lanes().update(copy).unwrap();
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("late"), "{report:?}");
+    assert_eq!(store.read(copy, "late.txt").as_deref(), Some("late"), "published by the chained update");
+    assert_eq!(store.read(copy, "a.txt").as_deref(), Some("4"));
+}
+
+/// A write through a shared mapping of the live generation moves no stamp, and the look that names the file ends after
+/// the save: the build writes the file from the target instead of keeping its clone, and the capture of the
+/// generation the exchange retires reads it, wherever that generation now is.
+#[cfg(all(unix, feature = "test-fault"))]
+#[test]
+fn a_write_through_a_mapping_during_an_update_is_left_out_of_the_build_and_carried_after_the_exchange() {
+    use std::os::fd::AsRawFd as _;
+    let mut store = Store::<on_disk::Directory>::with(&[("a.txt", "aaaa"), ("b.txt", "bbbb")]);
+    let copy = store.create("main");
+    assert_eq!(saved_reads(&mut store, copy), 0, "the record holds");
+    let at_name = loom_vcs_core::wc::disk::DiskBackend::path_of(&store.lane(copy).place).unwrap();
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(at_name.join("a.txt")).unwrap();
+    let prot = libc::PROT_READ | libc::PROT_WRITE;
+    // SAFETY: a fresh shared mapping of four bytes of an open file, written and unmapped only here.
+    let mapped = unsafe { libc::mmap(std::ptr::null_mut(), 4, prot, libc::MAP_SHARED, file.as_raw_fd(), 0) };
+    assert_ne!(mapped, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+    drop(file);
+    unsafe { std::ptr::copy_nonoverlapping(b"mmmm".as_ptr(), mapped.cast::<u8>(), 4) };
+    store.edit_change("b.txt", "moved");
+
+    let mut lanes = store.lanes();
+    let mut run = lanes.start(copy, Op::Update).unwrap();
+    run_to(&mut run, Step::Act);
+    let paused = run.pause();
+    let next = store.lane(copy).pending.unwrap().next.unwrap().binding;
+    assert_eq!(store.read_generation(&next, "a.txt").as_deref(), Some("aaaa"), "written from the target");
+    store.lanes().resume(paused).finish().unwrap();
+    assert_eq!(store.change_file("a.txt").as_deref(), Some("mmmm"));
+    assert_eq!(store.read(copy, "b.txt").as_deref(), Some("moved"));
+    unsafe { libc::munmap(mapped, 4) };
+}
+
 /// A save reads a retired generation while the operation's look sees a process holding it, and once more after the
 /// last one lets go, so what a save costs follows what is in use, not how many generations the copy has had.
 #[cfg(unix)]
@@ -382,6 +441,7 @@ fn a_save_reads_a_retired_generation_only_while_a_process_holds_it_and_once_afte
     }
     let listed = |store: &mut Store<on_disk::Directory>| {
         store.backend.look(&place).unwrap();
+        store.backend.looked(&place).unwrap();
         store.backend.written(&place).unwrap().len()
     };
     assert_eq!(listed(&mut store), 0, "each was read once after it retired, and no process holds any");
