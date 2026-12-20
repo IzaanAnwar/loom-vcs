@@ -2,6 +2,9 @@
 //! operations, and publishing a new operation if the head has not moved. The history's own types stay behind this
 //! trait, so lane code never sees jj.
 
+use blake2::digest::consts::U32;
+use blake2::{Blake2b, Digest as _};
+
 use super::ids::{ChangeId, OpId, TreeId};
 use super::lane_store::LaneRoot;
 use super::trie::NodeStore;
@@ -71,7 +74,21 @@ impl File {
     pub fn normal(bytes: impl Into<FileBytes>) -> Self {
         Self { kind: FileKind::Normal, bytes: bytes.into() }
     }
+
+    pub fn content_id(&self) -> ContentId {
+        let kind = match self.kind {
+            FileKind::Normal => 0,
+            FileKind::Executable => 1,
+            FileKind::Symlink => 2,
+        };
+        ContentId(Blake2b::<U32>::new().chain_update([kind]).chain_update(&self.bytes).finalize().into())
+    }
 }
+
+/// What a file holds, as BLAKE2b-256 over its kind and bytes: two files hold the same content exactly when their ids
+/// are equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ContentId(pub [u8; 32]);
 
 /// Reading and editing trees by path. Paths are `/`-separated and relative to the copy's root.
 pub trait Trees {

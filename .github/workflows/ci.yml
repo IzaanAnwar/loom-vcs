@@ -40,3 +40,33 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets --features loom-vcs-core/test-fault -- -D warnings
       - run: cargo test --locked --workspace --features loom-vcs-core/test-fault --no-fail-fast
+
+  xfs:
+    name: Copies on XFS with reflink (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      # The main job's ext4 cannot clone a file, so the directory backend also runs where a build clones.
+      - name: Mount a loop XFS volume with reflink
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q xfsprogs
+          truncate -s 4G "$RUNNER_TEMP/xfs.img"
+          mkfs.xfs -q -m reflink=1 "$RUNNER_TEMP/xfs.img"
+          sudo mkdir -p /mnt/xfs
+          sudo mount -o loop "$RUNNER_TEMP/xfs.img" /mnt/xfs
+          sudo chown "$(id -u):$(id -g)" /mnt/xfs
+          mkdir /mnt/xfs/tmp
+          echo clone > /mnt/xfs/tmp/source
+          cp --reflink=always /mnt/xfs/tmp/source /mnt/xfs/tmp/clone
+          rm /mnt/xfs/tmp/source /mnt/xfs/tmp/clone
+      - name: Working copies and lanes on XFS
+        env:
+          TMPDIR: /mnt/xfs/tmp
+        run: |
+          cargo test --locked -p loom-vcs-core --features test-fault --lib wc::
+          cargo test --locked -p loom-vcs-core --features test-fault --test lanes_engine --test lane_kills

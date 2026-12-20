@@ -11,6 +11,9 @@
 //! | Windows (ReFS, Dev Drive) | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` per file in parallel; copy |
 //!
 //! A clone never hardlinks: a write through a hardlink would change the seed and every other working copy.
+//!
+//! One file at a time, named relative to open directories, the ladder is `file_ladder`: `clonefileat(2)` on macOS,
+//! `FICLONE` on Linux, then a copy. Both the trees here and the builds of `wc::disk` go through it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -88,10 +91,34 @@ pub fn clone_file(src: &Path, dst: &Path, method: Method) -> Result<()> {
     match method {
         Method::CopyfileClone => platform::copyfile_clone(src, dst),
         Method::DirClonefile => platform::clonefile(src, dst),
-        Method::Ficlone => platform::ficlone(src, dst),
+        Method::Ficlone => by_rung(Rung::Ficlone, src, dst),
         Method::BlockClone => platform::block_clone(src, dst),
-        Method::Copy => std::fs::copy(src, dst).map(|_| ()).map_err(Error::io(src.display())),
+        Method::Copy => by_rung(Rung::Copy, src, dst),
         Method::BtrfsSnapshot => Err(Error::Refused("a snapshot clones a subvolume, not a file".into())),
+    }
+}
+
+/// One file by one rung of `file_ladder`, named by paths.
+#[cfg(unix)]
+fn by_rung(rung: Rung, src: &Path, dst: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let c = |path: &Path| {
+        std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| Error::Refused(format!("{} has a NUL byte", path.display())))
+    };
+    let mode = std::fs::symlink_metadata(src).map_err(Error::io(src.display()))?.permissions().mode();
+    let (from, to) = (c(src)?, c(dst)?);
+    clone_file_at(At::cwd(&from), At::cwd(&to), (mode & 0o7777) as libc::mode_t, &[rung])
+        .map(drop)
+        .map_err(Error::io(format!("{} {}", rung.name(), src.display())))
+}
+
+#[cfg(not(unix))]
+fn by_rung(rung: Rung, src: &Path, dst: &Path) -> Result<()> {
+    match rung {
+        Rung::Copy => std::fs::copy(src, dst).map(drop).map_err(Error::io(src.display())),
+        Rung::Clonefile | Rung::Ficlone => Err(Error::Refused(format!("{} is not on this platform", rung.name()))),
     }
 }
 
@@ -112,6 +139,260 @@ pub fn clone_with_ladder(src: &Path, dst: &Path, threads: usize) -> Result<(Meth
         }
     }
     Err(last.unwrap_or_else(|| Error::Refused("no clone method on this platform".into())))
+}
+
+/// One way to make a regular file a copy of another, best first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rung {
+    /// macOS `clonefileat(2)`: the new file shares every block with the old one.
+    Clonefile,
+    /// Linux `ioctl(FICLONE)` into a new file: it shares every extent with the old one.
+    Ficlone,
+    /// The data copied region by region, so a hole stays a hole.
+    Copy,
+}
+
+impl Rung {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Clonefile => "clonefile",
+            Self::Ficlone => "ficlone",
+            Self::Copy => "copy",
+        }
+    }
+}
+
+/// This platform's ladder for one file, best first.
+pub fn file_ladder() -> &'static [Rung] {
+    if cfg!(target_os = "macos") {
+        &[Rung::Clonefile, Rung::Copy]
+    } else if cfg!(target_os = "linux") {
+        &[Rung::Ficlone, Rung::Copy]
+    } else {
+        &[Rung::Copy]
+    }
+}
+
+/// A name inside an open directory, or inside the current one.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+pub struct At<'a> {
+    pub dir: std::os::fd::RawFd,
+    pub name: &'a std::ffi::CStr,
+}
+
+#[cfg(unix)]
+impl<'a> At<'a> {
+    /// `name` inside `dir`, which must stay open while this is used.
+    pub fn new(dir: &'a impl std::os::fd::AsRawFd, name: &'a std::ffi::CStr) -> Self {
+        Self { dir: dir.as_raw_fd(), name }
+    }
+
+    /// `name` as a path from the current directory.
+    pub fn cwd(name: &'a std::ffi::CStr) -> Self {
+        Self { dir: libc::AT_FDCWD, name }
+    }
+}
+
+/// Makes `to` a copy of the regular file `from`, by the first rung of `ladder` the volume takes, and says which. Every
+/// rung keeps the bytes, holes included, and the permission bits: a clone keeps the source's and a copy is given
+/// `mode`, so callers pass the source's. A clone also keeps extended attributes, ACLs and flags, which a copy does
+/// not, so nothing may rely on them. A link is never followed and nothing at `to` is ever replaced. A rung the volume
+/// refuses, or any failure, leaves nothing this call made at `to`.
+#[cfg(unix)]
+pub fn clone_file_at(from: At, to: At, mode: libc::mode_t, ladder: &[Rung]) -> std::io::Result<Rung> {
+    let source = unix::open_regular(from)?;
+    let mut refused = None;
+    for &rung in ladder {
+        match unix::attempt(rung, &source, to, mode) {
+            Ok(()) => return Ok(rung),
+            Err(e) if unix::is_refusal(&e) => refused = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(refused.unwrap_or_else(|| std::io::Error::from_raw_os_error(libc::ENOTSUP)))
+}
+
+/// Runs `f` on a volume that refuses each rung in `rungs` on this thread, as one that cannot clone would. A refused
+/// rung other than `Clonefile` refuses after making its file, so the failed file is discarded.
+#[cfg(all(unix, feature = "test-fault"))]
+pub fn refusing<T>(rungs: &[Rung], f: impl FnOnce() -> T) -> T {
+    unix::REFUSED.with(|r| *r.borrow_mut() = rungs.to_vec());
+    let out = f();
+    unix::REFUSED.with(|r| r.borrow_mut().clear());
+    out
+}
+
+/// Runs `meanwhile` on this thread when a failed rung next discards its file, before it looks at the name: another
+/// process acting in that gap.
+#[cfg(all(unix, feature = "test-fault"))]
+pub fn before_discard(meanwhile: impl FnOnce() + 'static) {
+    unix::MEANWHILE.with(|m| *m.borrow_mut() = Some(Box::new(meanwhile)));
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::io;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    use super::{At, Rung};
+
+    #[cfg(feature = "test-fault")]
+    thread_local! {
+        pub(super) static REFUSED: std::cell::RefCell<Vec<Rung>> = const { std::cell::RefCell::new(Vec::new()) };
+        pub(super) static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(feature = "test-fault")]
+    fn refused(rung: Rung) -> io::Result<()> {
+        if REFUSED.with(|r| r.borrow().contains(&rung)) {
+            return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+        }
+        Ok(())
+    }
+
+    /// The errors of a volume or kernel that cannot take a rung, as opposed to a file that cannot be copied.
+    pub(super) fn is_refusal(e: &io::Error) -> bool {
+        e.raw_os_error().is_some_and(|n| {
+            [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EXDEV, libc::EINVAL, libc::ENOSYS, libc::ENOTTY].contains(&n)
+        })
+    }
+
+    /// Opens the source once, never through a link, and only if it is a regular file: every rung then copies what that
+    /// descriptor names, whatever is put at the name meanwhile.
+    pub(super) fn open_regular(from: At) -> io::Result<std::fs::File> {
+        let file = open(from, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY, 0)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        Ok(file)
+    }
+
+    pub(super) fn attempt(rung: Rung, source: &std::fs::File, to: At, mode: libc::mode_t) -> io::Result<()> {
+        if rung == Rung::Clonefile {
+            #[cfg(feature = "test-fault")]
+            refused(rung)?;
+            return clonefile(source, to);
+        }
+        let target = open(to, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW, mode)?;
+        let filled = fill(rung, source, &target, mode);
+        if filled.is_err() {
+            discard(to, &target);
+        }
+        filled
+    }
+
+    fn fill(rung: Rung, source: &std::fs::File, target: &std::fs::File, mode: libc::mode_t) -> io::Result<()> {
+        #[cfg(feature = "test-fault")]
+        refused(rung)?;
+        if rung == Rung::Ficlone {
+            ficlone(source, target)?;
+        } else {
+            copy_data(source, target)?;
+        }
+        // The creation mode passed through the umask.
+        check(unsafe { libc::fchmod(target.as_raw_fd(), mode) })
+    }
+
+    /// Unlinks the file a failed attempt made, but only while `to` still names it: the destination may be anywhere,
+    /// and another process may have put its own file at that name since.
+    fn discard(to: At, target: &std::fs::File) {
+        use std::os::unix::fs::MetadataExt as _;
+        #[cfg(feature = "test-fault")]
+        if let Some(meanwhile) = MEANWHILE.with(|m| m.borrow_mut().take()) {
+            meanwhile();
+        }
+        let Ok(made) = target.metadata() else { return };
+        let mut there = unsafe { std::mem::zeroed::<libc::stat>() };
+        let flags = libc::AT_SYMLINK_NOFOLLOW;
+        if unsafe { libc::fstatat(to.dir, to.name.as_ptr(), &raw mut there, flags) } == 0
+            && (there.st_dev as u64, there.st_ino as u64) == (made.dev(), made.ino())
+        {
+            unsafe { libc::unlinkat(to.dir, to.name.as_ptr(), 0) };
+        }
+    }
+
+    /// Copies the data of `source` region by region at the same offsets, then sets the length, so a hole in the
+    /// source stays a hole in the copy. Where the volume cannot tell data from holes, the whole file is one region.
+    fn copy_data(source: &std::fs::File, target: &std::fs::File) -> io::Result<()> {
+        let len = source.metadata()?.len();
+        let mut at = 0;
+        while at < len {
+            let Some(data) = seek(source, at, libc::SEEK_DATA, at)? else { break };
+            let end = seek(source, data, libc::SEEK_HOLE, len)?.unwrap_or(len).min(len);
+            if end <= data {
+                break;
+            }
+            copy_range(source, target, data, end - data)?;
+            at = end;
+        }
+        target.set_len(len)
+    }
+
+    /// `lseek` to the next data or hole at or after `at`; `None` past the last data, and `otherwise` where the volume
+    /// cannot seek that way.
+    fn seek(file: &std::fs::File, at: u64, whence: libc::c_int, otherwise: u64) -> io::Result<Option<u64>> {
+        let offset = libc::off_t::try_from(at).map_err(io::Error::other)?;
+        let found = unsafe { libc::lseek(file.as_raw_fd(), offset, whence) };
+        if found >= 0 {
+            return Ok(Some(found as u64));
+        }
+        let e = io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::ENXIO) => Ok(None),
+            Some(libc::EINVAL) => Ok(Some(otherwise)),
+            _ => Err(e),
+        }
+    }
+
+    fn copy_range(source: &std::fs::File, target: &std::fs::File, mut at: u64, mut left: u64) -> io::Result<()> {
+        use std::os::unix::fs::FileExt as _;
+        let mut buffer = vec![0u8; left.min(1 << 20) as usize];
+        while left > 0 {
+            let want = left.min(buffer.len() as u64) as usize;
+            let read = source.read_at(&mut buffer[..want], at)?;
+            if read == 0 {
+                break;
+            }
+            target.write_all_at(&buffer[..read], at)?;
+            at += read as u64;
+            left -= read as u64;
+        }
+        Ok(())
+    }
+
+    fn open(at: At, flags: libc::c_int, mode: libc::mode_t) -> io::Result<std::fs::File> {
+        let fd = unsafe { libc::openat(at.dir, at.name.as_ptr(), flags | libc::O_CLOEXEC, libc::c_uint::from(mode)) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    fn check(rc: libc::c_int) -> io::Result<()> {
+        if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    /// `fclonefileat`: the file the descriptor names, cloned to a new name that must be free.
+    #[cfg(target_os = "macos")]
+    fn clonefile(source: &std::fs::File, to: At) -> io::Result<()> {
+        check(unsafe { libc::fclonefileat(source.as_raw_fd(), to.dir, to.name.as_ptr(), 0) })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn clonefile(_: &std::fs::File, _: At) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ficlone(source: &std::fs::File, target: &std::fs::File) -> io::Result<()> {
+        check(unsafe { libc::ioctl(target.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn ficlone(_: &std::fs::File, _: &std::fs::File) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+    }
 }
 
 fn run_parallel<T: Send>(items: Vec<T>, threads: usize, f: impl Fn(T) -> Result<u64> + Sync) -> Result<u64> {
@@ -182,13 +463,7 @@ fn per_file(src: &Path, dst: &Path, threads: usize, method: Method) -> Result<u6
     }
     let count = files.len() as u64;
     run_parallel(files, threads, |(from, to)| {
-        match method {
-            Method::Ficlone => platform::ficlone(&from, &to)?,
-            Method::BlockClone => platform::block_clone(&from, &to)?,
-            _ => {
-                std::fs::copy(&from, &to).map_err(Error::io(from.display()))?;
-            }
-        }
+        clone_file(&from, &to, method)?;
         Ok(1)
     })?;
     Ok(count)
@@ -239,10 +514,6 @@ mod platform {
 
     pub(super) fn symlink(target: &Path, link: &Path) -> Result<()> {
         std::os::unix::fs::symlink(target, link).map_err(Error::io(link.display()))
-    }
-
-    pub(super) fn ficlone(_: &Path, _: &Path) -> Result<()> {
-        Err(Error::Refused("FICLONE is Linux-only".into()))
     }
 
     pub(super) fn block_clone(_: &Path, _: &Path) -> Result<()> {
@@ -353,22 +624,6 @@ mod platform {
         std::os::unix::fs::symlink(target, link).map_err(Error::io(link.display()))
     }
 
-    /// Clones one file's extents. Refuses (rather than copying) when the file system cannot clone, so the ladder
-    /// moves on to an honest copy and records it.
-    pub(super) fn ficlone(src: &Path, dst: &Path) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
-        let from = std::fs::File::open(src).map_err(Error::io(src.display()))?;
-        let mode = from.metadata().map_err(Error::io(src.display()))?.permissions().mode();
-        let to =
-            std::fs::OpenOptions::new().write(true).create_new(true).open(dst).map_err(Error::io(dst.display()))?;
-        // SAFETY: both descriptors are open; FICLONE takes the source descriptor as its argument.
-        let rc = unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) };
-        if rc != 0 {
-            return Err(Error::io(format!("FICLONE {}", src.display()))(std::io::Error::last_os_error()));
-        }
-        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(mode)).map_err(Error::io(dst.display()))
-    }
-
     pub(super) fn block_clone(_: &Path, _: &Path) -> Result<()> {
         Err(Error::Refused("block cloning is Windows-only".into()))
     }
@@ -429,10 +684,6 @@ mod platform {
 
     pub(super) fn symlink(target: &Path, link: &Path) -> Result<()> {
         std::os::windows::fs::symlink_file(target, link).map_err(Error::io(link.display()))
-    }
-
-    pub(super) fn ficlone(_: &Path, _: &Path) -> Result<()> {
-        Err(Error::Refused("FICLONE is Linux-only".into()))
     }
 
     pub(super) fn btrfs_snapshot(_: &Path, _: &Path) -> Result<u64> {
@@ -555,9 +806,6 @@ mod platform {
     pub(super) fn symlink(_: &Path, _: &Path) -> Result<()> {
         unsupported()
     }
-    pub(super) fn ficlone(_: &Path, _: &Path) -> Result<()> {
-        unsupported()
-    }
     pub(super) fn block_clone(_: &Path, _: &Path) -> Result<()> {
         unsupported()
     }
@@ -655,6 +903,94 @@ mod tests {
             assert!(clone_tree(&seed, &dst, method, 2).is_err());
         }
         assert_eq!(std::fs::read_to_string(dst.join("keep.txt")).unwrap(), "mine");
+    }
+
+    /// A file made through each later rung of the ladder, with the rungs before it refused as a volume that cannot clone
+    /// refuses them: the copy is whole, with the mode it had. The test's own volume may refuse a rung too (ext4 has no
+    /// FICLONE), so a rung is only known to be used when every rung before it is refused.
+    #[cfg(all(unix, feature = "test-fault"))]
+    #[test]
+    fn a_refused_rung_moves_the_file_down_the_ladder_and_the_copy_is_whole() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::File::open(dir.path()).unwrap();
+        std::fs::write(dir.path().join("a"), vec![5u8; 300_000]).unwrap();
+        std::fs::set_permissions(dir.path().join("a"), std::fs::Permissions::from_mode(0o751)).unwrap();
+        let ladder = file_ladder();
+        for n in 0..ladder.len() {
+            let to = std::ffi::CString::new(format!("copy-{n}")).unwrap();
+            let used =
+                refusing(&ladder[..n], || clone_file_at(At::new(&root, c"a"), At::new(&root, &to), 0o751, ladder))
+                    .unwrap();
+            assert!(ladder[n..].contains(&used), "with {:?} refused, {} was used", &ladder[..n], used.name());
+            let made = dir.path().join(to.to_str().unwrap());
+            assert_eq!(std::fs::read(&made).unwrap(), vec![5u8; 300_000], "{} copied it whole", used.name());
+            assert_eq!(std::fs::metadata(&made).unwrap().permissions().mode() & 0o7777, 0o751);
+        }
+        let refused = refusing(ladder, || clone_file_at(At::new(&root, c"a"), At::new(&root, c"none"), 0o644, ladder));
+        assert!(refused.is_err_and(|e| e.raw_os_error() == Some(libc::ENOTSUP)));
+        assert!(!dir.path().join("none").exists(), "a refused rung leaves nothing behind");
+    }
+
+    /// A failed rung discards only the file it made: when another process has put its own file at that name since,
+    /// that file stays.
+    #[cfg(all(unix, feature = "test-fault"))]
+    #[test]
+    fn a_failed_copy_never_removes_a_file_another_process_put_at_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::File::open(dir.path()).unwrap();
+        std::fs::write(dir.path().join("a"), "a").unwrap();
+        let (to, aside) = (dir.path().join("to"), dir.path().join("aside"));
+        before_discard(move || {
+            std::fs::rename(&to, &aside).unwrap();
+            std::fs::write(&to, "theirs").unwrap();
+        });
+        let failed = refusing(&[Rung::Copy], || {
+            clone_file_at(At::new(&root, c"a"), At::new(&root, c"to"), 0o644, &[Rung::Copy])
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read_to_string(dir.path().join("to")).unwrap(), "theirs");
+
+        let failed = refusing(&[Rung::Copy], || {
+            clone_file_at(At::new(&root, c"a"), At::new(&root, c"own"), 0o644, &[Rung::Copy])
+        });
+        assert!(failed.is_err());
+        assert!(!dir.path().join("own").exists(), "with nothing put there, the failed file is gone");
+    }
+
+    /// The copy rung copies data, not holes: a sparse file stays sparse, and reads back the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_keeps_a_sparse_file_sparse() {
+        use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::File::open(dir.path()).unwrap();
+        let sparse = std::fs::File::create(dir.path().join("sparse")).unwrap();
+        sparse.set_len(64 << 20).unwrap();
+        sparse.write_all_at(b"head", 0).unwrap();
+        sparse.write_all_at(b"tail", (64 << 20) - 4).unwrap();
+        drop(sparse);
+        clone_file_at(At::new(&root, c"sparse"), At::new(&root, c"copy"), 0o644, &[Rung::Copy]).unwrap();
+        let (from, to) = (dir.path().join("sparse"), dir.path().join("copy"));
+        assert_eq!(std::fs::read(&from).unwrap(), std::fs::read(&to).unwrap());
+        let allocated = std::fs::metadata(&to).unwrap().blocks() * 512;
+        assert!(allocated < 8 << 20, "{allocated} bytes allocated for 8 bytes of data");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_clone_never_follows_a_link_or_replaces_what_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::File::open(dir.path()).unwrap();
+        std::fs::write(dir.path().join("a"), "a").unwrap();
+        std::fs::write(dir.path().join("taken"), "mine").unwrap();
+        std::os::unix::fs::symlink("a", dir.path().join("link")).unwrap();
+        for rung in file_ladder() {
+            assert!(clone_file_at(At::new(&root, c"a"), At::new(&root, c"taken"), 0o644, &[*rung]).is_err());
+            assert!(clone_file_at(At::new(&root, c"link"), At::new(&root, c"out"), 0o644, &[*rung]).is_err());
+        }
+        assert_eq!(std::fs::read_to_string(dir.path().join("taken")).unwrap(), "mine");
+        assert!(!dir.path().join("out").exists());
     }
 
     #[cfg(target_os = "macos")]

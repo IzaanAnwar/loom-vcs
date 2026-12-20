@@ -6,13 +6,13 @@
 //! never decides: it reports evidence, and lane code decides with the functions in `decide`, the same ones the model
 //! checker runs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::decide::Found;
 use super::decide::area::AreaEntry;
-use super::decide::prune::{Captured, Left, Location};
+use super::decide::prune::{Captured, Held, Left, Location};
 use super::decide::recovery::Evidence;
-use super::history::Trees;
+use super::history::{ContentId, Trees};
 use super::ids::{CopyId, GenId, TreeId};
 use super::lane::{Binding, Gen, Pending, Retired};
 use crate::Result;
@@ -56,10 +56,21 @@ pub trait CopyBackend {
     /// a declared cache never hides a tracked file. A file absent now but present in `since` is a deletion only while
     /// `mode` says loom removed nothing; otherwise it is kept as it was in `since`.
     fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, mode: Capture) -> Result<TreeId>;
-    /// The copy's generations written since their last recorded capture, each with its write epoch, read before any
-    /// capture so a write during the reads leaves a later epoch. An operation captures only these retired generations.
-    /// A backend that cannot tell lists every generation it holds. Directory generations map the epoch to file system
-    /// events or modification times.
+    /// Starts one look at the processes holding the copy's generations, as an update or an archive begins. What it sees
+    /// steers that operation's captures, and no other save looks: a save costs a walk, not a scan of every process. The
+    /// look runs beside the save and the build, so a capture taken before it ends reads as if it saw nothing; it ends
+    /// at `looked` or before the act, whichever comes first. A backend whose writers cannot slip past a save has
+    /// nothing to look at.
+    fn look(&mut self, place: &Binding) -> Result<()>;
+    /// Waits for the look and acts on what it saw: a retired generation it saw held is watched, and the files it found
+    /// a process can write without moving their stamps wait for their generation's next capture. Returns whether this
+    /// call ended a look that saw either, which the captures taken before it could not act on.
+    fn looked(&mut self, place: &Binding) -> Result<bool>;
+    /// The copy's retired generations a save reads, each with its write epoch, listed before any capture so a write
+    /// during the reads leaves a later epoch. An operation captures only these. A backend that cannot tell lists every
+    /// generation it holds. The directory backend lists a retired generation while the last look that ended named a
+    /// process holding it, and until its first capture after a look found none; a write by a process that came and went
+    /// between two looks waits in the generation for a prune, which reads every generation whole.
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>>;
     /// Records that a saved capture holds the generation's writes up to `epoch`. Called only after the save, so a
     /// process that stops before it leaves the generation listed, and its next capture saves nothing twice.
@@ -155,6 +166,9 @@ pub enum Moved {
     Denied {
         errno: i32,
     },
+    /// The prune area is not the one the backend made: another owner, other permissions, another mount, or another
+    /// directory at its name. Nothing was moved into it.
+    PruneAreaUnsafe,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,10 +190,29 @@ pub struct PruneCapture {
     pub set: CaptureSet,
 }
 
+impl PruneCapture {
+    /// What keeps an entry's bytes once the walk removes it, once this capture is committed: the change's tree or the
+    /// backup, holding at `path` the content the read saw, or else the cache it is under.
+    pub fn held(&self, trees: &dyn Trees, key: &[u8], path: &str) -> Result<Held> {
+        if let Some(read) = self.set.read.get(key) {
+            for tree in std::iter::once(&self.tree).chain(&self.ignored) {
+                if trees.file(tree, path)?.is_some_and(|file| file.content_id() == *read) {
+                    return Ok(Held::Saved);
+                }
+            }
+        }
+        Ok(if self.set.caches.contains(key) { Held::Cache } else { Held::Nowhere })
+    }
+}
+
 /// What a prune's capture covered: each identity, saved or left, keyed by the backend's bytes for it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CaptureSet {
     pub entries: BTreeMap<Box<[u8]>, Captured>,
+    /// The content each file the read saved held as it was read, by the same keys.
+    pub read: BTreeMap<Box<[u8]>, ContentId>,
+    /// The saved entries under a declared cache: listed, never read.
+    pub caches: BTreeSet<Box<[u8]>>,
     /// What the capture left, by path, with why: never removed by this run.
     pub left: Vec<(String, Left)>,
 }

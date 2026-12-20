@@ -85,6 +85,8 @@ pub enum Kept {
     RenameDenied {
         errno: i32,
     },
+    /// The prune area is not the one loom made, so nothing is moved into it.
+    PruneAreaUnsafe,
     /// The change is divergent: its capture is in a backup, and the generation stays until a person picks a commit.
     ChangeDivergent,
     /// A lane operation captured it during this run's read: nothing was saved or removed, and the next run reads it
@@ -311,6 +313,13 @@ impl<'a> Pruning<'a> {
             }
             Stage::Commit(capture) => self.commit(flight, capture)?,
             Stage::Remove(committed) => {
+                // Writes through a dirty shared mapping or an `O_NOCMTIME` descriptor leave ctime as it was, so the
+                // walk's ctime check cannot see them: a process that started using the generation since Look must
+                // keep it.
+                flight.report.holders = self.backend.holders(&flight.retired.generation)?;
+                if !flight.report.holders.seen.is_empty() && !self.state.options.held {
+                    return Ok(Done::Finished(Disposition::Kept(Kept::HeldBy)));
+                }
                 let trees = self.history.trees();
                 let left = self.backend.remove_captured(trees, &flight.retired.generation, &committed)?;
                 if left.is_empty() {
@@ -376,6 +385,7 @@ impl<'a> Pruning<'a> {
             Moved::Gone => Done::Finished(Disposition::Kept(Kept::Moved)),
             Moved::Unsupported => Done::Finished(Disposition::Kept(Kept::RenameUnsupported)),
             Moved::Denied { errno } => Done::Finished(Disposition::Kept(Kept::RenameDenied { errno })),
+            Moved::PruneAreaUnsafe => Done::Finished(Disposition::Kept(Kept::PruneAreaUnsafe)),
         })
     }
 

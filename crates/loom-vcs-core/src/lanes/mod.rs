@@ -10,9 +10,7 @@
 //! - `decide`: the protocol's decisions as pure functions, shared by the engine and the model checker.
 //! - `engine`: create, update, archive, recover and prune, as runs of the model's steps.
 //! - `history`, `backend`: what lane code needs from the operation log and from where generations live; `memory`:
-//!   the reference implementation of both.
-//!
-//! Status: only the in-memory reference backend exists; there are no generations on disk yet.
+//!   the reference implementation of both. Generations as directory trees on disk are `wc::disk`.
 
 pub mod backend;
 mod codec;

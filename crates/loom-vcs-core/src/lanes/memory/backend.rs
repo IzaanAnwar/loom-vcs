@@ -106,6 +106,15 @@ impl CopyBackend for State {
         self.read_into(trees, &generation.binding, since, mode)
     }
 
+    /// Every write reaches a memory generation's counter, so there is nothing to look at.
+    fn look(&mut self, _place: &Binding) -> Result<()> {
+        Ok(())
+    }
+
+    fn looked(&mut self, _place: &Binding) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Only generations written since their last saved capture are looked at; the build log, not the entry, says
     /// which number each was built under.
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>> {
@@ -279,8 +288,11 @@ impl CopyBackend for State {
         for path in read.files.keys() {
             // A file made during the read was never read: it stays out of the set, so the walk leaves it.
             let (Some(after), Some(seen)) = (stat_of(read, path), before.get(path)) else { continue };
+            let key = path_key(path);
             // A cache is listed, never read: its stamp at the listing is what the walk checks.
-            let captured = if self.is_cache(path) && trees.file(&read.base, path)?.is_none() {
+            let in_cache = self.is_cache(path) && trees.file(&read.base, path)?.is_none();
+            let captured = if in_cache {
+                set.caches.insert(key.clone());
                 Captured::Saved { ctime: seen.ctime }
             } else if read.unreadable.contains(path) {
                 Captured::Left(Left::Unreadable)
@@ -294,13 +306,18 @@ impl CopyBackend for State {
                         not_admitted.push((path.clone(), trees.file(since, path)?));
                     }
                 }
-                Captured::Saved { .. } => {
+                Captured::Saved { .. } if !in_cache => {
+                    let file = as_written(trees, &read.base, path, &read.files[path])?;
+                    if let Some(file) = &file {
+                        set.read.insert(key.clone(), file.content_id());
+                    }
                     if self.backs_up(trees, read, path)? {
-                        backed_up.push((path.clone(), as_written(trees, &read.base, path, &read.files[path])?));
+                        backed_up.push((path.clone(), file));
                     }
                 }
+                Captured::Saved { .. } => {}
             }
-            set.entries.insert(path_key(path), captured);
+            set.entries.insert(key, captured);
         }
         // What a read that was not admitted saw may be torn: the change keeps what the last capture saved, as for a
         // file no read could open.
@@ -332,8 +349,9 @@ impl CopyBackend for State {
             }
             let ctime = i128::from(read.stamps.get(path).copied().unwrap_or(0));
             let met = Met { directory: false, same_mount: true, ctime };
-            let held = self.held(trees, read, committed, path)?;
-            match prune::may_remove(met, set.entries.get(path_key(path).as_ref()).copied(), held) {
+            let key = path_key(path);
+            let held = committed.held(trees, &key, path)?;
+            match prune::may_remove(met, set.entries.get(&key).copied(), held) {
                 Ok(()) => removed.push(path.clone()),
                 Err(why) => left.push((path.clone(), why)),
             }
@@ -432,22 +450,6 @@ impl State {
     /// Whether a file's bytes go into the prune's backup: it is ignored, not a cache's, and its base does not track it.
     fn backs_up(&self, trees: &dyn Trees, read: &Generation, path: &str) -> Result<bool> {
         Ok(self.is_ignored(path) && !self.is_cache(path) && trees.file(&read.base, path)?.is_none())
-    }
-
-    /// What keeps a written file's bytes once the walk removes it: the committed change or backup, holding exactly the
-    /// bytes it has now at its path, or else a declared cache it is under and its base does not track. Every write
-    /// moves a memory file's stamp, so while the stamp is the one the read admitted, these are the bytes it read.
-    fn held(&self, trees: &dyn Trees, read: &Generation, committed: &PruneCapture, path: &str) -> Result<Held> {
-        let written = as_written(trees, &read.base, path, &read.files[path])?;
-        for tree in std::iter::once(&committed.tree).chain(&committed.ignored) {
-            if written.is_some() && trees.file(tree, path)? == written {
-                return Ok(Held::Saved);
-            }
-        }
-        if self.is_cache(path) && trees.file(&read.base, path)?.is_none() {
-            return Ok(Held::Cache);
-        }
-        Ok(Held::Nowhere)
     }
 
     /// Where an area entry is: its slot, or its name in the prune area, found by identity.

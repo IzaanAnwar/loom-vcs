@@ -197,6 +197,14 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().area(place)
     }
 
+    fn look(&mut self, place: &Binding) -> Result<()> {
+        self.state.borrow_mut().look(place)
+    }
+
+    fn looked(&mut self, place: &Binding) -> Result<bool> {
+        self.state.borrow_mut().looked(place)
+    }
+
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>> {
         self.state.borrow().written(place)
     }

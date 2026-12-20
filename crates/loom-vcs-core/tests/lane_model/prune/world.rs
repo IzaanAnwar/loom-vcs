@@ -10,7 +10,7 @@ use loom_vcs_core::lanes::decide::prune::State as Recorded;
 
 /// Applies one event; false when it can do nothing here, so the checker does not count it.
 pub fn act(s: &mut State, event: Action, model: &PruneModel) -> bool {
-    if model.replay && matches!(event, Action::Plant | Action::PlantInPrune | Action::Write(_)) {
+    if model.stamps_count_writes() && matches!(event, Action::Plant | Action::PlantInPrune | Action::Write(_)) {
         s.clock += 1;
     }
     match event {
@@ -57,7 +57,7 @@ pub fn act(s: &mut State, event: Action, model: &PruneModel) -> bool {
             s.writes += 1;
             true
         }
-        Action::LaneCapture if model.replay => {
+        Action::LaneCapture if model.replay.is_some() => {
             if !lane_begin(s, model.weakening) {
                 return false;
             }
