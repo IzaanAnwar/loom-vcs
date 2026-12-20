@@ -15,7 +15,7 @@ use std::process::Command;
 use common::other::Other;
 use common::power::{UNFLUSHED, Unflushed, power_cut, tree_under};
 use common::{Env, file, prov};
-use loom_vcs_core::engine::{BackendKind, ChangeInfo, FsckDepth, JjHistory, Repo, Rev};
+use loom_vcs_core::engine::{BackendKind, ChangeInfo, FsckDepth, JjHistory, Repo, Rev, UndoTarget};
 use loom_vcs_core::fault::KILLED_AT;
 use loom_vcs_core::lanes::history::{Edit, History as _, Published};
 use loom_vcs_fixtures::write;
@@ -1135,8 +1135,10 @@ fn an_operation_that_was_never_published_is_neither_undone_nor_restored() {
     let left = operations().into_iter().find(|id| !before.contains(id)).expect("the killed child's operation");
     let store = env.reopen();
     let heads = store.visible_heads().unwrap();
-    for (what, done) in [("restore", store.restore(&left, &prov("a"))), ("undo", store.undo(&left, &prov("a")))] {
-        assert!(done.is_err(), "{what} took an operation nobody published");
+    let to = store.undo_to(&left, false, &common::NoLandings, &prov("a"));
+    let undone = store.undo(UndoTarget::Op(&left), &common::NoLandings, &prov("a"));
+    for (what, done) in [("undo --to", to.map(drop)), ("undo", undone.map(drop))] {
+        assert!(matches!(done, Err(loom_vcs_core::Error::NotFound(_))), "{what} took an operation nobody published");
     }
     assert_eq!(store.visible_heads().unwrap(), heads);
 }

@@ -110,6 +110,11 @@ impl Writer<'_> {
         block_on(tx.write(description)).ctx("writing the operation")
     }
 
+    /// The records at the head this writer builds on.
+    pub(in crate::engine) fn records(&self) -> Option<NodeId> {
+        self.base.records
+    }
+
     pub(in crate::engine) fn publish(self, operation: UnpublishedOperation) -> Result<Arc<ReadonlyRepo>> {
         self.publish_with(Some(operation), None).map(|(repo, _)| repo.expect("a content write has an operation"))
     }

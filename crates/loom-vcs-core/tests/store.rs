@@ -141,7 +141,7 @@ fn folding_keeps_old_archive_commits_and_needs_no_keep_refs() {
 }
 
 #[test]
-fn a_closed_working_copy_is_archived_in_a_hidden_commit_that_undo_and_restore_keep() {
+fn a_closed_working_copy_is_archived_in_a_hidden_commit_that_going_back_keeps() {
     let env = Env::new(BackendKind::Git);
     let p = prov("closer");
     let wc = env.wc_path("w");
@@ -176,8 +176,10 @@ fn a_closed_working_copy_is_archived_in_a_hidden_commit_that_undo_and_restore_ke
     let info = env.store.show(&Rev::Commit(&second)).unwrap();
     assert!(info.parent_commit_ids.contains(&first), "the earlier archive stays reachable: {info:?}");
 
-    env.store.restore(&after_first, &p).unwrap();
-    assert_eq!(env.store.archive("w").unwrap().as_deref(), Some(first.as_str()));
+    // Going back changes changes, never records: the archive stays the later one, and both still read.
+    env.store.undo_to(&after_first, false, &common::NoLandings, &p).unwrap();
+    assert_eq!(env.store.archive("w").unwrap().as_deref(), Some(second.as_str()));
+    assert_eq!(env.store.read_file(&Rev::Commit(&first), ".env").unwrap().unwrap(), b"SECRET=1\n");
     let reopened = env.reopen();
     assert_eq!(reopened.read_file(&Rev::Commit(&second), "late.txt").unwrap().unwrap(), b"l\n");
     assert_consistent(&reopened);
