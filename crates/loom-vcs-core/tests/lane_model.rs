@@ -336,6 +336,7 @@ fn the_engine_follows<W: PruneWorld>(examples: &[(PruneScenario, &'static str)])
 /// Examples only real directories reach: a swap or a write between the walk's check of a file and its unlink, a swap
 /// of the root between its check and its removal, a file written too recently to read, and a kill between a move into
 /// the prune area and the check of what it moved.
+#[cfg(all(unix, feature = "test-fault"))]
 const DISK_EXAMPLES: [(PruneScenario, &str); 5] = {
     use PruneScenario::{Names, Writes};
     [
