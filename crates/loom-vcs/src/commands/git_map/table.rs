@@ -426,15 +426,13 @@ pub const GIT_VERBS: &[GitVerb] = &[
     },
     GitVerb {
         verb: "gc",
-        intents: &[
-            owner(later(
-                "free what the store no longer needs",
-                "gc",
-                LATER,
-                "gc is owner-only and never runs by itself",
-            )),
-            Intent { intent: "free disk space", ..CLOSE_COPY },
-        ],
+        intents: &[owner(runs(
+            "free disk space the store no longer needs",
+            "gc",
+            &["gc"],
+            "gc frees what nothing in the store names any more; only the owner, present at this machine, runs it, and \
+             it never runs by itself",
+        ))],
     },
 ];
 

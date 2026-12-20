@@ -159,7 +159,8 @@ pub fn check_envelope(stdout: &str) -> Value {
     json
 }
 
-/// The commands of the first slice, as the design lists them: an intent's example names only these.
+/// The commands of the first slice, as the design lists them, and `gc`, which the first slice runs only through the
+/// owner check: an intent's example names only these.
 pub const SLICE_1: &[&str] = &[
     "clone",
     "status",
@@ -194,6 +195,7 @@ pub const SLICE_1: &[&str] = &[
     "hook install",
     "shell-init",
     "help git",
+    "gc",
 ];
 
 /// An intent's `loom-vcs` example runs in this build as the intent's command, which is one of the first slice; one

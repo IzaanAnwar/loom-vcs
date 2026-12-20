@@ -278,6 +278,13 @@ mod tests {
     }
 
     #[test]
+    fn gc_offers_itself_for_the_owner_and_nothing_that_frees_no_space() {
+        let gc = intents("gc");
+        assert!(matches!(gc[0].example, Example::LoomVcs(&["gc"])) && gc[0].needs_owner);
+        assert!(gc.iter().all(|intent| !intent.effect.contains("nothing is deleted")));
+    }
+
+    #[test]
     fn an_intent_names_its_own_command_and_every_verb_has_one() {
         let commands = registry();
         for row in GIT_VERBS {
