@@ -393,8 +393,9 @@ pub const GIT_VERBS: &[GitVerb] = &[
         verb: "ls-files",
         intents: &[shell(
             "list the files",
-            &["rg", "--files"],
-            "every file the ignore rules keep is in the change, as there is no index",
+            &["rg", "--files", "--hidden", "--no-require-git", "--ignore-file", ".loomignore"],
+            "lists every file the ignore rules keep, hidden ones included, with or without a .git; each one is in the \
+             change, as there is no index",
         )],
     },
     GitVerb {

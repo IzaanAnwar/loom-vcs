@@ -277,6 +277,12 @@ mod tests {
     }
 
     #[test]
+    fn listing_files_reads_hidden_files_and_both_ignore_files_without_git() {
+        let line = ["rg", "--files", "--hidden", "--no-require-git", "--ignore-file", ".loomignore"];
+        assert!(matches!(intents("ls-files")[0].example, Example::Shell(shown) if shown == line));
+    }
+
+    #[test]
     fn an_intent_names_its_own_command_and_every_verb_has_one() {
         let commands = registry();
         for row in GIT_VERBS {
