@@ -9,18 +9,54 @@ use crate::lanes::decide::publish::{BUILD_ATTEMPTS, LOST_BEFORE_LOCK};
 use crate::lanes::engine::Chain;
 use crate::lanes::engine::{retired, transact, wanted_tree};
 use crate::lanes::history::ChangeTree;
-use crate::lanes::ids::GenId;
+use crate::lanes::ids::{GenId, TreeId};
 use crate::lanes::lane::{Gen, Lane, LaneState, Pending, PendingKind, Retired};
 use crate::{Error, Result};
 
 impl Run<'_> {
-    /// Carries the copy's edits, and what was written into its retired generations, into its change, then decides
-    /// whether there is anything to publish.
+    /// Carries the copy's edits, and what was written into its retired generations, into its change; then, unless
+    /// this run only saves, decides whether there is anything to publish.
     pub(super) fn save(&mut self) -> Result<Option<Step>> {
         let lane = self.lane()?;
-        let live = lane.live.clone().ok_or_else(|| Error::Refused("the copy has no live generation".into()))?;
+        let saving = self.state.kind.is_none();
         let written = self.backend.written(&lane.place)?;
-        let captured = self.backend.capture(self.history.trees_mut(), &live, &live.seen, Capture::Whole)?;
+        let captured = match &lane.live {
+            Some(live) => Some(self.carry_live(&lane, live)?),
+            None if saving => None,
+            None => return Err(Error::Refused("the copy has no live generation".into())),
+        };
+        let (_, backups) = retired::capture_written(self.history, self.backend, self.state.copy, &written)?;
+        self.state.report.backups.extend(backups);
+        self.state.report.saved = true;
+        if saving {
+            return Ok(None);
+        }
+        if self.state.kind == Some(PendingKind::Archive) {
+            let (number, _) = transact::save(self.history, |c| Ok(c.lanes.allocate()))?;
+            self.state.archive_slot = Some(GenId(number));
+            return Ok(Some(Step::WritePending));
+        }
+        let head = self.history.head()?;
+        let target = match wanted_tree(self.history.change_tree(&head, &lane.change)?) {
+            Ok(tree) => tree,
+            Err(obstruction) => return Ok(self.stop(obstruction)),
+        };
+        if Some(&target) == captured.as_ref() {
+            return Ok(None);
+        }
+        self.state.target = Some(target);
+        Ok(Some(Step::Build))
+    }
+
+    /// Captures what the save reads of the live generation and carries it into the change, or into a backup when
+    /// the change cannot take it. Returns the capture.
+    fn carry_live(&mut self, lane: &Lane, live: &Gen) -> Result<TreeId> {
+        let trees = self.history.trees_mut();
+        let captured = match self.state.reads.paths_in(live.id) {
+            None => self.backend.capture(trees, live, &live.seen, Capture::Whole)?,
+            Some(paths) if paths.is_empty() => live.seen.clone(),
+            Some(paths) => self.backend.capture_paths(trees, live, &live.seen, &paths)?,
+        };
         let copy = self.state.copy;
         let (backups, _) = transact::save_following(self.history, Some(&lane.change), |c| {
             if c.keep(&live.seen, &captured)?.advances_base() && captured != live.seen {
@@ -31,23 +67,7 @@ impl Run<'_> {
             Ok(c.backups.clone())
         })?;
         self.state.report.backups.extend(backups);
-        let (_, backups) = retired::capture_written(self.history, self.backend, copy, &written)?;
-        self.state.report.backups.extend(backups);
-        if self.state.kind == PendingKind::Archive {
-            let (number, _) = transact::save(self.history, |c| Ok(c.lanes.allocate()))?;
-            self.state.archive_slot = Some(GenId(number));
-            return Ok(Some(Step::WritePending));
-        }
-        let head = self.history.head()?;
-        let target = match wanted_tree(self.history.change_tree(&head, &lane.change)?) {
-            Ok(tree) => tree,
-            Err(obstruction) => return Ok(self.stop(obstruction)),
-        };
-        if target == captured {
-            return Ok(None);
-        }
-        self.state.target = Some(target);
-        Ok(Some(Step::Build))
+        Ok(captured)
     }
 
     /// Builds the target under a number never used before, in its own slot. A slot something else took costs one
@@ -73,7 +93,8 @@ impl Run<'_> {
     /// written only while the change still resolves to the built tree; if another writer moved it, the build is
     /// removed and made again from the new tree.
     pub(super) fn write_pending(&mut self) -> Result<Option<Step>> {
-        let (kind, next) = (self.state.kind, self.state.building.clone());
+        let kind = self.state.kind.ok_or_else(|| Error::Bug("a save writes no pending publish".into()))?;
+        let next = self.state.building.clone();
         let slot = match (&next, self.state.archive_slot) {
             (Some(built), _) => built.id,
             (None, Some(slot)) => slot,
@@ -111,7 +132,7 @@ impl Run<'_> {
         if self.state.rebuilds >= LOST_BEFORE_LOCK && self.state.publisher.is_none() {
             self.state.publisher = Some(self.history.lock_publisher()?);
         }
-        Ok(Some(if self.state.kind == PendingKind::Create { Step::Ready } else { Step::Save }))
+        Ok(Some(if self.state.kind == Some(PendingKind::Create) { Step::Ready } else { Step::Save }))
     }
 
     pub(super) fn act(&mut self) -> Result<Option<Step>> {
@@ -173,7 +194,7 @@ impl Run<'_> {
             return Ok(self.done());
         }
         self.state.report.chain = Chain::Published;
-        self.state.kind = PendingKind::Update;
+        self.state.kind = Some(PendingKind::Update);
         Ok(Some(Step::Ready))
     }
 

@@ -233,6 +233,10 @@ impl History for JjTestHistory {
         self.history.sweep_if_due()
     }
 
+    fn bound_waits(&mut self, until: Option<std::time::Instant>) {
+        self.history.bound_waits(until);
+    }
+
     fn lock_publisher(&mut self) -> loom_vcs_core::Result<Box<dyn PublisherLock>> {
         let lock = self.history.lock_publisher()?;
         self.publisher_locked.set(true);

@@ -11,7 +11,9 @@ use crate::engine::model::{Identity, Rev, SignFn, StoreOptions};
 use crate::engine::store::{BackendKind, FsckDepth};
 use crate::engine::store_git::anchor;
 use crate::engine::store_git::sweep::STEP;
-use crate::lanes::engine::Lanes;
+use crate::lanes::backend::CopyBackend as _;
+use crate::lanes::dirty::{Dirty, Touched};
+use crate::lanes::engine::{Lanes, Saved};
 use crate::lanes::history::File;
 use crate::lanes::ids::{CopyId, GenId, TreeId};
 use crate::lanes::lane::{BackendKind as LaneBackend, Binding, Gen, Lane, LaneState};
@@ -282,6 +284,10 @@ impl History for Lagging {
     }
     fn lock_publisher(&mut self) -> Result<Box<dyn PublisherLock>> {
         self.history.lock_publisher()
+    }
+
+    fn bound_waits(&mut self, until: Option<std::time::Instant>) {
+        self.history.bound_waits(until);
     }
     fn trees(&self) -> &dyn Trees {
         self.history.trees()
@@ -594,4 +600,33 @@ fn a_sweep_that_fails_after_a_command_is_reported_and_the_command_stands() {
     assert_eq!(report.obstruction, None);
     let saved = history.repo().read_file(&Rev::Change(&letters), "a").unwrap();
     assert_eq!(saved.as_deref(), Some(b"edited\n".as_slice()));
+}
+
+/// Test 23 on the real store: a save waits for the store lock at most its budget and defers. The journal keeps what
+/// was written, so the next save carries it, and only that save's publish lets the journal go of it.
+#[test]
+fn a_save_that_cannot_take_the_store_lock_in_its_budget_defers_and_its_paths_are_saved_later() {
+    let (dir, mut history) = history();
+    let (change, letters) = new_change(history.repo(), &[("a", Some(b"base\n"))]);
+    let mut backend = MemoryBackend::over(history.trees_mut()).unwrap();
+    let copy = copy_writes(&mut history, &mut backend, "main", &change, "edited\n");
+    let place = Lanes::new(&mut history, &mut backend).lane(copy).unwrap().place;
+    let live = Lanes::new(&mut history, &mut backend).lane(copy).unwrap().live.unwrap().id;
+    let written = Dirty::Paths([Touched { generation: live, path: "a".into() }].into());
+    let saved_a = |history: &JjHistory| history.repo().read_file(&Rev::Change(&letters), "a").unwrap();
+
+    let mut other = JjHistory::new(Repo::open(&dir.path().join("store"), &opts()).unwrap(), Default::default());
+    let held = other.lock_publisher().unwrap();
+    let started = std::time::Instant::now();
+    let saved = Lanes::new(&mut history, &mut backend).save(copy, &written, Duration::from_millis(200)).unwrap();
+    assert!(matches!(&saved, Saved::Deferred { why } if why.contains("store lock")), "{saved:?}");
+    assert!(started.elapsed() < Duration::from_secs(2), "the wait ends at the budget: {:?}", started.elapsed());
+    assert_eq!(saved_a(&history).as_deref(), Some(b"base\n".as_slice()));
+    assert_eq!(backend.journal(&place).unwrap().open().unwrap().dirty, written, "the journal keeps the paths");
+    drop(held);
+
+    let saved = Lanes::new(&mut history, &mut backend).save(copy, &Dirty::nothing(), Duration::from_secs(2)).unwrap();
+    assert!(matches!(&saved, Saved::Done(report) if report.saved), "{saved:?}");
+    assert_eq!(saved_a(&history).as_deref(), Some(b"edited\n".as_slice()));
+    assert!(backend.journal(&place).unwrap().open().unwrap().dirty.is_nothing());
 }

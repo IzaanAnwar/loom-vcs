@@ -1,4 +1,4 @@
-//! The model of one copy's create, update and archive, with recovery, against kills, power cuts, a writer, and a
+//! The model of one copy's create, update, archive and save, with recovery, against kills, power cuts, a writer, and a
 //! process that takes the copy's name or plants an entry in loom's area. The outside world flushes what it makes, so a
 //! power cut puts at stake only loom's own unflushed changes.
 //!
@@ -63,6 +63,9 @@ pub enum Scenario {
     Create,
     Update,
     Archive,
+    /// A save, then an update: the save carries what was written and publishes nothing, so the update that follows
+    /// shows whether the save lost or doubled anything.
+    Save,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -115,6 +118,9 @@ impl Model for PublishModel {
             Scenario::Update => {
                 (Names::with(&[(Place::Name, Entry::Gen(1))]), LaneState::Active, Some((1, 0)), 1, Op::Update)
             }
+            Scenario::Save => {
+                (Names::with(&[(Place::Name, Entry::Gen(1))]), LaneState::Active, Some((1, 0)), 1, Op::Save)
+            }
             // After an update: generation 1 retired into the slot of generation 2, which is at the name.
             Scenario::Archive => (
                 Names::with(&[(Place::Name, Entry::Gen(2)), (Place::Slot(2), Entry::Gen(1))]),
@@ -126,7 +132,7 @@ impl Model for PublishModel {
         };
         let retired: BTreeMap<Num, RetiredAt> = match self.scenario {
             Scenario::Archive => [(1, RetiredAt { seen: 0, slot: 2, carry: true })].into(),
-            Scenario::Create | Scenario::Update => BTreeMap::new(),
+            Scenario::Create | Scenario::Update | Scenario::Save => BTreeMap::new(),
         };
         let content = live.iter().map(|(g, _)| *g).chain(retired.keys().copied()).map(|g| (g, original)).collect();
         let next_number = live.map_or(1, |(g, _)| g) + 1;
@@ -145,7 +151,10 @@ impl Model for PublishModel {
             lane,
             content,
             process: None,
-            queue: vec![op],
+            queue: match op {
+                Op::Save => vec![Op::Save, Op::Update],
+                op => vec![op],
+            },
             next_number,
             writes_left: self.writes,
             faults_left: self.faults,

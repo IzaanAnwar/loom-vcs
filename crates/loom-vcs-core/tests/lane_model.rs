@@ -25,7 +25,7 @@ use self::progress::ProgressModel;
 use self::prune::{PruneModel, Scenario as PruneScenario, Weakening as PruneWeakening};
 use self::publish::{Action, PublishModel, Scenario, Weakening, World};
 
-const SCENARIOS: [Scenario; 3] = [Scenario::Create, Scenario::Update, Scenario::Archive];
+const SCENARIOS: [Scenario; 4] = [Scenario::Create, Scenario::Update, Scenario::Archive, Scenario::Save];
 /// Kills and power cuts per run. Two cover a cut during the recovery of an earlier cut.
 const FAULTS: u8 = 2;
 
@@ -165,6 +165,8 @@ fn the_engine_follows_the_model_on_each_example() {
             "recovers from a fault",
         ),
         (PublishModel { scenario: Scenario::Create, faults: 1, plants: 1, ..quiet }, "recovers from a fault"),
+        (PublishModel { scenario: Scenario::Save, faults: 1, writes: 1, moves: 1, ..quiet }, "recovers from a fault"),
+        (PublishModel { scenario: Scenario::Save, takes: 1, ..quiet }, "obstructed by a taken name"),
     ];
     for (model, example) in cases {
         let path = path_to(model, example).into_vec();

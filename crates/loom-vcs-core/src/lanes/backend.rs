@@ -6,7 +6,8 @@
 //! never decides: it reports evidence, and lane code decides with the functions in `decide`, the same ones the model
 //! checker runs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use super::decide::Found;
 use super::decide::area::AreaEntry;
@@ -14,6 +15,7 @@ use super::decide::prune::{Captured, Left, Location};
 use super::decide::recovery::Evidence;
 use super::history::Trees;
 use super::ids::{CopyId, GenId, TreeId};
+use super::journal::Journal;
 use super::lane::{Binding, Gen, Pending, Retired};
 use crate::Result;
 
@@ -24,8 +26,11 @@ pub trait CopyBackend {
     /// runs again asks again.
     fn place_for(&mut self, copy: CopyId, name: &str) -> Result<Binding>;
     /// The per-copy lock: held across every change to the copy, released when dropped or when its process dies. Makes
-    /// the copy's private area if it is not there yet.
-    fn lock_copy(&mut self, place: &Binding) -> Result<Box<dyn CopyLock>>;
+    /// the copy's private area if it is not there yet, with its save journal (`FileJournal::make`). Past `until`,
+    /// returns `Error::Busy`; with no `until`, waits as long as it takes.
+    fn lock_copy(&mut self, place: &Binding, until: Option<Instant>) -> Result<Box<dyn CopyLock>>;
+    /// The copy's save journal, in its private area.
+    fn journal(&mut self, place: &Binding) -> Result<Box<dyn Journal>>;
 
     /// Appends `generation` to the area's build log and flushes it, makes the generation's slot, builds `target` in it
     /// (carrying `from`'s untracked and ignored files), and flushes the build. The generation is never published here.
@@ -56,6 +61,17 @@ pub trait CopyBackend {
     /// a declared cache never hides a tracked file. A file absent now but present in `since` is a deletion only while
     /// `mode` says loom removed nothing; otherwise it is kept as it was in `since`.
     fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, mode: Capture) -> Result<TreeId>;
+    /// As `capture` with nothing removed, reading only `paths` (a directory stands for everything under it): what
+    /// they hold now replaces what `since` holds there, and an absent path is a deletion. Every other path keeps what
+    /// `since` holds. The same rules admit a path as a walk would; where names fold case, an absent path also deletes
+    /// the entry of `since` its name matches.
+    fn capture_paths(
+        &mut self,
+        trees: &mut dyn Trees,
+        generation: &Gen,
+        since: &TreeId,
+        paths: &BTreeSet<String>,
+    ) -> Result<TreeId>;
     /// The copy's generations written since their last recorded capture, each with its write epoch, read before any
     /// capture so a write during the reads leaves a later epoch. An operation captures only these retired generations.
     /// A backend that cannot tell lists every generation it holds. Directory generations map the epoch to file system
