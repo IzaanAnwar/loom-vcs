@@ -130,9 +130,10 @@ fn a_save_issues_one_barrier_and_its_costs_are_measured() {
     }
     let report = Repo::open(&root, &common::opts(1)).unwrap().sweep().unwrap();
     println!(
-        "sweep of {} nodes in {} steps: the longest held the store lock {:.2} ms",
+        "sweep of {} nodes in {} steps, {} left: the longest hold of the store lock, the last one's among them, {:.2} ms",
         report.removed,
         report.steps,
+        report.left,
         report.longest_hold.as_secs_f64() * 1000.0
     );
     assert!(report.ran && report.steps > 1);
