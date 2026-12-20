@@ -78,6 +78,19 @@ fn a_dropped_verb_carries_what_it_may_mean_and_help_git_gives_the_same() {
 }
 
 #[test]
+fn an_example_carries_the_callers_location_flags_which_go_before_the_verb() {
+    let h = Harness::default();
+    let reply = h.json(h.home(), &["-C", "../x", "--copy=task", "push", "-C", "y"]);
+    let example = &reply.json["error"]["intents"][0]["example"];
+    assert_eq!(example, &serde_json::json!(["loom-vcs", "-C", "../x", "--copy=task", "publish"]));
+    let reply = h.json(h.home(), &["commit", "-C", "HEAD"]);
+    assert_eq!(
+        (reply.rule(), reply.next()),
+        ("usage", vec![["loom-vcs", "help", "git", "commit"].map(str::to_owned).to_vec()])
+    );
+}
+
+#[test]
 fn a_quoted_next_line_splits_as_a_shell_splits_it() {
     assert_eq!(common::shell_words("cd '/a b' x\\ y 'it'\\''s'"), ["cd", "/a b", "x y", "it's"]);
 }

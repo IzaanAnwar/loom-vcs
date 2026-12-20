@@ -8,6 +8,7 @@ mod hook_mode;
 mod output;
 
 pub use self::globals::Globals;
+use self::globals::Line;
 pub use self::output::Printed;
 pub(crate) use self::output::quoted;
 
@@ -46,9 +47,9 @@ pub fn run_os(commands: &[&Command], argv: Vec<OsString>, env: &Env) -> Printed 
     match argv.into_iter().map(OsString::into_string).collect::<Result<Vec<_>, _>>() {
         Ok(argv) => run(commands, &argv, env),
         Err(arg) => {
-            let (words, json) = globals::strip(&lossy);
+            let line = globals::strip(&lossy);
             let failure = Failure::new(Rule::Usage, format!("an argument is not UTF-8: {}", arg.display()));
-            respond(commands, &words, Ran::unparsed(Err(failure)), None, json)
+            respond(commands, &line.words, Ran::unparsed(Err(failure)), None, line.json)
         }
     }
 }
@@ -58,21 +59,23 @@ pub fn run_os(commands: &[&Command], argv: Vec<OsString>, env: &Env) -> Printed 
 /// `--json` anywhere before `--` asks for the JSON object, even on a line that does not parse, so a caller that asked
 /// for it always gets one.
 pub fn run(commands: &[&Command], argv: &[String], env: &Env) -> Printed {
-    let (words, json) = globals::strip(argv);
-    let (ran, panic) = match bug::catch(|| execute(commands, argv, &words, env)) {
+    let line = globals::strip(argv);
+    let words = &line.words;
+    let (mut ran, panic) = match bug::catch(|| execute(commands, argv, &line, env)) {
         Ok(ran) => (ran, None),
         Err(panic) => (Ran::unparsed(Err(Failure::new(Rule::Bug, "loom-vcs hit a bug"))), Some(panic)),
     };
+    ran.result = ran.result.map_err(|failure| git_map::usage(commands, words, failure));
     let report = match &ran.result {
         Err(failure) if failure.rule == Rule::Bug => {
             let now = (env.now)().unwrap_or(SystemTime::UNIX_EPOCH);
             let text = panic.as_deref().unwrap_or(&failure.message);
-            let command = named(commands, &words).map_or_else(|| "(none)".to_owned(), Command::name);
+            let command = named(commands, words).map_or_else(|| "(none)".to_owned(), Command::name);
             env.reports.as_deref().and_then(|dir| bug::report(dir, now, &command, text))
         }
         _ => None,
     };
-    respond(commands, &words, ran, report, json)
+    respond(commands, words, ran, report, line.json)
 }
 
 /// What to print for a run: a hook's answer when a hook failed, else the reply.
@@ -113,15 +116,16 @@ impl Ran {
     }
 }
 
-fn execute(commands: &[&Command], argv: &[String], words: &[String], env: &Env) -> Ran {
-    if let Some(dropped) = git_map::dropped(commands, words) {
+fn execute(commands: &[&Command], argv: &[String], line: &Line, env: &Env) -> Ran {
+    let words = &line.words;
+    if let Some(dropped) = git_map::dropped(commands, words, &line.location) {
         return Ran { intents: dropped.intents, ..Ran::unparsed(Err(dropped.failure)) };
     }
     let matches = match parse(commands, argv) {
         Ok(Parsed::Command(matches)) => matches,
         Ok(Parsed::Help(help)) => return Ran::unparsed(Ok(answer("help", help))),
         Ok(Parsed::Version(version)) => return Ran::unparsed(Ok(answer("version", version))),
-        Err(failure) => return Ran::unparsed(Err(git_map::unparsed(commands, words, failure))),
+        Err(failure) => return Ran::unparsed(Err(failure)),
     };
     let globals = Globals::from_matches(&matches);
     let (command, args) = matched(commands, &matches);
@@ -142,8 +146,8 @@ fn execute(commands: &[&Command], argv: &[String], words: &[String], env: &Env) 
 /// is not one only the owner can take. Else why not, by rule.
 pub fn runnable<'a>(commands: &[&'a Command], argv: &[String]) -> Result<&'a Command, String> {
     let refused = |failure: Failure| format!("{}: {}", failure.rule.name(), failure.message);
-    let (words, _) = globals::strip(argv);
-    if let Some(dropped) = git_map::dropped(commands, &words) {
+    let line = globals::strip(argv);
+    if let Some(dropped) = git_map::dropped(commands, &line.words, &line.location) {
         return Err(refused(dropped.failure));
     }
     let command = match parse(commands, argv).map_err(refused)? {
@@ -153,7 +157,7 @@ pub fn runnable<'a>(commands: &[&'a Command], argv: &[String]) -> Result<&'a Com
         }
         Parsed::Help(_) | Parsed::Version(_) => return Err("it asks for help".to_owned()),
     };
-    match owner_gate(command, &words) {
+    match owner_gate(command, &line.words) {
         Some(failure) => Err(refused(failure)),
         None => Ok(command),
     }
@@ -188,8 +192,8 @@ fn parse(commands: &[&Command], argv: &[String]) -> Result<Parsed, Failure> {
 
 /// `help` and `help <command>` as `--help` and `<command> --help`; `help git [<command>]` is a command of its own.
 fn help_asked(commands: &[&Command], argv: &[String]) -> Option<Vec<String>> {
-    let (words, _) = globals::strip(argv);
-    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let line = globals::strip(argv);
+    let words: Vec<&str> = line.words.iter().map(String::as_str).collect();
     if words.first() != Some(&"help") || named(commands, &words).is_some() {
         return None;
     }

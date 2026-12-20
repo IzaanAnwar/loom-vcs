@@ -63,6 +63,7 @@ const COMMANDS: &[Command] = &[
     Command::new(&["reports-bug"], "", |c| c, reports_bug),
     Command::new(&["warns"], "", |c| c, warns),
     Command { from_retired: true, ..Command::new(&["reads"], "", |c| c, warns) },
+    Command::new(&["commit"], "", |c| c.arg(Arg::new("message").short('m').required(true)), warns),
     Command { from_retired: true, hook: Some(Hook::PreTool), ..Command::new(&["pre-tool-panics"], "", |c| c, panics) },
 ];
 
@@ -173,12 +174,12 @@ fn from_a_retired_folder_only_commands_that_read_it_run_and_dash_c_there_is_stil
         let ran = run_with(OneCopy { retired: true }, &[line, &["--json"]].concat());
         (ran.printed.code, check_envelope(&ran.printed.stdout))
     };
-    for line in [&["warns"][..], &["warns", "-C", "."], &["warns", "-C", "/copies/task.retired-3"]] {
+    for line in [&["warns"][..], &["-C", ".", "warns"], &["-C", "/copies/task.retired-3", "warns"]] {
         let (code, json) = retired(line);
         assert_eq!((code, &json["error"]["rule"]), (4, &Value::from("cwd-retired")), "{line:?}");
         assert_eq!(json["error"]["next"], serde_json::json!([["cd", "/copies/task"]]));
     }
-    for line in [&["reads"][..], &["warns", "--copy", "task"]] {
+    for line in [&["reads"][..], &["--copy", "task", "warns"]] {
         assert_eq!(retired(line).0, 0, "{line:?}");
     }
 }
@@ -200,6 +201,22 @@ fn warnings_and_next_steps_reach_both_a_script_and_a_person() {
     assert!(ran.printed.stderr.contains("option keep the saves: loom-vcs status"), "{}", ran.printed.stderr);
     let quiet = run_with(OneCopy { retired: false }, &["warns", "-q"]);
     assert!(quiet.printed.stdout.is_empty());
+}
+
+#[test]
+fn a_usage_error_on_a_shared_git_verb_names_help_git_and_location_flags_go_before_the_verb() {
+    for line in
+        [&["commit", "-a", "-m", "x"][..], &["commit", "-C", "HEAD", "-m", "x"], &["commit", "--copy", "t", "-m", "x"]]
+    {
+        let (code, json) = json(line);
+        assert_eq!((code, &json["error"]["rule"]), (2, &Value::from("usage")), "{line:?}");
+        assert_eq!(json["error"]["next"], serde_json::json!([["loom-vcs", "help", "git", "commit"]]), "{line:?}");
+    }
+    let (code, json) = json(&["warns", "-C", "/elsewhere"]);
+    assert_eq!((code, &json["error"]["next"]), (2, &serde_json::json!([])), "only a git verb names help git");
+    let ran = run_with(OneCopy { retired: false }, &["-C", "/elsewhere", "commit", "-m", "x"]);
+    assert_eq!(ran.printed.code, 0, "{ran:?}", ran = ran.printed);
+    assert!(ran.printed.stdout.contains("/elsewhere"), "{}", ran.printed.stdout);
 }
 
 #[test]
@@ -265,11 +282,11 @@ fn a_hook_never_fails_the_tool_call_pre_tool_denies_only_a_retired_folder_and_th
     ];
     for command in hooks {
         for (place, locate) in locates {
-            for extra in [&["--json"][..], &["--json", "-C"], &[]] {
+            for extra in [&["--json"][..], &["--json", "--at-op"], &[]] {
                 let line = [command.path, extra].concat();
                 let printed = real(locate(), &line);
                 assert_eq!(printed.code, 0, "{place} {line:?}: {printed:?}");
-                let parsed = !extra.contains(&"-C");
+                let parsed = !extra.contains(&"--at-op");
                 if command.hook == Some(Hook::PreTool) && place == "retired" && parsed {
                     let decision = common::check_decision(&printed.stdout);
                     let reason = decision["hookSpecificOutput"]["permissionDecisionReason"].as_str().expect("reason");
