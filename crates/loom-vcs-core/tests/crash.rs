@@ -426,6 +426,25 @@ fn the_first_records_write_reads_after_a_power_cut_once_published() {
     });
 }
 
+/// A write cut once its nodes are renamed into a shard it made, the same write again finding them there, then a power
+/// cut after that write's barrier: the head the retry published reads, so it made the shard's name durable before
+/// naming the nodes in it.
+#[test]
+fn a_retry_that_finds_a_cut_writes_nodes_makes_their_names_durable_before_the_head_names_them() {
+    let once = Env::new(BackendKind::Git);
+    write_records(once.reopen(), 1);
+    let published = records_state(once.reopen());
+    each(UNFLUSHED, |&&left| {
+        let env = Env::new(BackendKind::Git);
+        let wc = env.wc_path("w");
+        let runs: &[(&str, &[&str])] = &[("nodes.renamed", &["records", "1"]), ("nodes.ordered", &["records", "2"])];
+        crash_children(&env, &wc, left, runs);
+        let what = format!("{left:?}");
+        assert_eq!(records_state(env.reopen()), published, "{what}");
+        assert_consistent(&env.reopen(), &what);
+    });
+}
+
 #[test]
 fn a_crash_between_sweep_steps_keeps_every_named_node() {
     each(CUTS, |cut| sweep_crash(**cut));

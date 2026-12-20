@@ -3,8 +3,9 @@
 //!
 //! A write's new nodes stay in memory until it publishes; the publisher places those its records reach under one
 //! protocol: each is written to a private file and flushed, one `order` puts all of them ahead of what comes next,
-//! then each is renamed into its shard and every shard it is named in or found in is flushed. A node found under its
-//! name already is read back and its hash checked first: a power cut can keep a name and lose its content, and one
+//! then each is renamed into its shard, and every shard it is named in or found in is flushed, with `nodes/` itself,
+//! on every write, since a writer cut before its flush leaves names only in memory. A node found under its name
+//! already is read back and its hash checked first: a power cut can keep a name and lose its content, and one
 //! that fails is replaced. So a name in `nodes/` always means whole content, and `HEAD` is renamed in only after.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -124,19 +125,18 @@ impl DiskNodes {
             durable::sync_file(&tmp)?;
             written.push((tmp, to));
         }
-        if written.is_empty() {
-            shards.iter().try_for_each(|shard| durable::sync_dir(shard))?;
-            self.discard_pending();
-            return Ok(0);
+        if !written.is_empty() {
+            durable::order(&self.dir)?;
+            kill_point("nodes.ordered");
+            for (tmp, to) in &written {
+                let shard = to.parent().expect("a shard");
+                std::fs::create_dir_all(shard).map_err(Error::io(shard.display()))?;
+                std::fs::rename(tmp, to).map_err(Error::io(to.display()))?;
+            }
+            kill_point("nodes.renamed");
         }
-        durable::order(&self.dir)?;
-        kill_point("nodes.ordered");
-        for (tmp, to) in &written {
-            let shard = to.parent().expect("a shard");
-            std::fs::create_dir_all(shard).map_err(Error::io(shard.display()))?;
-            std::fs::rename(tmp, to).map_err(Error::io(to.display()))?;
-        }
-        kill_point("nodes.renamed");
+        // Flushed even when every node was found under its name: a writer cut before its flush may have left a node,
+        // or the shard holding it, named only in memory.
         shards.iter().try_for_each(|shard| durable::sync_dir(shard))?;
         durable::sync_dir(&self.dir.join("nodes"))?;
         self.discard_pending();
