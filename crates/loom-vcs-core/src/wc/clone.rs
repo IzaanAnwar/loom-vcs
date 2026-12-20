@@ -148,7 +148,7 @@ pub enum Rung {
     Clonefile,
     /// Linux `ioctl(FICLONE)` into a new file: it shares every extent with the old one.
     Ficlone,
-    /// Every byte copied. On Linux the kernel's `copy_file_range` does it, which some file systems share extents for.
+    /// The data copied region by region, so a hole stays a hole.
     Copy,
 }
 
@@ -194,9 +194,11 @@ impl<'a> At<'a> {
     }
 }
 
-/// Makes `to` a copy of the regular file `from`, by the first rung of `ladder` the volume takes, and says which. A clone
-/// keeps the source's permission bits and a copy is given `mode`, so callers pass the source's. A link is never followed
-/// and nothing at `to` is ever replaced. A rung the volume refuses, or any failure, leaves nothing this call made at `to`.
+/// Makes `to` a copy of the regular file `from`, by the first rung of `ladder` the volume takes, and says which. Every
+/// rung keeps the bytes, holes included, and the permission bits: a clone keeps the source's and a copy is given
+/// `mode`, so callers pass the source's. A clone also keeps extended attributes, ACLs and flags, which a copy does
+/// not, so nothing may rely on them. A link is never followed and nothing at `to` is ever replaced. A rung the volume
+/// refuses, or any failure, leaves nothing this call made at `to`.
 #[cfg(unix)]
 pub fn clone_file_at(from: At, to: At, mode: libc::mode_t, ladder: &[Rung]) -> std::io::Result<Rung> {
     let source = unix::open_regular(from)?;
@@ -286,7 +288,7 @@ mod unix {
         if rung == Rung::Ficlone {
             ficlone(source, target)?;
         } else {
-            io::copy(&mut &*source, &mut &*target)?;
+            copy_data(source, target)?;
         }
         // The creation mode passed through the umask.
         check(unsafe { libc::fchmod(target.as_raw_fd(), mode) })
@@ -308,6 +310,55 @@ mod unix {
         {
             unsafe { libc::unlinkat(to.dir, to.name.as_ptr(), 0) };
         }
+    }
+
+    /// Copies the data of `source` region by region at the same offsets, then sets the length, so a hole in the
+    /// source stays a hole in the copy. Where the volume cannot tell data from holes, the whole file is one region.
+    fn copy_data(source: &std::fs::File, target: &std::fs::File) -> io::Result<()> {
+        let len = source.metadata()?.len();
+        let mut at = 0;
+        while at < len {
+            let Some(data) = seek(source, at, libc::SEEK_DATA, at)? else { break };
+            let end = seek(source, data, libc::SEEK_HOLE, len)?.unwrap_or(len).min(len);
+            if end <= data {
+                break;
+            }
+            copy_range(source, target, data, end - data)?;
+            at = end;
+        }
+        target.set_len(len)
+    }
+
+    /// `lseek` to the next data or hole at or after `at`; `None` past the last data, and `otherwise` where the volume
+    /// cannot seek that way.
+    fn seek(file: &std::fs::File, at: u64, whence: libc::c_int, otherwise: u64) -> io::Result<Option<u64>> {
+        let offset = libc::off_t::try_from(at).map_err(io::Error::other)?;
+        let found = unsafe { libc::lseek(file.as_raw_fd(), offset, whence) };
+        if found >= 0 {
+            return Ok(Some(found as u64));
+        }
+        let e = io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::ENXIO) => Ok(None),
+            Some(libc::EINVAL) => Ok(Some(otherwise)),
+            _ => Err(e),
+        }
+    }
+
+    fn copy_range(source: &std::fs::File, target: &std::fs::File, mut at: u64, mut left: u64) -> io::Result<()> {
+        use std::os::unix::fs::FileExt as _;
+        let mut buffer = vec![0u8; left.min(1 << 20) as usize];
+        while left > 0 {
+            let want = left.min(buffer.len() as u64) as usize;
+            let read = source.read_at(&mut buffer[..want], at)?;
+            if read == 0 {
+                break;
+            }
+            target.write_all_at(&buffer[..read], at)?;
+            at += read as u64;
+            left -= read as u64;
+        }
+        Ok(())
     }
 
     fn open(at: At, flags: libc::c_int, mode: libc::mode_t) -> io::Result<std::fs::File> {
@@ -905,6 +956,25 @@ mod tests {
         });
         assert!(failed.is_err());
         assert!(!dir.path().join("own").exists(), "with nothing put there, the failed file is gone");
+    }
+
+    /// The copy rung copies data, not holes: a sparse file stays sparse, and reads back the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_keeps_a_sparse_file_sparse() {
+        use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::File::open(dir.path()).unwrap();
+        let sparse = std::fs::File::create(dir.path().join("sparse")).unwrap();
+        sparse.set_len(64 << 20).unwrap();
+        sparse.write_all_at(b"head", 0).unwrap();
+        sparse.write_all_at(b"tail", (64 << 20) - 4).unwrap();
+        drop(sparse);
+        clone_file_at(At::new(&root, c"sparse"), At::new(&root, c"copy"), 0o644, &[Rung::Copy]).unwrap();
+        let (from, to) = (dir.path().join("sparse"), dir.path().join("copy"));
+        assert_eq!(std::fs::read(&from).unwrap(), std::fs::read(&to).unwrap());
+        let allocated = std::fs::metadata(&to).unwrap().blocks() * 512;
+        assert!(allocated < 8 << 20, "{allocated} bytes allocated for 8 bytes of data");
     }
 
     #[cfg(unix)]
