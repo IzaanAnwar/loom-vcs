@@ -153,9 +153,11 @@ pub fn lines(intents: &[Offered]) -> String {
         .collect()
 }
 
-/// A word of an example as a shell reads it back, a `<placeholder>` left bare for the reader to fill.
+/// A word of an example as a shell reads it back. A word holding a `<placeholder>`, as `<rev>-`, is left bare for the
+/// reader to fill.
 fn shown(word: &str) -> String {
-    if word.starts_with('<') && word.ends_with('>') { word.to_owned() } else { quoted(word) }
+    let placeholder = word.find('<').is_some_and(|open| word[open..].contains('>'));
+    if placeholder { word.to_owned() } else { quoted(word) }
 }
 
 /// `help git <verb>` lists what that verb may mean here; `help git` alone says how loom-vcs differs from git, what git
@@ -282,6 +284,13 @@ mod tests {
         let gc = intents("gc");
         assert!(matches!(gc[0].example, Example::LoomVcs(&["gc"])) && gc[0].needs_owner);
         assert!(gc.iter().all(|intent| !intent.effect.contains("nothing is deleted")));
+    }
+
+    #[test]
+    fn a_word_holding_a_placeholder_stays_bare_for_a_person() {
+        let text = lines(&offered(intents("cherry-pick"), &[])) + &lines(&offered(intents("pull"), &[]));
+        assert!(text.contains("--base <rev>-") && text.contains("--at <branch>@origin"), "{text}");
+        assert!(lines(&offered(intents("pull"), &["-C".to_owned(), "a b".to_owned()])).contains("-C 'a b'"));
     }
 
     #[test]
