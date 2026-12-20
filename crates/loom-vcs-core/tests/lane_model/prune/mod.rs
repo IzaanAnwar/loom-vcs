@@ -5,7 +5,7 @@
 //! ignored file `i`, which a prune saves to a backup, and a declared cache entry `k`, which it removes unread. A file
 //! outside it can be swapped in, and an empty directory outside can be swapped with the root in the prune area. Each
 //! file is read in two chunks, and timestamps tick coarsely: many events share one tick. A process can take hold of
-//! the generation, which keeps it from a run that has not yet moved or read it.
+//! the generation, which keeps it from a run that has not yet moved or read it, or not yet begun its walk.
 //!
 //! One run goes at a time: that is the prune lock, which the backend's lock gives. Lane operations act at every step,
 //! even where the engine holds the copy lock and they would wait, so the properties hold without that lock; the
@@ -41,6 +41,7 @@ mod world;
 use std::collections::{BTreeMap, BTreeSet};
 
 use loom_vcs_core::lanes::decide::prune::{Captured, Left, State as Recorded};
+use loom_vcs_core::lanes::engine::PruneStep;
 use stateright::{Model, Property};
 
 use self::fs::{Bytes, Fs, Kind, Name, Obj};
@@ -253,7 +254,7 @@ pub enum Seen {
     /// An ignored file no write stamped since the build carried it in was backed up.
     CarriedBackedUp,
     CacheRemoved,
-    /// A run found the generation held before moving or reading it, and kept it.
+    /// A run found the generation held before moving or reading it, or before its walk, and kept it.
     HeldKept,
     Left(LeftKind),
     MovedBack,
@@ -563,6 +564,20 @@ impl Model for PruneModel {
 }
 
 impl PruneModel {
+    /// Takes the run's own steps from the path's last state until it stands between two of the engine's steps: a path
+    /// ends where a property first holds, which may be inside one, where a replay compares nothing.
+    pub fn run_to_a_step_boundary(&self, path: &mut Vec<(State, Option<Action>)>) {
+        loop {
+            let (last, _) = path.last().expect("a path has a first state");
+            if last.run.as_ref().is_none_or(|run| matches!(run.meet(), Meet::Between { .. })) {
+                return;
+            }
+            let next = self.next_state(last, Action::Step).expect("a run can always take its next step");
+            path.last_mut().expect("the last state").1 = Some(Action::Step);
+            path.push((next, None));
+        }
+    }
+
     /// The cases each scenario must reach, so its properties are not met by never reaching them.
     fn witnesses(&self) -> Vec<Property<Self>> {
         use LeftKind as L;
@@ -608,12 +623,15 @@ impl PruneModel {
 /// counterpart, and neither makes a mount or a second name. Real directories also swap a file outside with one in the
 /// generation between the walk's check of that file and its unlink, and an empty directory with the root between the
 /// root's check and its removal; the memory backend names files by path alone, so it swaps none. A rename there moves
-/// the moved file's ctime, which the model's swap keeps, so only a file that is unlinked right after is swapped.
+/// the moved file's ctime, which the model's swap keeps, so only a file that is unlinked right after is swapped. Real
+/// directories find the generation in the copy's area at each of the engine's steps, where the model's run keeps the
+/// root it located, so a move out of the area is replayed there only before a run locates the generation.
 fn replayable(s: &State, event: Action, meet: Meet, backend: Backend) -> bool {
     let on_disk = backend == Backend::Directory;
     match meet {
         Meet::Between { copy_locked } => match event {
             Action::LaneCapture => !copy_locked,
+            Action::MoveOut if on_disk => s.run.as_ref().is_none_or(|run| run.engine_step() == PruneStep::Look),
             Action::Swap(Spot::Slot) => s.fs.at(SLOTS, SLOT) == Some(ROOT),
             Action::Swap(_) | Action::Mount | Action::HardLink => false,
             _ => true,

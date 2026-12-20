@@ -229,14 +229,17 @@ fn prune_until(scenario: PruneScenario, weakening: PruneWeakening, property: &'s
     })
 }
 
-/// As `path_to`: one thread, so the path is the same on every run.
+/// As `path_to`: one thread, so the path is the same on every run. It ends where the engine's step ends, so the
+/// replay compares its last state.
 fn prune_path_to(model: PruneModel, property: &'static str) -> Vec<(prune::State, Option<prune::Action>)> {
     let found = measured(&format!("{model:?} until {property:?}"), || {
         let until = HasDiscoveries::AnyOf(BTreeSet::from([property]));
         model.checker().finish_when(until).spawn_bfs().join()
     });
-    let path = found.discovery(property).unwrap_or_else(|| panic!("{property:?} not reached in {model:?}"));
-    path.into_vec()
+    let mut path =
+        found.discovery(property).unwrap_or_else(|| panic!("{property:?} not reached in {model:?}")).into_vec();
+    model.run_to_a_step_boundary(&mut path);
+    path
 }
 
 #[test]
