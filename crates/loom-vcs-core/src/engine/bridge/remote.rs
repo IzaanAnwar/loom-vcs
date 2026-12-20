@@ -342,8 +342,8 @@ impl Repo {
                 theirs.push(id.clone());
             }
         }
-        store.keep_imported(&theirs)?;
         let writer = self.write(provenance)?;
+        store.keep_imported(&theirs)?;
         let mut tx = writer.head.start_transaction();
         for id in &theirs {
             let commit = writer.head.store().get_commit(id).ctx("reading a fetched commit")?;
