@@ -75,17 +75,19 @@ impl Tracked {
 
     /// Whether `path` is tracked, or is at, under or over a tracked path.
     pub fn clashes(&self, path: &str) -> bool {
-        if self.files.contains_key(path) || self.dirs.contains(path) {
-            return true;
-        }
+        self.dirs.contains(path) || self.covers(path)
+    }
+
+    /// Whether a file of the tree is at `path` or at one of its parents, so no directory can stay there.
+    pub fn covers(&self, path: &str) -> bool {
         let mut at = path;
-        while let Some((parent, _)) = at.rsplit_once('/') {
-            if self.files.contains_key(parent) {
+        loop {
+            if self.files.contains_key(at) {
                 return true;
             }
+            let Some((parent, _)) = at.rsplit_once('/') else { return false };
             at = parent;
         }
-        false
     }
 }
 

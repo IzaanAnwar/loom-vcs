@@ -1,19 +1,25 @@
-//! Building a generation privately in its slot. The number is logged before the slot exists and the identity after;
-//! the target tree is written, the previous generation's untracked and ignored files carried, and the build made
+//! Building a generation privately in its slot. The number is logged before the slot exists and the identity after.
+//! The previous generation is cloned into the slot, a directory per call where the volume clones directories; where it
+//! cannot, its untracked files go down the file ladder one by one. Then every cloned entry is checked against what the
+//! previous generation holds now, and only the tracked files the target changes, or that cannot be vouched for, are
+//! written. The build is made
 //! durable before it is returned, with one barrier on the volume. Nothing here is ever at the copy's name.
 //!
-//! The build also writes the generation's stat record: loom wrote every tracked file from known content, and nothing
-//! else writes the slot before the exchange, so a record stamped after the last write vouches for the target tree
-//! without reading it back. Carried files are not in it: the first save reads them.
+//! A cloned tracked file is kept only while the previous generation's stat record still holds for its source, so its
+//! bytes are the recorded ones. A cloned untracked or ignored file is kept only while its source's stamps are older
+//! than the volume's stamp taken before the clone: one written meanwhile stays where it was, and that generation's
+//! captures save it. The build writes the generation's stat record from what it wrote and what it kept, stamped after
+//! the last write, so the first save reads none of it back. Carried untracked files are not in it: that save reads
+//! them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString};
 
 use super::binding::Entry;
 use super::identity::Identity;
 use super::stats::{Record, Seen};
-use super::sys::{self, Dir, Kind, Stat};
-use super::walk::{Class, Listed, Rules, Tracked, walk};
+use super::sys::{self, Dir, Kind, Stat, Time};
+use super::walk::{Class, Rules, Tracked, walk};
 use super::{Copy, DiskBackend, area, points};
 use crate::lanes::history::{File, FileKind, Trees};
 use crate::lanes::ids::{GenId, TreeId};
@@ -35,25 +41,36 @@ impl DiskBackend {
     ) -> Result<Option<Binding>> {
         let copy = self.copy(place)?;
         let Some((root, identity)) = make_slot(&copy, generation)? else { return Ok(None) };
-        let empty = trees.empty_tree()?;
+        let records = copy.area.records();
         let mut writer = Writer::new(&root);
+        let mut kept = HashSet::new();
+        if let Some(from) = from
+            && let Some((from_copy, from_root)) = self.open_generation(&from.binding)?
+        {
+            let before = records.start(generation, &self.settings.stamp)?;
+            let last = from_copy.area.records().of(from.id, &from.seen, before)?;
+            let seen = Tracked::of(trees, &from.seen)?;
+            let rules = Rules { ignores: self.settings.ignores.clone(), caches: &self.settings.caches, tracked: &seen };
+            replicate(&from_root, &mut writer, &rules)?;
+            let unchanged = match &last {
+                Some(_) => unchanged(trees, &from.seen, target, &seen)?,
+                None => HashSet::new(),
+            };
+            let sources = Sources { last: last.as_ref(), before, unchanged, target: Tracked::of(trees, target)? };
+            kept = sift(&from_root, &mut writer, &rules, &sources)?;
+        }
+        let empty = trees.empty_tree()?;
         for (path, file) in trees.diff(&empty, target)? {
-            if let Some(file) = file {
+            if let Some(file) = file
+                && !kept.contains(&path)
+            {
                 points::at(points::BUILD_FILE);
                 writer.write(&path, &file)?;
             }
         }
-        if let Some(from) = from
-            && let Some((_, from_root)) = self.open_generation(&from.binding)?
-        {
-            let tracked = Tracked::of(trees, target)?;
-            let seen = Tracked::of(trees, &from.seen)?;
-            carry(&from_root, &mut writer, &seen, &tracked, &self.settings)?;
-        }
         let written = std::mem::take(&mut writer.written);
         drop(writer);
         points::at(points::BUILD_WRITTEN);
-        let records = copy.area.records();
         let taken = records.start(generation, &self.settings.stamp)?;
         // A record that cannot be written costs the first save a full read, never the build its result.
         let _ = records.keep(generation, &Record { tree: target.clone(), taken, files: written });
@@ -83,65 +100,143 @@ fn make_slot(copy: &Copy, generation: GenId) -> Result<Option<(Dir, Identity)>> 
     Ok(Some((root, identity)))
 }
 
-/// Carries the untracked and ignored entries of the previous generation that the new tree does not track, or lie over
-/// or under. These are a person's or an agent's files, so each is carried on its own, with its stat checked before
-/// and after the copy: one that moved in between stays where it was, and that generation's captures save it. A
-/// declared cache is carried whole where the volume clones, and left for its tool to rebuild where it does not; the
-/// walk does not enter it. A cache directory that holds tracked files is entered, and what it holds beside them is
-/// carried the same way.
-fn carry(from: &Dir, writer: &mut Writer, seen: &Tracked, target: &Tracked, settings: &super::Settings) -> Result<()> {
-    let rules = Rules { ignores: settings.ignores.clone(), caches: &settings.caches, tracked: seen };
-    let listing = walk(from, &rules, &mut |_, _, _| Ok(()))?;
+/// Clones the previous generation into the empty slot: each top-level entry in one call where the volume clones
+/// directories. Elsewhere its untracked and ignored files go down the file ladder one by one, and a declared cache the
+/// volume cannot clone is left for its tool to rebuild.
+fn replicate(from: &Dir, writer: &mut Writer, rules: &Rules) -> Result<()> {
+    let names = from.names().map_err(Error::io("list the previous generation"))?;
+    let mut whole = HashSet::new();
+    for name in names {
+        match from.clone_dir_to(&name, writer.root, &name) {
+            Ok(()) => {}
+            Err(e) if refused(&e) || sys::is_missing(&e) => continue,
+            Err(e) => return Err(Error::io(format!("clone {name:?}"))(e)),
+        }
+        whole.insert(String::from_utf8_lossy(name.to_bytes()).into_owned());
+    }
+    let listing = walk(from, rules, &mut |_, _, _| Ok(()))?;
     for listed in &listing.entries {
-        let carried = matches!(listed.class, Class::Untracked | Class::Ignored | Class::Cache);
-        if !carried || target.clashes(&listed.path) {
+        // Where the volume cannot clone a directory, a tracked file is written from the store: one write, where a copy
+        // down the file ladder reads it and writes it.
+        if whole.contains(listed.path.split('/').next().unwrap_or_default())
+            || (listed.class == Class::Tracked && listed.stat.kind != Kind::Dir)
+        {
             continue;
         }
-        match (listed.stat.kind, listed.class == Class::Cache) {
-            (Kind::Dir, true) => carry_cache(from, writer, listed)?,
-            (Kind::Dir, false) => writer.make_dirs(&listed.path)?,
-            (Kind::File | Kind::Symlink, _) => carry_file(from, writer, listed)?,
-            (Kind::Special, _) => {}
+        let io = |e| Error::io(&listed.path)(e);
+        if listed.stat.kind == Kind::Dir && listed.class != Class::Cache {
+            writer.make_dirs(&listed.path)?;
+            continue;
+        }
+        let Some((from_dir, name)) = from.parent_of(&listed.path).map_err(io)? else { continue };
+        let (to_dir, to_name) = writer.parent(&listed.path)?;
+        let made = match listed.stat.kind {
+            Kind::Dir => from_dir.clone_dir_to(&name, to_dir, &to_name),
+            Kind::File | Kind::Symlink => copy_entry(&from_dir, &name, to_dir, &to_name, &listed.stat),
+            Kind::Special => Ok(()),
+        };
+        match made {
+            Err(e) if !refused(&e) && !sys::is_missing(&e) => return Err(io(e)),
+            _ => {}
         }
     }
     Ok(())
 }
 
-fn carry_file(from: &Dir, writer: &mut Writer, listed: &Listed) -> Result<()> {
-    let io = |e| Error::io(&listed.path)(e);
-    let Some((from_dir, name)) = from.parent_of(&listed.path).map_err(io)? else { return Ok(()) };
-    if !same(from_dir.stat_at(&name).map_err(io)?, &listed.stat) {
-        return Ok(());
-    }
-    let (to_dir, to_name) = writer.parent(&listed.path)?;
-    copy_entry(&from_dir, &name, to_dir, &to_name, &listed.stat).map_err(io)?;
-    if !same(from_dir.stat_at(&name).map_err(io)?, &listed.stat) {
-        return to_dir.unlink_at(&to_name).map_err(io);
-    }
-    if listed.stat.kind == Kind::File {
-        to_dir.open_file_at(&to_name).and_then(|file| sys::flush_file(&file)).map_err(io)?;
-    }
-    Ok(())
+/// The tracked files of `seen` that `target` keeps as they are.
+fn unchanged(trees: &dyn Trees, seen: &TreeId, target: &TreeId, tracked: &Tracked) -> Result<HashSet<String>> {
+    let changed: HashSet<String> = trees.diff(seen, target)?.into_iter().map(|(path, _)| path).collect();
+    Ok(tracked.files.keys().filter(|path| !changed.contains(*path)).cloned().collect())
 }
 
-/// Clones a declared cache directory whole. Where the volume cannot clone, the cache is left for its tool.
-fn carry_cache(from: &Dir, writer: &mut Writer, listed: &Listed) -> Result<()> {
-    let io = |e| Error::io(&listed.path)(e);
-    let Some((from_dir, name)) = from.parent_of(&listed.path).map_err(io)? else { return Ok(()) };
-    let (to_dir, to_name) = writer.parent(&listed.path)?;
-    match from_dir.clone_dir_to(&name, to_dir, &to_name) {
-        Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error().is_some_and(|n| [libc::ENOTSUP, libc::EXDEV, libc::EOPNOTSUPP].contains(&n)) => {
-            Ok(())
+/// What a cloned entry is checked against.
+struct Sources<'a> {
+    /// The previous generation's stat record, when it holds the tree that generation was last seen with.
+    last: Option<&'a Record>,
+    /// The volume's stamp taken before the clone.
+    before: Time,
+    /// The tracked files the target keeps as they are.
+    unchanged: HashSet<String>,
+    target: Tracked,
+}
+
+/// Checks every cloned entry against its source in the previous generation, as it is now, and removes each one that
+/// cannot be kept: a tracked file the target changes or the record cannot vouch for, an untracked file written since
+/// the clone began, and anything in the way of the target. Returns the tracked files kept, each recorded as cloned.
+fn sift(from: &Dir, writer: &mut Writer, rules: &Rules, sources: &Sources) -> Result<HashSet<String>> {
+    let mut source = Mirror { root: from, open: HashMap::new() };
+    let (mut kept, mut gone) = (HashSet::new(), vec![]);
+    let listing = walk(writer.root, rules, &mut |_, _, _| Ok(()))?;
+    for listed in listing.entries {
+        let now = source.stat(&listed.path).map_err(Error::io(format!("stat {}", listed.path)))?;
+        let as_cloned = now.is_some_and(|now| {
+            (now.kind, now.size, now.mtime) == (listed.stat.kind, listed.stat.size, listed.stat.mtime)
+        });
+        let keep = match (listed.stat.kind, listed.class) {
+            (Kind::Dir, _) => !sources.target.covers(&listed.path),
+            (Kind::Special, _) => false,
+            (_, Class::Tracked) => {
+                as_cloned
+                    && sources.unchanged.contains(&listed.path)
+                    && sources.last.zip(now).is_some_and(|(last, now)| last.holds(&listed.path, &now))
+            }
+            _ => {
+                as_cloned
+                    && !sources.target.clashes(&listed.path)
+                    && now.is_some_and(|now| now.mtime.max(now.ctime) < sources.before)
+            }
+        };
+        if !keep {
+            gone.push(listed.path);
+        } else if listed.class == Class::Tracked && listed.stat.kind != Kind::Dir {
+            writer.written.insert(listed.path.clone(), Seen::of(&listed.stat));
+            kept.insert(listed.path);
         }
-        Err(e) => Err(io(e)),
+    }
+    let mut removed: Vec<&str> = vec![];
+    for path in &gone {
+        if removed.iter().any(|dir| path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))) {
+            continue;
+        }
+        writer.remove(path)?;
+        removed.push(path);
+    }
+    Ok(kept)
+}
+
+/// The previous generation's directories, each opened once, for looking up a cloned entry's source.
+struct Mirror<'a> {
+    root: &'a Dir,
+    open: HashMap<String, Option<Dir>>,
+}
+
+impl Mirror<'_> {
+    fn stat(&mut self, path: &str) -> std::io::Result<Option<Stat>> {
+        let Some((parent, name)) = path.rsplit_once('/') else {
+            return self.root.stat_at(&cname(path)?);
+        };
+        if !self.open.contains_key(parent) {
+            let dir = match self.root.parent_of(&format!("{parent}/.")) {
+                Ok(found) => found.map(|(dir, _)| dir),
+                Err(e) if sys::is_missing(&e) => None,
+                Err(e) => return Err(e),
+            };
+            self.open.insert(parent.to_string(), dir);
+        }
+        match &self.open[parent] {
+            Some(dir) => dir.stat_at(&cname(name)?),
+            None => Ok(None),
+        }
     }
 }
 
-fn same(now: Option<Stat>, listed: &Stat) -> bool {
-    now.is_some_and(|now| {
-        (now.ino, now.size, now.mtime, now.ctime) == (listed.ino, listed.size, listed.mtime, listed.ctime)
-    })
+fn cname(name: &str) -> std::io::Result<CString> {
+    sys::cstring(name.as_bytes()).map_err(|e| std::io::Error::other(e.to_string()))
+}
+
+/// The errors of a volume that cannot clone what was asked, as opposed to an entry that cannot be cloned.
+fn refused(e: &std::io::Error) -> bool {
+    e.raw_os_error().is_some_and(|n| [libc::ENOTSUP, libc::EXDEV, libc::EOPNOTSUPP].contains(&n))
 }
 
 /// Clones an entry down the file ladder, keeping its mode and time so a tool sees the same file it made.
@@ -200,8 +295,8 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Makes `dir` and its parents. A build only ever writes into directories it made, so anything else in the way
-    /// is refused.
+    /// Makes `dir` and its parents, or opens them where the clone holds them. The sift removed anything else in the
+    /// way, so whatever is there now is refused.
     fn make_dirs(&mut self, dir: &str) -> Result<()> {
         if self.open.contains_key(dir) {
             return Ok(());
@@ -219,5 +314,30 @@ impl<'a> Writer<'a> {
         let opened = parent.open_at(&name).map_err(io)?;
         self.open.insert(dir.to_string(), opened);
         Ok(())
+    }
+
+    /// Removes the entry at `path` in the slot, and all it holds.
+    fn remove(&mut self, path: &str) -> Result<()> {
+        let io = |e| Error::io(format!("remove {path} from a build"))(e);
+        let Some((dir, name)) = self.root.parent_of(path).map_err(io)? else { return Ok(()) };
+        remove_entry(&dir, &name).map_err(io)?;
+        let under = format!("{path}/");
+        self.open.retain(|open, _| open != path && !open.starts_with(&under));
+        Ok(())
+    }
+}
+
+/// Removes `name` and, for a directory, everything under it. Only ever called inside a build's own slot.
+fn remove_entry(dir: &Dir, name: &CStr) -> std::io::Result<()> {
+    match dir.stat_at(name)? {
+        None => Ok(()),
+        Some(stat) if stat.kind == Kind::Dir => {
+            let inner = dir.open_at(name)?;
+            for child in inner.names()? {
+                remove_entry(&inner, &child)?;
+            }
+            dir.rmdir_at(name)
+        }
+        Some(_) => dir.unlink_at(name),
     }
 }

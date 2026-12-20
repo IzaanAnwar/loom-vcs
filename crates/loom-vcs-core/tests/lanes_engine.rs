@@ -449,6 +449,66 @@ fn a_prune_area_that_is_not_loom_s_own_keeps_every_generation() {
     assert_eq!(prune_once(&mut store), Disposition::Freed);
 }
 
+/// A build clones the live generation, so a tracked file edited after the save, before the build, is in the clone:
+/// the build writes the target's version over it, and the edit reaches the change from the generation it was made
+/// in. A file the target keeps and nobody touched stays a clone.
+#[cfg(unix)]
+#[test]
+fn a_tracked_file_edited_after_the_save_is_built_from_the_target_not_cloned() {
+    let mut store = Store::<on_disk::Directory>::with(&[("a.txt", "1"), ("b.txt", "kept"), ("c.txt", "still")]);
+    let copy = store.create("main");
+    let old = store.lane(copy).live.unwrap().binding;
+    store.edit_change("a.txt", "2");
+    let outside = store.outside.clone();
+    let mut lanes = store.lanes();
+    let mut run = lanes.start(copy, Op::Update).unwrap();
+    run_to(&mut run, Step::Build);
+    outside.write(&old, "b.txt", Some(b"edited")).unwrap();
+    run_to(&mut run, Step::Act);
+    let paused = run.pause();
+    let next = store.lane(copy).pending.unwrap().next.unwrap().binding;
+    assert_eq!(store.read_generation(&next, "b.txt").as_deref(), Some("kept"), "written from the target");
+    assert_eq!(store.read_generation(&next, "a.txt").as_deref(), Some("2"));
+    assert_eq!(store.read_generation(&next, "c.txt").as_deref(), Some("still"));
+
+    store.lanes().resume(paused).finish().unwrap();
+    assert_eq!(store.change_file("b.txt").as_deref(), Some("edited"), "saved from the old generation");
+    store.lanes().update(copy).unwrap();
+    assert_eq!(store.read(copy, "b.txt").as_deref(), Some("edited"));
+}
+
+/// An untracked file whose stamps are not older than the volume's stamp taken before the clone may have been cloned
+/// mid-write, so the build leaves it out; it reaches the change from the generation it was written in.
+#[cfg(unix)]
+#[test]
+fn an_untracked_file_written_while_the_build_clones_is_left_where_it_was_written() {
+    use std::sync::{Arc, Mutex};
+
+    use loom_vcs_core::wc::disk::Time;
+    let mut store = Store::<on_disk::Directory>::with(&[("a.txt", "1")]);
+    let clock = Arc::new(Mutex::new(Time { sec: 4_102_444_800, nsec: 0 }));
+    let stamps = clock.clone();
+    store.backend.settings_mut().stamp = Arc::new(move |_| Ok(*stamps.lock().unwrap()));
+    let copy = store.create("main");
+    let old = store.lane(copy).live.unwrap().binding;
+    store.move_change(&[("a.txt", "2")]);
+
+    let outside = store.outside.clone();
+    let mut lanes = store.lanes();
+    let mut run = lanes.start(copy, Op::Update).unwrap();
+    run_to(&mut run, Step::Build);
+    outside.write(&old, "busy.txt", Some(b"mid-write")).unwrap();
+    *clock.lock().unwrap() = Time::default();
+    run_to(&mut run, Step::Act);
+    let paused = run.pause();
+    let next = store.lane(copy).pending.unwrap().next.unwrap().binding;
+    assert_eq!(store.read_generation(&next, "busy.txt"), None, "not older than the volume's stamp: left out");
+    assert_eq!(store.read_generation(&next, "a.txt").as_deref(), Some("2"));
+    assert_eq!(store.read_generation(&old, "busy.txt").as_deref(), Some("mid-write"));
+    store.lanes().resume(paused).finish().unwrap();
+    assert_eq!(store.change_file("busy.txt").as_deref(), Some("mid-write"));
+}
+
 /// On the volume's own clock a save reads at most every file, and what was written reaches the change.
 #[cfg(all(unix, feature = "test-fault"))]
 #[test]
