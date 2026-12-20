@@ -220,6 +220,24 @@ fn a_next_step_only_the_owner_can_take_fails_the_suite() {
     common::check_next(&["loom-vcs", "abandon", "kztm", "--force"].map(str::to_owned));
 }
 
+#[test]
+#[should_panic(expected = "first slice")]
+fn an_intent_example_outside_the_first_slice_fails_the_suite() {
+    common::check_intent(&serde_json::json!({"command": "save", "example": ["loom-vcs", "save"]}));
+}
+
+#[test]
+#[should_panic(expected = "not a command this build runs")]
+fn an_intent_example_naming_a_dropped_git_verb_fails_the_suite() {
+    common::check_intent(&serde_json::json!({"command": "publish", "example": ["loom-vcs", "push"]}));
+}
+
+#[test]
+#[should_panic(expected = "not-owner")]
+fn an_owner_only_example_not_marked_for_the_owner_fails_the_suite() {
+    common::check_intent(&serde_json::json!({"command": "undo", "example": ["loom-vcs", "undo", "--any-actor"]}));
+}
+
 /// Finds no store: every command that needs one fails before it runs.
 struct NoStore;
 

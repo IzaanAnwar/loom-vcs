@@ -1,0 +1,263 @@
+//! The git map: what loom-vcs answers for each git verb, and `help git`, which prints it.
+//!
+//! A git verb's kind comes from the registry. A verb loom-vcs registers too is shared, and runs as loom-vcs's own.
+//! Any other is dropped: it exits 2 `dropped-command` with `next: help git <verb>`, a read-only step that is right
+//! whatever the line meant, and the error lists what the verb may mean here, each with its command, an example and
+//! what it does. No argument is read: a git line carries an intent and the state of a copy that no single step can
+//! honour, so the map never guesses one, and the caller picks the meaning with its effect in front of it.
+
+mod table;
+
+use clap::{Arg, ArgMatches};
+use loom_vcs_core::rule::{Failure, Next, Rule};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+
+use self::table::{ABOUT, Example, GENERAL, GIT_VERBS, GitVerb, Intent};
+use super::{Command, Context, Outcome};
+use crate::cli::quoted;
+
+pub const COMMANDS: &[Command] = &[Command::new(
+    &["help", "git"],
+    "Show what each git command may mean here, and what to run",
+    |command| command.arg(Arg::new("verb").value_name("VERB").help("Show only this git verb")),
+    help_git,
+)];
+
+/// What a git verb is in this build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// loom-vcs registers it too, and runs it as its own.
+    Shared,
+    /// loom-vcs does not have it.
+    Dropped,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Shared => "shared",
+            Kind::Dropped => "dropped",
+        }
+    }
+}
+
+/// A git verb's kind in this build, or `None` for a word that is not a git verb. A verb moves from dropped to shared
+/// when its command is registered, with no list to edit.
+pub fn kind(commands: &[&Command], verb: &str) -> Option<Kind> {
+    row(verb).map(|_| if registered(commands, verb) { Kind::Shared } else { Kind::Dropped })
+}
+
+fn row(verb: &str) -> Option<&'static GitVerb> {
+    GIT_VERBS.iter().find(|row| row.verb == verb)
+}
+
+fn registered(commands: &[&Command], word: &str) -> bool {
+    commands.iter().any(|command| command.path.first() == Some(&word))
+}
+
+/// One meaning as a reply offers it. `example` is a whole command line: a `loom-vcs` line, or a shell line when
+/// `kind` is `shell`; `null` when no command does it yet, and `available` says when one comes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Offered {
+    pub intent: &'static str,
+    pub command: &'static str,
+    pub example: Option<Vec<String>>,
+    pub effect: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub needs_owner: bool,
+}
+
+impl Intent {
+    fn offered(&self) -> Offered {
+        let (example, available, kind) = match self.example {
+            Example::LoomVcs(line) => (Some(argv(&["loom-vcs"], line)), None, None),
+            Example::Shell(line) => (Some(argv(&[], line)), None, Some("shell")),
+            Example::Later(when) => (None, Some(when), None),
+        };
+        Offered {
+            intent: self.intent,
+            command: self.command,
+            example,
+            effect: self.effect,
+            available,
+            kind,
+            needs_owner: self.needs_owner,
+        }
+    }
+}
+
+fn argv(head: &[&str], line: &[&str]) -> Vec<String> {
+    head.iter().chain(line).map(|word| (*word).to_owned()).collect()
+}
+
+fn offered(intents: &[Intent]) -> Vec<Offered> {
+    intents.iter().map(Intent::offered).collect()
+}
+
+/// A dropped git verb's refusal, with what the verb may mean.
+pub struct Dropped {
+    pub failure: Failure,
+    pub intents: Vec<Offered>,
+}
+
+/// The refusal for a dropped git verb, if `words` start with one. `words` are the command line after the global flags.
+pub fn dropped(commands: &[&Command], words: &[String]) -> Option<Dropped> {
+    let verb = words.first()?;
+    if kind(commands, verb)? != Kind::Dropped {
+        return None;
+    }
+    let message = format!("loom-vcs has no `git {verb}`; pick what you meant from these");
+    let failure = Failure::new(Rule::DroppedCommand, message).with_next(Next::loom_vcs(&["help", "git", verb]));
+    Some(Dropped { failure, intents: offered(row(verb)?.intents) })
+}
+
+/// A line that did not parse. A first word that is neither a command nor a git verb may be a git habit the map does not
+/// list, so the message names `help git` after clap's own suggestion.
+pub fn unparsed(commands: &[&Command], words: &[String], failure: Failure) -> Failure {
+    match words.first() {
+        Some(word) if !word.starts_with('-') && !registered(commands, word) && kind(commands, word).is_none() => {
+            Failure { message: format!("{}; for a git command, see loom-vcs help git", failure.message), ..failure }
+        }
+        _ => failure,
+    }
+}
+
+/// The meanings as a person reads them: each with its example, then what it does.
+pub fn lines(intents: &[Offered]) -> String {
+    intents
+        .iter()
+        .map(|offered| {
+            let example = match (&offered.example, offered.available) {
+                (Some(line), _) => line.iter().map(|word| shown(word)).collect::<Vec<_>>().join(" "),
+                (None, Some(when)) => format!("{}, in {when}", offered.command),
+                (None, None) => offered.command.to_owned(),
+            };
+            let shell = if offered.kind.is_some() { " (in the shell)" } else { "" };
+            let owner = if offered.needs_owner { " (only the owner)" } else { "" };
+            format!("  {}: {example}{shell}{owner}\n      {}\n", offered.intent, offered.effect)
+        })
+        .collect()
+}
+
+/// A word of an example as a shell reads it back, a `<placeholder>` left bare for the reader to fill.
+fn shown(word: &str) -> String {
+    if word.starts_with('<') && word.ends_with('>') { word.to_owned() } else { quoted(word) }
+}
+
+/// `help git <verb>` lists what that verb may mean here; `help git` alone says how loom-vcs differs from git, what git
+/// users most often mean, and which verbs the map knows.
+fn help_git(_: &Context, args: &ArgMatches) -> Result<Outcome, Failure> {
+    let commands = super::registry();
+    let mut data = Map::new();
+    let Some(verb) = args.get_one::<String>("verb") else {
+        let verbs: Vec<&str> = GIT_VERBS.iter().map(|row| row.verb).collect();
+        let kinds: Vec<Value> =
+            verbs.iter().map(|verb| json!({"verb": verb, "kind": kind(&commands, verb).map(Kind::name)})).collect();
+        let intents = offered(GENERAL);
+        let human = format!(
+            "{ABOUT}\n\nWhat git users most often mean:\n{}\nhelp git <verb> for one of: {}\n",
+            lines(&intents),
+            verbs.join(", ")
+        );
+        data.extend([
+            ("verb".to_owned(), Value::Null),
+            ("kind".to_owned(), Value::Null),
+            ("intents".to_owned(), to_value(&intents)),
+            ("verbs".to_owned(), Value::Array(kinds)),
+        ]);
+        return Ok(Outcome { data, human, ..Outcome::default() });
+    };
+    let Some(row) = row(verb) else {
+        let failure = Failure::new(Rule::Usage, format!("`git {verb}` is not in the map"));
+        return Err(failure.with_next(Next::loom_vcs(&["help", "git"])));
+    };
+    let kind = kind(&commands, verb).expect("a verb in the map");
+    let lead = match kind {
+        Kind::Shared => {
+            format!("loom-vcs has `{verb}` too, and runs it as its own. What git's `{verb}` may mean here:")
+        }
+        Kind::Dropped => format!("loom-vcs has no `git {verb}`. What it may mean here:"),
+    };
+    let intents = offered(row.intents);
+    let human = format!("{lead}\n{}", lines(&intents));
+    data.extend([
+        ("verb".to_owned(), Value::from(verb.as_str())),
+        ("kind".to_owned(), Value::from(kind.name())),
+        ("intents".to_owned(), to_value(&intents)),
+    ]);
+    Ok(Outcome { data, human, ..Outcome::default() })
+}
+
+fn to_value(intents: &[Offered]) -> Value {
+    serde_json::to_value(intents).expect("intents are plain data")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::{named, registry};
+
+    fn words(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_git_verb_loom_vcs_registers_is_shared_and_every_other_is_dropped() {
+        let commands = registry();
+        let shared: Vec<&str> =
+            GIT_VERBS.iter().map(|row| row.verb).filter(|verb| kind(&commands, verb) == Some(Kind::Shared)).collect();
+        assert_eq!(shared, ["status", "diff", "log", "show", "commit", "restore", "revert", "clone", "gc"]);
+        assert_eq!(kind(&commands, "publish"), None);
+        assert_eq!(kind(&commands, "pubish"), None);
+    }
+
+    #[test]
+    fn no_argument_changes_the_answer_to_a_dropped_verb() {
+        let commands = registry();
+        let lines: &[&[&str]] = &[
+            &[],
+            &["--dry-run"],
+            &["origin", "--delete", "x"],
+            &["-b", "fix"],
+            &["--", "-odd.rs"],
+            &["HEAD~1", "--", "a.rs"],
+            &["origin", "main"],
+        ];
+        for row in GIT_VERBS.iter().filter(|row| kind(&commands, row.verb) == Some(Kind::Dropped)) {
+            for args in lines {
+                let line: Vec<String> =
+                    std::iter::once(row.verb).chain(args.iter().copied()).map(str::to_owned).collect();
+                let refusal = dropped(&commands, &line).expect(row.verb);
+                assert_eq!(refusal.failure.next, [Next::loom_vcs(&["help", "git", row.verb])], "{line:?}");
+                assert_eq!(refusal.intents, offered(row.intents), "{line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn commands_loom_vcs_has_are_not_dropped() {
+        let commands = registry();
+        for line in ["commit -m done", "commit --amend", "commit -- --amend", "new", "status", "move @ --onto trunk"] {
+            assert!(dropped(&commands, &words(line)).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn an_intent_names_its_own_command_and_every_verb_has_one() {
+        let commands = registry();
+        for row in GIT_VERBS {
+            assert!(!row.intents.is_empty(), "{}", row.verb);
+            for intent in row.intents {
+                if let Example::LoomVcs(line) = intent.example {
+                    let named = named(&commands, line).map(Command::name);
+                    assert_eq!(named.as_deref(), Some(intent.command), "{}: {line:?}", row.verb);
+                }
+            }
+        }
+    }
+}

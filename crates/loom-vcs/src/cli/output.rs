@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::commands::Outcome;
+use crate::commands::git_map::{self, Offered};
 use crate::facts::Facts;
 
 /// A command's result, ready to print.
@@ -16,6 +17,8 @@ pub struct Reply {
     pub facts: Facts,
     /// The bug report, when the command hit a bug.
     pub report: Option<PathBuf>,
+    /// What a dropped git verb may mean.
+    pub intents: Vec<Offered>,
 }
 
 /// What the process writes and the code it exits with.
@@ -69,6 +72,7 @@ struct ErrorObject<'a> {
     next: Vec<Vec<String>>,
     options: Vec<OptionObject<'a>>,
     report: Option<String>,
+    intents: &'a [Offered],
 }
 
 fn argvs(next: &[Next]) -> Vec<Vec<String>> {
@@ -110,6 +114,7 @@ impl Reply {
             next: argvs(&failure.next),
             options: option_objects(&failure.options),
             report: self.report.as_deref().map(|path| path.display().to_string()),
+            intents: &self.intents,
         });
         let envelope = Envelope {
             v: VERSION,
@@ -142,6 +147,7 @@ impl Reply {
             }
             Err(failure) => {
                 let mut stderr = format!("loom-vcs: {} [{}]\n", failure.message, failure.rule.name());
+                stderr += &git_map::lines(&self.intents);
                 stderr += &next_lines(&failure.next);
                 stderr += &option_lines(&failure.options);
                 if let Some(report) = &self.report {
@@ -177,7 +183,7 @@ fn option_lines(options: &[Alternative]) -> String {
 }
 
 /// An argument as a POSIX shell reads it back: bare when it is plain, else single-quoted.
-fn quoted(arg: &str) -> String {
+pub(crate) fn quoted(arg: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "@%+=:,./_-".contains(c);
     if !arg.is_empty() && arg.chars().all(plain) { arg.to_owned() } else { format!("'{}'", arg.replace('\'', "'\\''")) }
 }

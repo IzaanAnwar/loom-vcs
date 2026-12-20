@@ -1,8 +1,9 @@
 //! The end-to-end harness: the real binary in a scratch home, with a fixed clock and a fake host on loopback.
 //!
 //! Every run through it is checked as a caller would rely on it: with `--json`, stdout is exactly one object that
-//! matches the envelope's schema and the command's own; and every `next` the binary prints, in either mode, names a
-//! command this build registers. A test that runs the binary only through here cannot print a dead `next`.
+//! matches the envelope's schema and the command's own; every `next` the binary prints, in either mode, names a
+//! command this build registers; and every example of a git verb's intents names a command of the first slice. A test
+//! that runs the binary only through here cannot print a dead `next` or example.
 
 #![allow(dead_code)]
 
@@ -120,8 +121,17 @@ pub fn schema_name(command: &LoomCommand) -> String {
     command.path.join(".")
 }
 
+/// A schema's validator. A command's schema may name the envelope's definitions, as `help git` names its intent.
+pub fn validator(name: &str) -> Result<jsonschema::Validator, String> {
+    let envelope = jsonschema::Resource::from_contents(schema("envelope")).map_err(|err| err.to_string())?;
+    jsonschema::options()
+        .with_resource("json-schema:///envelope.json", envelope)
+        .build(&schema(name))
+        .map_err(|err| err.to_string())
+}
+
 fn validate(schema_name: &str, value: &Value, stdout: &str) {
-    let validator = jsonschema::validator_for(&schema(schema_name)).expect("a valid schema");
+    let validator = validator(schema_name).expect("a valid schema");
     let errors: Vec<String> =
         validator.iter_errors(value).map(|err| format!("{err} at {}", err.instance_path)).collect();
     assert!(errors.is_empty(), "{schema_name}.json rejects {stdout}: {errors:#?}");
@@ -143,7 +153,61 @@ pub fn check_envelope(stdout: &str) -> Value {
             check_next(&serde_json::from_value::<Vec<String>>(argv.clone()).expect("an argument vector"));
         }
     }
+    for intents in [&json["error"]["intents"], &json["data"]["intents"]] {
+        intents.as_array().into_iter().flatten().for_each(check_intent);
+    }
     json
+}
+
+/// The commands of the first slice, as the design lists them: an intent's example names only these.
+pub const SLICE_1: &[&str] = &[
+    "clone",
+    "status",
+    "diff",
+    "log",
+    "show",
+    "describe",
+    "commit",
+    "new",
+    "update",
+    "restore",
+    "abandon",
+    "move",
+    "revert",
+    "resolve",
+    "backup list",
+    "backup apply",
+    "sync",
+    "publish",
+    "undo",
+    "op log",
+    "copy new",
+    "copy list",
+    "copy show",
+    "copy close",
+    "seed refresh",
+    "hook session-start",
+    "hook pre-tool",
+    "hook post-tool",
+    "hook session-end",
+    "hook stop",
+    "hook install",
+    "shell-init",
+    "help git",
+];
+
+/// An intent's `loom-vcs` example runs in this build as the intent's command, which is one of the first slice; one
+/// marked for the owner is refused only for that. A shell example is shown, never run, so it is not checked.
+pub fn check_intent(intent: &Value) {
+    let command = intent["command"].as_str().expect("a command");
+    let Some(example) = intent["example"].as_array().filter(|_| intent["kind"].is_null()) else { return };
+    let argv: Vec<String> = example.iter().map(|word| word.as_str().expect("a word").to_owned()).collect();
+    assert!(SLICE_1.contains(&command), "an example names a command of the first slice: {intent}");
+    match loom_vcs::cli::runnable(&commands::registry(), &argv[1..]) {
+        Ok(ran) => assert_eq!(ran.name(), command, "{intent}"),
+        Err(why) if intent["needs_owner"] == true => assert!(why.starts_with("not-owner"), "{why}: {intent}"),
+        Err(why) => panic!("an example is not a command this build runs ({why}): {intent}"),
+    }
 }
 
 /// Stdout of `hook pre-tool`: the harness's decision, one object on one line, or nothing when it gives none, which

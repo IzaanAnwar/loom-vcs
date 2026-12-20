@@ -9,6 +9,7 @@ mod output;
 
 pub use self::globals::Globals;
 pub use self::output::Printed;
+pub(crate) use self::output::quoted;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -21,7 +22,8 @@ use loom_vcs_core::rule::{Failure, Next, Rule};
 use serde_json::Value;
 
 use self::output::Reply;
-use crate::commands::{Command, Context, Hook, Outcome, OwnerOnly, find, git_map, named};
+use crate::commands::git_map::{self, Offered};
+use crate::commands::{Command, Context, Hook, Outcome, OwnerOnly, find, named};
 use crate::facts::{self, Facts};
 
 /// What a run needs from the process around it.
@@ -86,7 +88,7 @@ fn respond(commands: &[&Command], words: &[String], ran: Ran, report: Option<Pat
         (Some(Hook::Event), Err(failure)) => Ok(hook_mode::warned(failure, report.as_deref())),
         (_, result) => result,
     };
-    Reply { result, facts: ran.facts, report }.print(json, quiet)
+    Reply { result, facts: ran.facts, report, intents: ran.intents }.print(json, quiet)
 }
 
 struct Ran {
@@ -96,6 +98,8 @@ struct Ran {
     globals: Option<Globals>,
     /// Set when the run was in a folder an update retired, or in a current directory that no longer exists.
     retired: Option<Retired>,
+    /// What a dropped git verb may mean.
+    intents: Vec<Offered>,
 }
 
 struct Retired {
@@ -105,13 +109,13 @@ struct Retired {
 
 impl Ran {
     fn unparsed(result: Result<Outcome, Failure>) -> Self {
-        Self { result, facts: Facts::default(), globals: None, retired: None }
+        Self { result, facts: Facts::default(), globals: None, retired: None, intents: Vec::new() }
     }
 }
 
 fn execute(commands: &[&Command], argv: &[String], words: &[String], env: &Env) -> Ran {
-    if let Some(failure) = git_map::dropped(commands, words) {
-        return Ran::unparsed(Err(failure));
+    if let Some(dropped) = git_map::dropped(commands, words) {
+        return Ran { intents: dropped.intents, ..Ran::unparsed(Err(dropped.failure)) };
     }
     let matches = match parse(commands, argv) {
         Ok(Parsed::Command(matches)) => matches,
@@ -125,13 +129,13 @@ fn execute(commands: &[&Command], argv: &[String], words: &[String], env: &Env) 
         Ok(ctx) => ctx,
         Err(failure) => {
             let retired = (failure.rule == Rule::CwdRetired).then_some(Retired { copy: None });
-            return Ran { result: Err(failure), facts: Facts::default(), globals: Some(globals), retired };
+            return Ran { globals: Some(globals), retired, ..Ran::unparsed(Err(failure)) };
         }
     };
     let retired =
         ctx.located.as_ref().filter(|l| l.retired.is_some()).map(|l| Retired { copy: Some(l.folder.clone()) });
     let result = retired_gate(command, &ctx).map_or_else(|| (command.run)(&ctx, args), Err);
-    Ran { result, facts: Facts::collect(&ctx), globals: Some(globals), retired }
+    Ran { result, facts: Facts::collect(&ctx), globals: Some(globals), retired, intents: Vec::new() }
 }
 
 /// The command a `loom-vcs` line names, if this build would run it: the line parses, names no dropped git verb, and
@@ -139,8 +143,8 @@ fn execute(commands: &[&Command], argv: &[String], words: &[String], env: &Env) 
 pub fn runnable<'a>(commands: &[&'a Command], argv: &[String]) -> Result<&'a Command, String> {
     let refused = |failure: Failure| format!("{}: {}", failure.rule.name(), failure.message);
     let (words, _) = globals::strip(argv);
-    if let Some(failure) = git_map::dropped(commands, &words) {
-        return Err(refused(failure));
+    if let Some(dropped) = git_map::dropped(commands, &words) {
+        return Err(refused(dropped.failure));
     }
     let command = match parse(commands, argv).map_err(refused)? {
         Parsed::Command(matches) => {

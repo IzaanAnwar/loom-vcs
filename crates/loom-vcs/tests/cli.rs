@@ -67,6 +67,17 @@ fn a_git_verb_is_shared_when_registered_dropped_when_not_and_any_other_word_is_u
 }
 
 #[test]
+fn a_dropped_verb_carries_what_it_may_mean_and_help_git_gives_the_same() {
+    let h = Harness::default();
+    let reply = h.json(h.home(), &["push", "--force"]);
+    let intents = &reply.json["error"]["intents"];
+    assert_eq!(intents[0]["command"], "publish", "{intents}");
+    assert_eq!(intents[0]["example"], serde_json::json!(["loom-vcs", "publish"]));
+    assert!(intents[0]["effect"].as_str().is_some_and(|effect| effect.contains("PR")), "{intents}");
+    assert_eq!(&h.json(h.home(), &["help", "git", "push"]).json["data"]["intents"], intents);
+}
+
+#[test]
 fn a_quoted_next_line_splits_as_a_shell_splits_it() {
     assert_eq!(common::shell_words("cd '/a b' x\\ y 'it'\\''s'"), ["cd", "/a b", "x y", "it's"]);
 }
@@ -95,6 +106,8 @@ fn help_git_lists_every_git_verb_or_one() {
         let verb = row["verb"].as_str().expect("verb");
         let expected = if common::named(&[verb]).is_some() { "shared" } else { "dropped" };
         assert_eq!(row["kind"], expected, "{verb}");
+        assert_eq!(h.json(h.home(), &["help", "git", verb]).json["data"]["kind"], expected, "{verb}");
+        h.human(h.home(), &["help", "git", verb]);
         if expected == "dropped" {
             let reply = h.json(h.home(), &[verb]);
             assert_eq!((reply.code, reply.rule()), (2, "dropped-command"), "{verb}");
@@ -106,7 +119,9 @@ fn help_git_lists_every_git_verb_or_one() {
     assert_eq!(verbs.len(), 33);
 
     let reply = h.json(h.home(), &["help", "git", "status"]);
-    assert_eq!(reply.json["data"]["verbs"], serde_json::json!([{"verb": "status", "kind": "shared"}]));
+    assert_eq!((&reply.json["data"]["verb"], &reply.json["data"]["kind"]), (&"status".into(), &"shared".into()));
+    let (_, stdout, _) = h.human(h.home(), &["help", "git"]);
+    assert!(stdout.contains("no index") && stdout.contains("loom-vcs publish"), "{stdout}");
     let reply = h.json(h.home(), &["help", "git", "publish"]);
     assert_eq!((reply.rule(), reply.next()), ("usage", vec![["loom-vcs", "help", "git"].map(str::to_owned).to_vec()]));
 }
@@ -167,7 +182,7 @@ fn every_command_has_a_schema_and_every_schema_a_command() {
     found.sort();
     assert_eq!(found, expected);
     for name in &found {
-        jsonschema::validator_for(&common::schema(name)).unwrap_or_else(|err| panic!("{name}: {err}"));
+        common::validator(name).unwrap_or_else(|err| panic!("{name}: {err}"));
     }
 }
 

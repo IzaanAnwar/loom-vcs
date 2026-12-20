@@ -318,7 +318,8 @@
         "needs_owner",
         "next",
         "options",
-        "report"
+        "report",
+        "intents"
       ],
       "additionalProperties": false,
       "properties": {
@@ -397,6 +398,13 @@
             "string",
             "null"
           ]
+        },
+        "intents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/intent"
+          },
+          "description": "What a dropped git verb may mean here; empty for any other error"
         }
       }
     },
@@ -492,6 +500,106 @@
             "rewritten-immutable"
           ]
         }
+      }
+    },
+    "intent": {
+      "type": "object",
+      "description": "One thing a git verb may mean here, with the command that does it",
+      "required": [
+        "intent",
+        "command",
+        "example",
+        "effect"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "intent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What the git user may have meant"
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The command that does it: loom-vcs's, or the shell's when kind is shell"
+        },
+        "example": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/argv"
+            }
+          ],
+          "description": "A whole command line with <placeholders>; null when no command does it yet"
+        },
+        "effect": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What it does, where that differs from git"
+        },
+        "available": {
+          "type": "string",
+          "minLength": 1,
+          "description": "When a command for it comes; present only when example is null"
+        },
+        "kind": {
+          "const": "shell",
+          "description": "Present for a shell answer, which is never a next step"
+        },
+        "needs_owner": {
+          "const": true,
+          "description": "Present when only the owner, at the machine, can run the example"
+        }
+      },
+      "if": {
+        "required": [
+          "available"
+        ]
+      },
+      "then": {
+        "properties": {
+          "example": {
+            "type": "null"
+          }
+        },
+        "not": {
+          "required": [
+            "kind"
+          ]
+        }
+      },
+      "else": {
+        "allOf": [
+          {
+            "properties": {
+              "example": {
+                "$ref": "#/$defs/argv"
+              }
+            }
+          },
+          {
+            "if": {
+              "not": {
+                "required": [
+                  "kind"
+                ]
+              }
+            },
+            "then": {
+              "properties": {
+                "example": {
+                  "prefixItems": [
+                    {
+                      "const": "loom-vcs"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
       }
     }
   }
