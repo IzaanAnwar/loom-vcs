@@ -293,13 +293,14 @@ fn a_file_a_backup_missed_is_left_and_nothing_is_lost() {
 }
 
 /// Examples the replay mode reaches on every backend.
-const PRUNE_EXAMPLES: [(PruneScenario, &str); 17] = {
+const PRUNE_EXAMPLES: [(PruneScenario, &str); 18] = {
     use PruneScenario::{Cut, Names, Unreadable, Writes};
     [
         (Names, "freed"),
         (Names, "moved back"),
         (Names, "stranded reported"),
         (Names, "missing"),
+        (Names, "generation stranded by a kill"),
         (Names, "plant saved"),
         (Names, "not empty left"),
         (Names, "unknown identity left"),
@@ -329,9 +330,22 @@ fn the_engine_follows<W: PruneWorld>(examples: &[(PruneScenario, &'static str)])
     }
 }
 
-/// The memory backend reaches the examples above only: it has no swap at a path, mount or granule (the swaps in the
-/// gap, swapped before open, other mount, racy), no hook inside the walk's removal (a write in the gap), and kills only
-/// between steps, never between a mistaken move and the move back (stranded by a kill).
+/// Examples only real directories reach: a swap or a write between the walk's check of a file and its unlink, a swap
+/// of the root between its check and its removal, a file written too recently to read, and a kill between a move into
+/// the prune area and the check of what it moved.
+const DISK_EXAMPLES: [(PruneScenario, &str); 5] = {
+    use PruneScenario::{Names, Writes};
+    [
+        (Names, "swap in the gap"),
+        (Names, "root swap in the gap"),
+        (Writes, "write in the gap"),
+        (Writes, "racy left"),
+        (Names, "stranded by a kill listed"),
+    ]
+};
+
+/// The memory backend has no swap at a path or granule, no hook inside the walk's removal and kills only between
+/// steps, so of the examples it reaches neither those above nor a mount's or a swap before a directory's open.
 #[test]
 fn the_engine_follows_the_prune_model_on_each_example() {
     the_engine_follows::<InMemory>(&PRUNE_EXAMPLES);
@@ -341,6 +355,7 @@ fn the_engine_follows_the_prune_model_on_each_example() {
 #[test]
 fn the_engine_on_real_directories_follows_the_prune_model_on_each_example() {
     the_engine_follows::<prune::replay::OnDisk>(&PRUNE_EXAMPLES);
+    the_engine_follows::<prune::replay::OnDisk>(&DISK_EXAMPLES);
 }
 
 /// A counterexample of a removed guard, from the replay mode, does not replay: the engine keeps the guard, so the two

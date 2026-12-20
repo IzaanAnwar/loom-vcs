@@ -267,6 +267,8 @@ pub enum Seen {
     CapturedMeanwhile,
     /// A run found removal already begun.
     Resumed,
+    /// A run found the generation in the prune area with nothing recorded since a run stopped after moving it there.
+    FoundMoved,
 }
 
 /// `Left` without its payloads, for witnesses.
@@ -454,9 +456,10 @@ impl PruneModel {
             Scenario::Cut => actions.extend([Action::Write(NAME_A), Action::Plant, Action::Swap(Spot::A)]),
             Scenario::Unreadable => actions.extend([Action::Write(NAME_C), Action::Plant]),
         }
-        if self.replay.is_some() {
+        if let Some(backend) = self.replay {
             let meet = s.run.as_ref().map_or(Meet::Between { copy_locked: false }, Run::meet);
-            let events: Vec<Action> = actions.drain(from..).filter(|event| replayable(s, *event, meet)).collect();
+            let events: Vec<Action> =
+                actions.drain(from..).filter(|event| replayable(s, *event, meet, backend)).collect();
             actions.extend(events);
         }
     }
@@ -482,11 +485,14 @@ impl Model for PruneModel {
         if s.events_left > 0 {
             self.events(s, actions);
         }
-        let between = s.run.as_ref().is_none_or(|run| matches!(run.meet(), Meet::Between { .. }));
+        let meet = s.run.as_ref().map(Run::meet);
+        let between = meet.is_none_or(|meet| matches!(meet, Meet::Between { .. }));
         if s.ticks_left > 0 && (self.replay.is_none() || between) {
             actions.push(Action::Tick);
         }
-        if s.kills_left > 0 && s.run.is_some() && (self.replay.is_none() || between) {
+        // Real directories stop a run at a named point inside its move, as a kill there does.
+        let inside_move = self.replay == Some(Backend::Directory) && meet == Some(Meet::Moved);
+        if s.kills_left > 0 && s.run.is_some() && (self.replay.is_none() || between || inside_move) {
             actions.push(Action::Kill);
         }
         if s.cuts_left > 0 {
@@ -573,6 +579,7 @@ impl PruneModel {
                 witness!("moved back", Seen::MovedBack),
                 witness!("plant saved", Seen::PlantSaved),
                 witness!("missing", Seen::Missing),
+                witness!("generation stranded by a kill", Seen::FoundMoved),
             ],
             Scenario::Writes if self.weakening == Weakening::CarriedNotBackedUp => {
                 vec![witness!("not saved left", Seen::Left(L::NotSaved))]
@@ -595,11 +602,15 @@ impl PruneModel {
     }
 }
 
-/// Whether a backend can do `event` where the replayed engine is: between two steps, directly, except a lane
-/// operation while the engine holds the copy lock; at the read hook, a write to the file being read; at the root's
-/// hook, a write or a plant. It names a file by its path and a slot's entry by the slot, so only a swap of the
-/// generation itself out of its slot, and no mount or second name, has a counterpart.
-fn replayable(s: &State, event: Action, meet: Meet) -> bool {
+/// Whether `backend` can do `event` where the replayed engine is: between two steps, directly, except a lane operation
+/// while the engine holds the copy lock; at a file's read, a write to that file; before the root is looked for, a write
+/// or a plant. Both name a slot's entry by the slot, so of the swaps at the slot only the generation's own has a
+/// counterpart, and neither makes a mount or a second name. Real directories also swap a file outside with one in the
+/// generation between the walk's check of that file and its unlink, and an empty directory with the root between the
+/// root's check and its removal; the memory backend names files by path alone, so it swaps none. A rename there moves
+/// the moved file's ctime, which the model's swap keeps, so only a file that is unlinked right after is swapped.
+fn replayable(s: &State, event: Action, meet: Meet, backend: Backend) -> bool {
+    let on_disk = backend == Backend::Directory;
     match meet {
         Meet::Between { copy_locked } => match event {
             Action::LaneCapture => !copy_locked,
@@ -607,9 +618,14 @@ fn replayable(s: &State, event: Action, meet: Meet) -> bool {
             Action::Swap(_) | Action::Mount | Action::HardLink => false,
             _ => true,
         },
-        Meet::ReadHook(name) => event == Action::Write(name),
-        Meet::RootHook => matches!(event, Action::Write(_) | Action::Plant),
-        Meet::Inside => false,
+        Meet::Read(name) => event == Action::Write(name),
+        Meet::FindRoot => matches!(event, Action::Write(_) | Action::Plant),
+        Meet::Unlink(name) => {
+            let swap = matches!((name, event), (NAME_A, Action::Swap(Spot::A)) | (NAME_C, Action::Swap(Spot::C)));
+            on_disk && (event == Action::Write(name) || swap)
+        }
+        Meet::RmdirRoot => on_disk && event == Action::Swap(Spot::Root),
+        Meet::Moved | Meet::Inside => false,
     }
 }
 

@@ -43,12 +43,15 @@ pub trait World: Sized {
     const BACKEND: Backend;
     /// The world around a store the replay set up.
     fn new(store: &mut Store<Self::Disk>) -> Self;
+    /// Does `deed` now, between two of the engine's steps.
+    fn act(&mut self, deed: Deed);
     /// Has `deed` done once, when a run inside `stepping` reaches `hook`.
     fn schedule(&mut self, hook: Hook, deed: Deed);
     /// How many scheduled deeds were not done yet.
     fn scheduled(&self) -> usize;
-    /// Runs `steps`, some of the engine's steps, with the scheduled deeds done at their hooks.
-    fn stepping<T>(&mut self, steps: impl FnOnce() -> T) -> T;
+    /// Runs `steps`, some of the engine's steps, with the scheduled deeds done at their hooks; `None` when a deed
+    /// killed the run.
+    fn stepping<T>(&mut self, steps: impl FnOnce() -> T) -> Option<T>;
     /// Moves the clock a prune's read starts at past every stamp a file holds now.
     fn tick(&mut self);
 }
@@ -60,6 +63,12 @@ pub enum Hook {
     Read(&'static str),
     /// The record says the root is being removed and the run has not yet looked for it.
     FindRoot,
+    /// The run moved something from the slot into the prune area and has not yet checked what.
+    Moved,
+    /// The walk checked the file at this path and has not yet unlinked it.
+    Unlink(&'static str),
+    /// The run found the root at its name in the prune area and has not yet removed it.
+    RmdirRoot,
 }
 
 /// What another process does at a hook.
@@ -67,6 +76,12 @@ pub enum Hook {
 pub enum Deed {
     /// Writes `bytes` to the file at `path` in the generation, wherever it is.
     Write { generation: Binding, path: &'static str, bytes: String },
+    /// Exchanges the file at `path` in the generation with a file of its own outside.
+    Swap { generation: Binding, path: &'static str },
+    /// Exchanges the generation's root, at its name in the prune area, with an empty directory of its own.
+    SwapRoot { generation: Binding },
+    /// Stops the run there, as a kill does.
+    Kill,
 }
 
 /// The model's files by their paths: the two it saved, the plant, the ignored file and the cache entry, which is a file
@@ -186,6 +201,7 @@ impl<W: World> Replay<W> {
                 self.run = Some(pruning.pause());
             }
             Action::Step => return self.step(after),
+            Action::Kill if before.run.as_ref().map(super::Run::meet) == Some(Meet::Moved) => self.kill_inside_move(),
             Action::Kill => self.run = None,
             Action::Tick => self.world.tick(),
             Action::LaneStep | Action::Cut { .. } => panic!("{action:?} is not in the replay mode"),
@@ -200,7 +216,7 @@ impl<W: World> Replay<W> {
         let paused = self.run.take().expect("the engine runs too");
         let (store, generation) = (&mut self.store, self.generation);
         let ours = |at: Option<(GenId, PruneStep)>| at.filter(|(g, _)| *g == generation).map(|(_, step)| step);
-        let (paused, now, report, ran) = self.world.stepping(|| {
+        let stepped = self.world.stepping(|| {
             let mut pruning = Pruning::resume(&mut store.history, &mut store.backend, paused);
             let mut ran = None;
             while let Some(at) = ours(pruning.at())
@@ -213,6 +229,7 @@ impl<W: World> Replay<W> {
             let report = pruning.report().generations.iter().find(|g| g.generation == generation).cloned();
             (pruning.pause(), now, report, ran)
         });
+        let (paused, now, report, ran) = stepped.expect("no kill was scheduled");
         self.step = ran.or(self.step);
         match (target, report) {
             (Some(target), None) => {
@@ -227,18 +244,31 @@ impl<W: World> Replay<W> {
         }
     }
 
+    /// The run stops between its move and the check of what it moved: the engine runs its move with a kill there.
+    fn kill_inside_move(&mut self) {
+        self.world.schedule(Hook::Moved, Deed::Kill);
+        let (store, paused) = (&mut self.store, self.run.take().expect("the engine runs too"));
+        let killed = self.world.stepping(|| Pruning::resume(&mut store.history, &mut store.backend, paused).step());
+        assert!(killed.is_none(), "the move ended without reaching its kill");
+        self.step = Some(PruneStep::Move);
+    }
+
     /// Another process acts, directly between two engine steps or through the hook the model is at.
     fn event(&mut self, before: &State, event: Action, after: &State) {
         let meet = before.run.as_ref().map_or(Meet::Between { copy_locked: false }, super::Run::meet);
         let outside = self.store.outside.clone();
         let generation = self.binding.clone();
-        let write = |path: &'static str, bytes: String| Deed::Write { generation, path, bytes };
+        let write = |path: &'static str| Deed::Write {
+            generation: generation.clone(),
+            path,
+            bytes: model_files(after)[path].clone(),
+        };
         let deed = match event {
-            Action::Write(name) => {
-                let path = path_of(name);
-                write(path, model_files(after)[path].clone())
-            }
-            Action::Plant => write("p", model_files(after)["p"].clone()),
+            Action::Write(name) => write(path_of(name)),
+            Action::Plant => write("p"),
+            Action::Swap(Spot::A) => Deed::Swap { generation, path: path_of(NAME_A) },
+            Action::Swap(Spot::C) => Deed::Swap { generation, path: path_of(NAME_C) },
+            Action::Swap(Spot::Root) => Deed::SwapRoot { generation },
             Action::PlantInPrune => {
                 outside.plant_prune(&self.place, &[("theirs.txt", THEIRS)]).unwrap();
                 return;
@@ -271,15 +301,15 @@ impl<W: World> Replay<W> {
             }
             other => panic!("{other:?} is not in the replay mode"),
         };
-        match meet {
-            Meet::Between { .. } => {
-                let Deed::Write { generation, path, bytes } = deed;
-                outside.write(&generation, path, Some(bytes.as_bytes())).unwrap();
-            }
-            Meet::ReadHook(name) => self.world.schedule(Hook::Read(path_of(name)), deed),
-            Meet::RootHook => self.world.schedule(Hook::FindRoot, deed),
-            Meet::Inside => panic!("{event:?} where the engine has no hook"),
-        }
+        let hook = match meet {
+            Meet::Between { .. } => return self.world.act(deed),
+            Meet::Read(name) => Hook::Read(path_of(name)),
+            Meet::FindRoot => Hook::FindRoot,
+            Meet::Unlink(name) => Hook::Unlink(path_of(name)),
+            Meet::RmdirRoot => Hook::RmdirRoot,
+            Meet::Moved | Meet::Inside => panic!("{event:?} where the engine has no hook"),
+        };
+        self.world.schedule(hook, deed);
     }
 
     fn check(&mut self, model: &State) -> Result<(), Divergence<PruneStep>> {
