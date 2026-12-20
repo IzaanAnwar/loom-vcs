@@ -15,8 +15,7 @@
         "required": [
           "git",
           "instead",
-          "why",
-          "forms"
+          "why"
         ],
         "additionalProperties": false,
         "properties": {
@@ -28,39 +27,6 @@
           },
           "why": {
             "type": "string"
-          },
-          "forms": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "required": [
-                "git",
-                "steps",
-                "note"
-              ],
-              "additionalProperties": false,
-              "properties": {
-                "git": {
-                  "type": "string",
-                  "description": "git's whole line, with slots such as <rev> and <paths>"
-                },
-                "steps": {
-                  "type": "array",
-                  "minItems": 1,
-                  "items": {
-                    "type": "string",
-                    "description": "a loom-vcs line, with the same slots"
-                  }
-                },
-                "note": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              }
-            },
-            "description": "the exact forms with a replacement; empty when every form names help git"
           }
         }
       }

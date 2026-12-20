@@ -210,8 +210,8 @@ fn a_next_step_outside_the_closed_list_fails_the_suite() {
 
 #[test]
 #[should_panic(expected = "dropped-command")]
-fn a_next_step_naming_a_dropped_git_form_fails_the_suite() {
-    common::check_next(&["loom-vcs", "commit", "--amend"].map(str::to_owned));
+fn a_next_step_naming_a_dropped_git_command_fails_the_suite() {
+    common::check_next(&["loom-vcs", "-C", "x", "push", "--force"].map(str::to_owned));
 }
 
 #[test]

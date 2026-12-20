@@ -49,35 +49,19 @@ fn every_dropped_git_command_exits_2_and_names_its_replacement() {
 }
 
 #[test]
-fn every_form_the_map_fills_from_arguments_gives_steps_that_parse() {
+fn a_dropped_git_line_names_only_help_git_whatever_its_arguments() {
     let h = Harness::default();
-    let samples = [
-        "rebase origin/feature",
-        "cherry-pick -x origin/feature",
-        "merge origin/a origin/b",
-        "commit --amend -m 'two words'",
-        "checkout -- src/a.rs 'b c.rs'",
-        "checkout HEAD~1 -- a.rs",
-        "checkout -b fix origin/main",
-        "switch -c fix main",
-        "worktree add -b fix ../w main",
-        "branch fix main",
-        "branch -D old",
-        "reset HEAD a.rs",
-        "add -- -odd.rs",
-        "rebase -i HEAD~3",
-        "reset --soft HEAD~1",
-        "checkout src/a.rs",
-        "merge --abort",
-    ];
-    for sample in samples {
+    for sample in ["push --dry-run", "pull origin feature", "checkout -b fix", "add -- -odd.rs", "rebase -i HEAD~3"] {
         let words = common::shell_words(sample);
         let line: Vec<&str> = words.iter().map(String::as_str).collect();
-        assert_eq!(h.json(h.home(), &line).code, 2, "{sample}");
+        let reply = h.json(h.home(), &line);
+        assert_eq!(
+            (reply.code, reply.next()),
+            (2, vec![["loom-vcs", "help", "git", line[0]].map(str::to_owned).to_vec()]),
+            "{sample}"
+        );
         h.human(h.home(), &line);
     }
-    let reply = h.json(h.home(), &["merge", "--abort"]);
-    assert_eq!(reply.next(), [["loom-vcs", "help", "git", "merge"]]);
 }
 
 #[test]
@@ -100,7 +84,7 @@ fn version_and_help_answer_without_a_command() {
 }
 
 #[test]
-fn help_git_prints_the_whole_map_and_one_command_with_its_exact_forms() {
+fn help_git_prints_the_whole_map_or_one_command() {
     let h = Harness::default();
     let reply = h.json(h.home(), &["help", "git"]);
     assert_eq!(reply.code, 0);
@@ -109,18 +93,9 @@ fn help_git_prints_the_whole_map_and_one_command_with_its_exact_forms() {
     assert_eq!(gits, git_map::dropped_commands().collect::<Vec<_>>());
 
     let reply = h.json(h.home(), &["help", "git", "checkout"]);
-    let rows = reply.json["data"]["commands"].as_array().expect("rows");
-    assert_eq!(rows.len(), 1);
-    let forms: Vec<&str> =
-        rows[0]["forms"].as_array().expect("forms").iter().filter_map(|f| f["git"].as_str()).collect();
-    assert!(forms.contains(&"checkout <rev> -- <paths>"), "{forms:?}");
-    let (_, stdout, _) = h.human(h.home(), &["help", "git", "commit"]);
-    assert!(
-        stdout.contains("git commit --amend") && stdout.contains("describe") && stdout.contains("squash"),
-        "{stdout}"
-    );
+    assert_eq!(reply.json["data"]["commands"].as_array().expect("rows").len(), 1);
     let (_, stdout, _) = h.human(h.home(), &["help", "git", "checkout"]);
-    assert!(stdout.contains("git checkout <rev> -- <paths>  =>  loom-vcs restore --from <rev> <paths>"), "{stdout}");
+    assert!(stdout.contains("git checkout  loom-vcs restore, or copy new"), "{stdout}");
     assert_eq!(h.json(h.home(), &["help", "git", "status"]).rule(), "usage");
 }
 
