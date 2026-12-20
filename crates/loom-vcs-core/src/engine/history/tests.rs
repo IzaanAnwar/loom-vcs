@@ -562,3 +562,20 @@ fn a_change_another_store_rewrote_is_divergent_here_and_a_save_into_it_is_backed
     assert_eq!(history.backups().unwrap(), vec![captured]);
     assert_eq!(history.repo().change_commits(&letters).unwrap().len(), 2, "no version picked");
 }
+
+/// A due sweep is upkeep: it runs after the command's own work and never fails it. One that cannot run, here because
+/// the caller holds the publisher lock, is reported beside the command's report, and the command's publish stands.
+#[test]
+fn a_sweep_that_fails_after_a_command_is_reported_and_the_command_stands() {
+    let (_dir, mut history) = history();
+    let (change, letters) = new_change(history.repo(), &[("a", Some(b"base\n"))]);
+    let mut backend = MemoryBackend::over(history.trees_mut()).unwrap();
+    let copy = copy_writes(&mut history, &mut backend, "main", &change, "edited\n");
+    let held = history.lock_publisher().unwrap();
+    let report = Lanes::new(&mut history, &mut backend).update(copy).unwrap();
+    drop(held);
+    assert!(report.sweep_failed.as_deref().is_some_and(|why| why.contains("sweep")), "{report:?}");
+    assert_eq!(report.obstruction, None);
+    let saved = history.repo().read_file(&Rev::Change(&letters), "a").unwrap();
+    assert_eq!(saved.as_deref(), Some(b"edited\n".as_slice()));
+}
