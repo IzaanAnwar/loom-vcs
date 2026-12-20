@@ -6,6 +6,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::operation::Operation;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::transaction::{Transaction, UnpublishedOperation};
 
@@ -32,6 +33,16 @@ impl Deref for Hold<'_> {
             Hold::Taken(lock) => lock,
             Hold::Held(lock) => lock,
         }
+    }
+}
+
+/// An operation written after the I1 and I2 check passed on its transaction: the only kind `publish` takes, so a
+/// write path that would publish an operation the check never saw does not compile.
+pub(in crate::engine) struct Checked(UnpublishedOperation);
+
+impl Checked {
+    pub(in crate::engine) fn operation(&self) -> &Operation {
+        self.0.operation()
     }
 }
 
@@ -92,11 +103,7 @@ impl Writer<'_> {
 
     /// Writes a transaction's operation without publishing it: nothing sees it until `publish`. A transaction that
     /// would break I1 or I2 is refused before anything of it is written.
-    pub(in crate::engine) fn write_operation(
-        &self,
-        mut tx: Transaction,
-        description: &str,
-    ) -> Result<UnpublishedOperation> {
+    pub(in crate::engine) fn write_operation(&self, mut tx: Transaction, description: &str) -> Result<Checked> {
         // The check compares the transaction with the head, so one built on anything else is refused before it.
         if tx.base_repo().op_id() != self.head.op_id() {
             return Err(self.not_from_head());
@@ -107,7 +114,7 @@ impl Writer<'_> {
         block_on(tx.repo_mut().rebase_descendants()).ctx("rebasing descendants")?;
         invariants::check(&self.head, tx.repo(), self.repo.git_store())?;
         kill_point("tx.write.before");
-        block_on(tx.write(description)).ctx("writing the operation")
+        block_on(tx.write(description)).ctx("writing the operation").map(Checked)
     }
 
     /// The records at the head this writer builds on.
@@ -115,7 +122,7 @@ impl Writer<'_> {
         self.base.records
     }
 
-    pub(in crate::engine) fn publish(self, operation: UnpublishedOperation) -> Result<Arc<ReadonlyRepo>> {
+    pub(in crate::engine) fn publish(self, operation: Checked) -> Result<Arc<ReadonlyRepo>> {
         self.publish_with(Some(operation), None).map(|(repo, _)| repo.expect("a content write has an operation"))
     }
 
@@ -123,7 +130,7 @@ impl Writer<'_> {
     /// records to `records` when given. Returns the history at the new head when it has an operation, and the head.
     pub(in crate::engine) fn publish_with(
         mut self,
-        operation: Option<UnpublishedOperation>,
+        operation: Option<Checked>,
         records: Option<(&mut DiskNodes, NodeId)>,
     ) -> Result<(Option<Arc<ReadonlyRepo>>, StoreHead)> {
         if let Some(operation) = &operation
@@ -132,7 +139,7 @@ impl Writer<'_> {
             return Err(self.not_from_head());
         }
         kill_point("tx.publish.before");
-        let repo = operation.map(UnpublishedOperation::leave_unpublished);
+        let repo = operation.map(|Checked(operation)| operation.leave_unpublished());
         let op = repo.as_ref().map(|repo| repo.op_id());
         let records = records.map(|(nodes, root)| (nodes, Some(root)));
         let store = self.repo.git_store();

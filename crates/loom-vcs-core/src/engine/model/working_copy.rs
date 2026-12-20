@@ -20,11 +20,11 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::settings::SignBehavior;
-use jj_lib::transaction::UnpublishedOperation;
 use jj_lib::working_copy::SnapshotOptions;
 
 use super::carry::apply_capture;
 use super::place::{self, Difference, differences, files_only, on_disk};
+use super::publisher::Checked;
 use super::{Provenance, Repo, Rev, SnapshotOutcome, Writer, block_on, nested, restack, write_unique};
 use crate::engine::store_git::durable;
 use crate::error::{EngineContext as _, Error, Result};
@@ -204,7 +204,7 @@ impl Repo {
     fn save_and_publish(
         &self,
         writer: Writer<'_>,
-        operation: Option<UnpublishedOperation>,
+        operation: Option<Checked>,
         files: Option<&mut TreeState>,
         state: &Path,
     ) -> Result<()> {
