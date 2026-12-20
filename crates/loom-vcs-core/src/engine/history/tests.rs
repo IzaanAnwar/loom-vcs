@@ -357,6 +357,15 @@ fn collect_garbage(repo: &Repo) -> Result<()> {
     crate::git_cmd::run(&repo.git_dir(), ["gc", "--prune=now", "--quiet"]).map(drop)
 }
 
+/// Git's garbage collection run as `gc` runs it, with the store held alone; the history is opened again after.
+fn collect_alone(history: JjHistory, root: &std::path::Path) -> JjHistory {
+    drop(history);
+    let alone = Repo::open_alone(root, &opts()).unwrap();
+    alone.anchored(|| collect_garbage(&alone)).unwrap();
+    drop(alone);
+    JjHistory::new(Repo::open(root, &opts()).unwrap(), Default::default())
+}
+
 /// Git's garbage collection removes a tree no ref reaches. The anchor keeps every tree the records name, resolved or
 /// conflicted with its terms, for as long as it runs, then goes; a sweep meanwhile changes none of it.
 #[test]
@@ -366,8 +375,9 @@ fn trees_the_records_name_outlive_git_gc_and_a_sweep_through_the_anchor() {
     name_trees(&mut history, &trees);
     churn(&mut history, 4);
     history.repo().sweep().unwrap();
-    history.repo().anchored(|| collect_garbage(history.repo())).unwrap();
-    let fresh = JjHistory::new(Repo::open(&dir.path().join("store"), &opts()).unwrap(), Default::default());
+    let root = dir.path().join("store");
+    let mut history = collect_alone(history, &root);
+    let fresh = JjHistory::new(Repo::open(&root, &opts()).unwrap(), Default::default());
     for tree in &trees {
         assert!(fresh.trees().file(tree, "f").unwrap().is_some(), "{tree:?} reads after gc");
     }
@@ -383,7 +393,8 @@ fn trees_the_records_name_outlive_git_gc_and_a_sweep_through_the_anchor() {
             lanes.put_lane(nodes, &lane(CopyId(at), LaneState::Active)).unwrap();
         }
     });
-    history.repo().anchored(|| collect_garbage(history.repo())).unwrap();
+    drop(fresh);
+    let history = collect_alone(history, &root);
     assert!(history.trees().file(&trees[0], "f").is_err(), "a tree nothing names is collected");
 }
 

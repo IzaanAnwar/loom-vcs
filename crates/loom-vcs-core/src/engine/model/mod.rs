@@ -146,6 +146,33 @@ pub struct Repo {
     network: Network,
 }
 
+/// A store this process holds alone, from `Repo::open_alone`: what may run only while no other process can capture
+/// into the store hangs on this type, so a store opened shared cannot reach it.
+///
+/// ```compile_fail
+/// # fn shared(root: &std::path::Path, opts: &loom_vcs_core::engine::StoreOptions) {
+/// let repo = loom_vcs_core::engine::Repo::open(root, opts).unwrap();
+/// repo.anchored(|| Ok(())).unwrap();
+/// # }
+/// ```
+pub struct Alone(Repo);
+
+impl Alone {
+    /// Runs `collect`, git's garbage collection over `git_dir`, with every tree the records name kept reachable. Only
+    /// alone: a capture running meanwhile could reuse an object the collection removes.
+    pub fn anchored<T>(&self, collect: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.0.store.anchored(&self.0.lock_store()?, collect)
+    }
+}
+
+impl std::ops::Deref for Alone {
+    type Target = Repo;
+
+    fn deref(&self) -> &Repo {
+        &self.0
+    }
+}
+
 /// What a writer is told when it has to wait for the store lock: who holds it, when its record could be read.
 pub type WaitFn = dyn Fn(Option<&Holder>) + Send + Sync;
 
@@ -195,9 +222,9 @@ impl Repo {
 
     /// Opens a store nobody else has open, and keeps it so: refused as busy, naming who has it open, when anyone does.
     /// For what must see the store still, such as removing what nothing names.
-    pub fn open_alone(root: &Path, opts: &StoreOptions) -> Result<Self> {
+    pub fn open_alone(root: &Path, opts: &StoreOptions) -> Result<Alone> {
         store_git::check_layout(root)?;
-        Self::open_held(root, opts, OpenHold::alone(root)?)
+        Self::open_held(root, opts, OpenHold::alone(root)?).map(Alone)
     }
 
     fn open_held(root: &Path, opts: &StoreOptions, open: OpenHold) -> Result<Self> {
@@ -286,12 +313,6 @@ impl Repo {
     /// jj's view of the commit store, for the engine's own tree and commit types.
     pub(in crate::engine) fn jj_store(&self) -> &Arc<jj_lib::store::Store> {
         self.loader.store()
-    }
-
-    /// Runs `collect`, git's garbage collection over `git_dir`, with every tree the records name kept reachable. For
-    /// `gc`, which holds the store alone (`open_alone`).
-    pub fn anchored<T>(&self, collect: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.store.anchored(&self.lock_store()?, collect)
     }
 
     /// Removes the record nodes no head names any more, unless another sweep is running. For maintenance and for the
