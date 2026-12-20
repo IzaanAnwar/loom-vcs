@@ -136,7 +136,7 @@ impl DiskBackend {
             let key = key(listed.stat.ino, birth);
             let captured = match listed.stat.kind {
                 Kind::File if !in_cache => {
-                    let (captured, file) = read_admitted(dir, name, &listed.stat, now);
+                    let (captured, file) = read_admitted(dir, name, &listed.path, &listed.stat, now);
                     if let (Captured::Saved { .. }, Some(file)) = (captured, file) {
                         set.read.insert(key.clone(), file.content_id());
                         save(file)?;
@@ -198,12 +198,14 @@ impl DiskBackend {
 
     pub(super) fn remove_retired_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval> {
         let copy = self.copy(place)?;
+        points::at(points::PRUNE_FIND_ROOT);
         let identity = super::binding::identity_of(&generation.binding)?;
         let Some(at) = copy.area.path_of(&identity, None)? else { return Ok(RootRemoval::Gone) };
         let (dir, name) = copy.area.at(&at)?;
         if !at.starts_with("prune/") || Identity::of(copy.area.id, dir, &name)? != Some(identity) {
             return Ok(RootRemoval::Gone);
         }
+        points::at(points::PRUNE_RMDIR_ROOT);
         match dir.rmdir_at(&name) {
             Ok(()) => {}
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) => {
@@ -252,12 +254,13 @@ fn key(ino: u64, birth: Time) -> Box<[u8]> {
 
 /// One regular file's read, as `prune::admit` judges it: the stat the walk listed, the descriptor's stat after opening
 /// and after reading it whole, and when the read started.
-fn read_admitted(dir: &Dir, name: &CStr, listed: &Stat, now: i128) -> (Captured, Option<File>) {
+fn read_admitted(dir: &Dir, name: &CStr, path: &str, listed: &Stat, now: i128) -> (Captured, Option<File>) {
     let attempt = || -> io::Result<(Captured, Option<File>)> {
         let mut file = dir.open_file_at(name)?;
         let opened = file.metadata()?;
         let mut bytes = Vec::with_capacity(opened.len() as usize);
         file.read_to_end(&mut bytes)?;
+        points::at_entry(points::PRUNE_READ, path);
         let after = file.metadata()?;
         let stat = |m: &std::fs::Metadata| prune::Stat {
             identity: m.ino(),
@@ -346,10 +349,10 @@ impl Removal<'_> {
                 if self.left.len() > before {
                     continue;
                 }
-                points::at(points::PRUNE_RMDIR);
+                points::at_entry(points::PRUNE_RMDIR, &path);
                 dir.rmdir_at(&name)
             } else {
-                points::at(points::PRUNE_UNLINK);
+                points::at_entry(points::PRUNE_UNLINK, &path);
                 dir.unlink_at(&name)
             };
             match removed {

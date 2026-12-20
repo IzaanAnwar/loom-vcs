@@ -1,14 +1,16 @@
-//! Paths the prune model found in its replay mode, run again through the engine's stepped prune over the memory
-//! backend, so the model cannot drift from the code it stands for.
+//! Paths the prune model found in its replay mode, run again through the engine's stepped prune over a backend, so the
+//! model cannot drift from the code it stands for.
 //!
 //! The model takes one system call per step, the engine one backend call per step, so the two meet where an engine
-//! step begins, and at the backend's read and root hooks. The engine runs its step when the model leaves the system
+//! step begins, and at the backend's hooks, where the world does what the model's events do. The engine runs its step when the model leaves the system
 //! calls that step stands for. Where they meet, both must hold the same record state, the generation in the same
 //! place, the same files in it with the same bytes, the same bytes in the change and in the backups of the ignored
 //! file, and a new last capture exactly when the other has one; a run that ends must end the same way.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
+
+mod memory;
 
 use loom_vcs_core::lanes::backend::{CopyBackend, HeldBy};
 use loom_vcs_core::lanes::decide::area::AreaEntry;
@@ -18,24 +20,55 @@ use loom_vcs_core::lanes::engine::{
 use loom_vcs_core::lanes::history::History;
 use loom_vcs_core::lanes::ids::{CopyId, GenId, TreeId};
 use loom_vcs_core::lanes::lane::Binding;
-use loom_vcs_core::lanes::memory::{Act, During, Outside};
 
 use super::fs::{Bytes, Kind, Name};
 use super::{
     Action, Kept, LeftKind, Meet, NAME_A, NAME_C, NAME_D, NAME_I, NAME_K, NAME_P, Outcome, PRUNE, ROOT, SLOT, SLOTS,
     Scenario, Spot, State,
 };
+use crate::disk::Disk;
 use crate::divergence::{Divergence, agree};
 use crate::fixture::Store;
+
+pub use self::memory::InMemory;
+
+/// Where a replay runs: a backend, and the other processes that act inside its steps as the model's events do.
+pub trait World: Sized {
+    type Disk: Disk;
+    /// The world around a store the replay set up.
+    fn new(store: &mut Store<Self::Disk>) -> Self;
+    /// Has `deed` done once, when a run inside `stepping` reaches `hook`.
+    fn schedule(&mut self, hook: Hook, deed: Deed);
+    /// How many scheduled deeds were not done yet.
+    fn scheduled(&self) -> usize;
+    /// Runs `steps`, some of the engine's steps, with the scheduled deeds done at their hooks.
+    fn stepping<T>(&mut self, steps: impl FnOnce() -> T) -> T;
+}
+
+/// Where inside a backend's step another process acts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hook {
+    /// The read of the file at this path is done and its stat after the read not yet taken.
+    Read(&'static str),
+    /// The record says the root is being removed and the run has not yet looked for it.
+    FindRoot,
+}
+
+/// What another process does at a hook.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Deed {
+    /// Writes `bytes` to the file at `path` in the generation, wherever it is.
+    Write { generation: Binding, path: &'static str, bytes: String },
+}
 
 /// The model's files by the memory backend's paths: the two it saved, the plant, the ignored file and the cache entry.
 const FILES: [(Name, &str); 5] = [(NAME_A, "a"), (NAME_C, "d/c"), (NAME_P, "p"), (NAME_I, "i"), (NAME_K, "k")];
 const THEIRS: &[u8] = b"theirs";
 
-/// Replays `path` from its first state. A harness fault, a path the replay cannot follow, panics with the path's
-/// steps; a difference between the engine and the model is the `Divergence`.
-pub fn replay(scenario: Scenario, path: &[(State, Option<Action>)]) -> Result<(), Divergence<PruneStep>> {
-    let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay_path(scenario, path)));
+/// Replays `path` from its first state in the world `W`. A harness fault, a path the replay cannot follow, panics with
+/// the path's steps; a difference between the engine and the model is the `Divergence`.
+pub fn replay<W: World>(scenario: Scenario, path: &[(State, Option<Action>)]) -> Result<(), Divergence<PruneStep>> {
+    let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay_path::<W>(scenario, path)));
     replayed.unwrap_or_else(|cause| {
         let cause =
             cause.downcast_ref::<String>().cloned().or_else(|| cause.downcast_ref::<&str>().map(|s| s.to_string()));
@@ -43,8 +76,8 @@ pub fn replay(scenario: Scenario, path: &[(State, Option<Action>)]) -> Result<()
     })
 }
 
-fn replay_path(scenario: Scenario, path: &[(State, Option<Action>)]) -> Result<(), Divergence<PruneStep>> {
-    let mut replay = Replay::new(scenario);
+fn replay_path<W: World>(scenario: Scenario, path: &[(State, Option<Action>)]) -> Result<(), Divergence<PruneStep>> {
+    let mut replay = Replay::<W>::new(scenario);
     replay.check(&path[0].0)?;
     for (n, pair) in path.windows(2).enumerate() {
         let [(before, Some(action)), (after, _)] = pair else { unreachable!("each state but the last has an action") };
@@ -52,7 +85,7 @@ fn replay_path(scenario: Scenario, path: &[(State, Option<Action>)]) -> Result<(
         replay.apply(before, *action, after)?;
         let aligned = after.run.as_ref().is_none_or(|run| matches!(run.meet(), Meet::Between { .. }));
         if aligned {
-            assert_eq!(replay.store.outside.scheduled(), 0, "action {n}: acts the engine never reached");
+            assert_eq!(replay.world.scheduled(), 0, "action {n}: deeds the engine never reached");
             replay.check(after)?;
         }
     }
@@ -67,8 +100,9 @@ pub fn describe(path: &[(State, Option<Action>)]) -> String {
     lines.join("\n")
 }
 
-struct Replay {
-    store: Store,
+struct Replay<W: World> {
+    store: Store<W::Disk>,
+    world: W,
     copy: CopyId,
     place: Binding,
     generation: GenId,
@@ -84,13 +118,13 @@ struct Replay {
     setup_backups: usize,
 }
 
-impl Replay {
+impl<W: World> Replay<W> {
     /// A retired generation whose files were written since its last capture: the model's first state.
     fn new(scenario: Scenario) -> Self {
         let (saved, unsaved) = (bytes((0, 0)), bytes((1, 1)));
-        let mut store = Store::<Outside>::with(&[("a", &saved), ("d/c", &saved)]);
-        store.backend.ignore("i");
-        store.backend.cache("k");
+        let mut store = Store::<W::Disk>::with(&[("a", &saved), ("d/c", &saved)]);
+        store.ignore("i");
+        store.cache("k");
         let copy = store.create("copy");
         if scenario == Scenario::Writes {
             // The model's ignored file was never written since its generation's build: it is written in the
@@ -116,8 +150,10 @@ impl Replay {
         assert_eq!(retired.generation.binding, old);
         let place = store.lane(copy).place;
         let captures = BTreeMap::from([(0, retired.last_capture.clone())]);
+        let world = W::new(&mut store);
         Self {
             store,
+            world,
             copy,
             place,
             generation: retired.generation.id,
@@ -152,17 +188,22 @@ impl Replay {
     fn step(&mut self, after: &State) -> Result<(), Divergence<PruneStep>> {
         let target = after.run.as_ref().map(super::Run::engine_step);
         let paused = self.run.take().expect("the engine runs too");
-        let mut pruning = Pruning::resume(&mut self.store.history, &mut self.store.backend, paused);
-        let ours = |at: Option<(GenId, PruneStep)>| at.filter(|(g, _)| *g == self.generation).map(|(_, step)| step);
-        while let Some(at) = ours(pruning.at())
-            && Some(at) != target
-        {
-            pruning.step().unwrap();
-            self.step = Some(at);
-        }
-        let now = ours(pruning.at());
-        let report = pruning.report().generations.iter().find(|g| g.generation == self.generation).cloned();
-        let paused = pruning.pause();
+        let (store, generation) = (&mut self.store, self.generation);
+        let ours = |at: Option<(GenId, PruneStep)>| at.filter(|(g, _)| *g == generation).map(|(_, step)| step);
+        let (paused, now, report, ran) = self.world.stepping(|| {
+            let mut pruning = Pruning::resume(&mut store.history, &mut store.backend, paused);
+            let mut ran = None;
+            while let Some(at) = ours(pruning.at())
+                && Some(at) != target
+            {
+                pruning.step().unwrap();
+                ran = Some(at);
+            }
+            let now = ours(pruning.at());
+            let report = pruning.report().generations.iter().find(|g| g.generation == generation).cloned();
+            (pruning.pause(), now, report, ran)
+        });
+        self.step = ran.or(self.step);
         match (target, report) {
             (Some(target), None) => {
                 self.run = Some(paused);
@@ -181,12 +222,8 @@ impl Replay {
         let meet = before.run.as_ref().map_or(Meet::Between { copy_locked: false }, super::Run::meet);
         let outside = self.store.outside.clone();
         let generation = self.binding.clone();
-        let write = |path: &str, bytes: String| Act::Write {
-            generation,
-            path: path.into(),
-            bytes: Some(bytes.into_bytes().into()),
-        };
-        let act = match event {
+        let write = |path: &'static str, bytes: String| Deed::Write { generation, path, bytes };
+        let deed = match event {
             Action::Write(name) => {
                 let path = path_of(name);
                 write(path, model_files(after)[path].clone())
@@ -216,11 +253,11 @@ impl Replay {
         };
         match meet {
             Meet::Between { .. } => {
-                let Act::Write { generation, path, bytes } = act else { unreachable!("a write") };
-                outside.write(&generation, &path, bytes.as_deref()).unwrap();
+                let Deed::Write { generation, path, bytes } = deed;
+                outside.write(&generation, path, Some(bytes.as_bytes())).unwrap();
             }
-            Meet::ReadHook(_) => outside.during(During::Read, act),
-            Meet::RootHook => outside.during(During::RemoveRoot, act),
+            Meet::ReadHook(name) => self.world.schedule(Hook::Read(path_of(name)), deed),
+            Meet::RootHook => self.world.schedule(Hook::FindRoot, deed),
             Meet::Inside => panic!("{event:?} where the engine has no hook"),
         }
     }

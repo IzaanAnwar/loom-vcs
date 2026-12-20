@@ -25,6 +25,7 @@ use loom_vcs_core::lanes::engine::{PruneStep, Step as EngineStep};
 use stateright::{Checker, Expectation, HasDiscoveries, Model as _, Path};
 
 use self::progress::ProgressModel;
+use self::prune::replay::InMemory;
 use self::prune::{PruneModel, Scenario as PruneScenario, Weakening as PruneWeakening};
 use self::publish::{Action, PublishModel, Scenario, Weakening, World};
 
@@ -318,7 +319,7 @@ fn the_engine_follows_the_prune_model_on_each_example() {
     for (scenario, example) in cases {
         let model = PruneModel { scenario, weakening: PruneWeakening::None, replay: true };
         let path = prune_path_to(model, example);
-        if let Err(divergence) = prune::replay::replay(scenario, &path) {
+        if let Err(divergence) = prune::replay::replay::<InMemory>(scenario, &path) {
             panic!("{scenario:?}, {example:?}: {divergence:?}\n{}", prune::replay::describe(&path));
         }
     }
@@ -342,7 +343,7 @@ fn the_engine_parts_from_a_prune_counterexample_where_the_guard_acts() {
     let mut parted_elsewhere = vec![];
     for (weakening, scenario, property, step, field) in cases {
         let path = prune_path_to(PruneModel { scenario, weakening, replay: true }, property);
-        let divergence = prune::replay::replay(scenario, &path)
+        let divergence = prune::replay::replay::<InMemory>(scenario, &path)
             .expect_err(&format!("the engine followed {weakening:?} to break {property:?}"));
         if (divergence.step, divergence.field) != (Some(step), field) {
             parted_elsewhere.push(format!("{weakening:?}: {divergence:?}\n{}", prune::replay::describe(&path)));

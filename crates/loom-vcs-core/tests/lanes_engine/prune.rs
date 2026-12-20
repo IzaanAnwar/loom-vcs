@@ -748,7 +748,7 @@ fn a_write_between_the_check_and_the_unlink_loses_only_that_file() {
     let written = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
     let act = {
         let (outside, old, written) = (store.outside.clone(), old.clone(), written.clone());
-        move || {
+        move |_: &str| {
             let mut written = written.borrow_mut();
             if written.is_empty() {
                 let at = outside.generation(&old);
