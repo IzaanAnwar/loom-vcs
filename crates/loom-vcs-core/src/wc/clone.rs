@@ -196,7 +196,7 @@ impl<'a> At<'a> {
 
 /// Makes `to` a copy of the regular file `from`, by the first rung of `ladder` the volume takes, and says which. A clone
 /// keeps the source's permission bits and a copy is given `mode`, so callers pass the source's. A link is never followed
-/// and nothing at `to` is ever replaced. A rung the volume refuses, or any failure, leaves nothing at `to`.
+/// and nothing at `to` is ever replaced. A rung the volume refuses, or any failure, leaves nothing this call made at `to`.
 #[cfg(unix)]
 pub fn clone_file_at(from: At, to: At, mode: libc::mode_t, ladder: &[Rung]) -> std::io::Result<Rung> {
     let source = unix::open_regular(from)?;
@@ -211,13 +211,21 @@ pub fn clone_file_at(from: At, to: At, mode: libc::mode_t, ladder: &[Rung]) -> s
     Err(refused.unwrap_or_else(|| std::io::Error::from_raw_os_error(libc::ENOTSUP)))
 }
 
-/// Runs `f` on a volume that refuses each rung in `rungs` on this thread, as one that cannot clone would.
+/// Runs `f` on a volume that refuses each rung in `rungs` on this thread, as one that cannot clone would. A refused
+/// rung other than `Clonefile` refuses after making its file, so the failed file is discarded.
 #[cfg(all(unix, feature = "test-fault"))]
 pub fn refusing<T>(rungs: &[Rung], f: impl FnOnce() -> T) -> T {
     unix::REFUSED.with(|r| *r.borrow_mut() = rungs.to_vec());
     let out = f();
     unix::REFUSED.with(|r| r.borrow_mut().clear());
     out
+}
+
+/// Runs `meanwhile` on this thread when a failed rung next discards its file, before it looks at the name: another
+/// process acting in that gap.
+#[cfg(all(unix, feature = "test-fault"))]
+pub fn before_discard(meanwhile: impl FnOnce() + 'static) {
+    unix::MEANWHILE.with(|m| *m.borrow_mut() = Some(Box::new(meanwhile)));
 }
 
 #[cfg(unix)]
@@ -230,6 +238,15 @@ mod unix {
     #[cfg(feature = "test-fault")]
     thread_local! {
         pub(super) static REFUSED: std::cell::RefCell<Vec<Rung>> = const { std::cell::RefCell::new(Vec::new()) };
+        pub(super) static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(feature = "test-fault")]
+    fn refused(rung: Rung) -> io::Result<()> {
+        if REFUSED.with(|r| r.borrow().contains(&rung)) {
+            return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+        }
+        Ok(())
     }
 
     /// The errors of a volume or kernel that cannot take a rung, as opposed to a file that cannot be copied.
@@ -250,23 +267,22 @@ mod unix {
     }
 
     pub(super) fn attempt(rung: Rung, source: &std::fs::File, to: At, mode: libc::mode_t) -> io::Result<()> {
-        #[cfg(feature = "test-fault")]
-        if REFUSED.with(|r| r.borrow().contains(&rung)) {
-            return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
-        }
         if rung == Rung::Clonefile {
+            #[cfg(feature = "test-fault")]
+            refused(rung)?;
             return clonefile(source, to);
         }
         let target = open(to, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW, mode)?;
         let filled = fill(rung, source, &target, mode);
         if filled.is_err() {
-            // Only the file this attempt made, which nothing else has had a reason to open.
-            unsafe { libc::unlinkat(to.dir, to.name.as_ptr(), 0) };
+            discard(to, &target);
         }
         filled
     }
 
     fn fill(rung: Rung, source: &std::fs::File, target: &std::fs::File, mode: libc::mode_t) -> io::Result<()> {
+        #[cfg(feature = "test-fault")]
+        refused(rung)?;
         if rung == Rung::Ficlone {
             ficlone(source, target)?;
         } else {
@@ -274,6 +290,24 @@ mod unix {
         }
         // The creation mode passed through the umask.
         check(unsafe { libc::fchmod(target.as_raw_fd(), mode) })
+    }
+
+    /// Unlinks the file a failed attempt made, but only while `to` still names it: the destination may be anywhere,
+    /// and another process may have put its own file at that name since.
+    fn discard(to: At, target: &std::fs::File) {
+        use std::os::unix::fs::MetadataExt as _;
+        #[cfg(feature = "test-fault")]
+        if let Some(meanwhile) = MEANWHILE.with(|m| m.borrow_mut().take()) {
+            meanwhile();
+        }
+        let Ok(made) = target.metadata() else { return };
+        let mut there = unsafe { std::mem::zeroed::<libc::stat>() };
+        let flags = libc::AT_SYMLINK_NOFOLLOW;
+        if unsafe { libc::fstatat(to.dir, to.name.as_ptr(), &raw mut there, flags) } == 0
+            && (there.st_dev as u64, there.st_ino as u64) == (made.dev(), made.ino())
+        {
+            unsafe { libc::unlinkat(to.dir, to.name.as_ptr(), 0) };
+        }
     }
 
     fn open(at: At, flags: libc::c_int, mode: libc::mode_t) -> io::Result<std::fs::File> {
@@ -845,6 +879,32 @@ mod tests {
         let refused = refusing(ladder, || clone_file_at(At::new(&root, c"a"), At::new(&root, c"none"), 0o644, ladder));
         assert!(refused.is_err_and(|e| e.raw_os_error() == Some(libc::ENOTSUP)));
         assert!(!dir.path().join("none").exists(), "a refused rung leaves nothing behind");
+    }
+
+    /// A failed rung discards only the file it made: when another process has put its own file at that name since,
+    /// that file stays.
+    #[cfg(all(unix, feature = "test-fault"))]
+    #[test]
+    fn a_failed_copy_never_removes_a_file_another_process_put_at_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::File::open(dir.path()).unwrap();
+        std::fs::write(dir.path().join("a"), "a").unwrap();
+        let (to, aside) = (dir.path().join("to"), dir.path().join("aside"));
+        before_discard(move || {
+            std::fs::rename(&to, &aside).unwrap();
+            std::fs::write(&to, "theirs").unwrap();
+        });
+        let failed = refusing(&[Rung::Copy], || {
+            clone_file_at(At::new(&root, c"a"), At::new(&root, c"to"), 0o644, &[Rung::Copy])
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read_to_string(dir.path().join("to")).unwrap(), "theirs");
+
+        let failed = refusing(&[Rung::Copy], || {
+            clone_file_at(At::new(&root, c"a"), At::new(&root, c"own"), 0o644, &[Rung::Copy])
+        });
+        assert!(failed.is_err());
+        assert!(!dir.path().join("own").exists(), "with nothing put there, the failed file is gone");
     }
 
     #[cfg(unix)]
