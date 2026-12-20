@@ -1,6 +1,7 @@
-//! The git commands loom-vcs does not have, and `help git`, which prints the map.
+//! The git map: what loom-vcs answers for each git verb, and `help git`, which prints it.
 //!
-//! A dropped command exits 2 `dropped-command` with `next: help git <command>`, a read-only step that is right
+//! A git verb's kind comes from the registry. A verb loom-vcs registers too is shared, and runs as loom-vcs's own.
+//! Any other is dropped: it exits 2 `dropped-command` with `next: help git <verb>`, a read-only step that is right
 //! whatever the line meant. No argument is read: a git line carries an intent and the state of a copy that no single
 //! step can honour, so the map never guesses one.
 
@@ -12,124 +13,136 @@ use super::{Command, Context, Outcome};
 
 pub const COMMANDS: &[Command] = &[Command::new(
     &["help", "git"],
-    "Show what replaces each git command",
-    |command| command.arg(Arg::new("command").value_name("COMMAND").help("Show only this git command")),
+    "Show what each git command may mean here, and what to run",
+    |command| command.arg(Arg::new("verb").value_name("VERB").help("Show only this git verb")),
     help_git,
 )];
 
-struct Dropped {
-    git: &'static str,
-    /// The replacements as a person reads them.
-    instead: &'static str,
-    why: &'static str,
-}
-
-const DROPPED: &[Dropped] = &[
-    Dropped {
-        git: "push",
-        instead: "publish",
-        why: "publish names the branch once, leases the push and opens or updates the pull request",
-    },
-    Dropped {
-        git: "pull",
-        instead: "sync, then update",
-        why: "sync fetches, lands what merged and restacks; update then brings the files",
-    },
-    Dropped { git: "fetch", instead: "sync", why: "sync fetches, lands what merged and restacks" },
-    Dropped {
-        git: "add",
-        instead: "commit",
-        why: "there is no index: every edit is saved, and commit records all of them",
-    },
-    Dropped {
-        git: "checkout",
-        instead: "restore, or copy new",
-        why: "each piece of work gets its own copy, so there is nothing to switch; restore takes files from a revision",
-    },
-    Dropped {
-        git: "switch",
-        instead: "copy new",
-        why: "each piece of work gets its own copy; there is nothing to switch",
-    },
-    Dropped {
-        git: "worktree",
-        instead: "copy new, copy list",
-        why: "copies are loom-vcs's worktrees, made from a seed in about a second",
-    },
-    Dropped {
-        git: "stash",
-        instead: "copy new",
-        why: "work in progress is always saved in its change; start other work in another copy",
-    },
-    Dropped {
-        git: "branch",
-        instead: "status, or copy new",
-        why: "a branch is named once, at publish; status lists each change's branch",
-    },
-    Dropped {
-        git: "rebase",
-        instead: "sync, or move",
-        why: "sync restacks onto the base; move puts a change and those above it onto another",
-    },
-    Dropped {
-        git: "cherry-pick",
-        instead: "restore --from --base",
-        why: "restore applies another change's own diff to the working change",
-    },
-    Dropped {
-        git: "merge",
-        instead: "sync, or new with several parents",
-        why: "catching up with trunk is sync, which restacks without a merge commit",
-    },
-    Dropped {
-        git: "reset",
-        instead: "restore, undo or status",
-        why: "restore discards edits, undo reverts an operation, and there is no index to unstage from",
-    },
+/// The git verbs the map answers for: those people and agents type, not only git's own porcelain.
+const GIT_VERBS: &[&str] = &[
+    "status",
+    "diff",
+    "log",
+    "show",
+    "add",
+    "rm",
+    "mv",
+    "commit",
+    "restore",
+    "checkout",
+    "switch",
+    "branch",
+    "stash",
+    "merge",
+    "rebase",
+    "cherry-pick",
+    "reset",
+    "revert",
+    "push",
+    "pull",
+    "fetch",
+    "clone",
+    "init",
+    "tag",
+    "worktree",
+    "clean",
+    "blame",
+    "reflog",
+    "rev-parse",
+    "ls-files",
+    "remote",
+    "config",
+    "gc",
 ];
 
-/// The refusal for a git command loom-vcs dropped, if `words` names one. `words` are the command line after the
-/// global flags.
-pub fn dropped(words: &[String]) -> Option<Failure> {
-    let command = words.first()?;
-    let entry = DROPPED.iter().find(|d| d.git == command)?;
-    let message = format!(
-        "loom-vcs has no `git {command}`: {}; help git {command} says what to run for what you meant",
-        entry.why
-    );
-    Some(Failure::new(Rule::DroppedCommand, message).with_next(Next::loom_vcs(&["help", "git", command])))
+/// What a git verb is in this build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// loom-vcs registers it too, and runs it as its own.
+    Shared,
+    /// loom-vcs does not have it.
+    Dropped,
 }
 
-/// Every git command this map drops.
-pub fn dropped_commands() -> impl Iterator<Item = &'static str> {
-    DROPPED.iter().map(|d| d.git)
-}
-
-/// `help git` prints every dropped command; `help git <command>` prints that one.
-fn help_git(_: &Context, args: &ArgMatches) -> Result<Outcome, Failure> {
-    let asked = args.get_one::<String>("command");
-    let rows: Vec<&Dropped> = DROPPED.iter().filter(|d| asked.is_none_or(|command| d.git == command)).collect();
-    if let (Some(command), []) = (asked, rows.as_slice()) {
-        return Err(Failure::new(Rule::Usage, format!("`git {command}` is not in the map; loom-vcs may have it")));
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Shared => "shared",
+            Kind::Dropped => "dropped",
+        }
     }
-    let width = rows.iter().map(|d| d.git.len()).max().unwrap_or(0);
-    let human = rows.iter().map(|d| format!("git {:width$}  loom-vcs {}\n    {}\n", d.git, d.instead, d.why)).collect();
+}
+
+/// A git verb's kind in this build, or `None` for a word that is not a git verb. A verb moves from dropped to shared
+/// when its command is registered, with no list to edit.
+pub fn kind(commands: &[&Command], verb: &str) -> Option<Kind> {
+    GIT_VERBS.contains(&verb).then(|| if registered(commands, verb) { Kind::Shared } else { Kind::Dropped })
+}
+
+fn registered(commands: &[&Command], word: &str) -> bool {
+    commands.iter().any(|command| command.path.first() == Some(&word))
+}
+
+/// The refusal for a dropped git verb, if `words` start with one. `words` are the command line after the global flags.
+pub fn dropped(commands: &[&Command], words: &[String]) -> Option<Failure> {
+    let verb = words.first()?;
+    (kind(commands, verb)? == Kind::Dropped).then(|| {
+        let message = format!("loom-vcs has no `git {verb}`; help git {verb} lists what to run for what you meant");
+        Failure::new(Rule::DroppedCommand, message).with_next(Next::loom_vcs(&["help", "git", verb]))
+    })
+}
+
+/// A line that did not parse. A first word that is neither a command nor a git verb may be a git habit the map does not
+/// list, so the message names `help git` after clap's own suggestion.
+pub fn unparsed(commands: &[&Command], words: &[String], failure: Failure) -> Failure {
+    match words.first() {
+        Some(word) if !word.starts_with('-') && !registered(commands, word) && kind(commands, word).is_none() => {
+            Failure { message: format!("{}; for a git command, see loom-vcs help git", failure.message), ..failure }
+        }
+        _ => failure,
+    }
+}
+
+/// `help git` lists every git verb and its kind; `help git <verb>` that verb.
+fn help_git(_: &Context, args: &ArgMatches) -> Result<Outcome, Failure> {
+    let commands = super::registry();
+    let asked = args.get_one::<String>("verb");
+    let verbs: Vec<&str> = GIT_VERBS.iter().copied().filter(|verb| asked.is_none_or(|asked| verb == asked)).collect();
+    if let (Some(verb), []) = (asked, verbs.as_slice()) {
+        return Err(Failure::new(Rule::Usage, format!("`git {verb}` is not in the map"))
+            .with_next(Next::loom_vcs(&["help", "git"])));
+    }
+    let kinds: Vec<(&str, Kind)> =
+        verbs.iter().map(|verb| (*verb, kind(&commands, verb).expect("a git verb"))).collect();
+    let human = kinds.iter().map(|(verb, kind)| format!("git {verb}: {}\n", kind.name())).collect();
+    let rows = kinds.iter().map(|(verb, kind)| json!({"verb": verb, "kind": kind.name()})).collect::<Vec<Value>>();
     let mut data = serde_json::Map::new();
-    let rows = rows.iter().map(|d| json!({"git": d.git, "instead": d.instead, "why": d.why})).collect::<Vec<Value>>();
-    data.insert("commands".to_owned(), Value::Array(rows));
+    data.insert("verbs".to_owned(), Value::Array(rows));
     Ok(Outcome { data, human, ..Outcome::default() })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::registry;
 
     fn words(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()
     }
 
     #[test]
+    fn a_git_verb_loom_vcs_registers_is_shared_and_every_other_is_dropped() {
+        let commands = registry();
+        let shared: Vec<&str> =
+            GIT_VERBS.iter().copied().filter(|verb| kind(&commands, verb) == Some(Kind::Shared)).collect();
+        assert_eq!(shared, ["status", "diff", "log", "show", "commit", "restore", "revert", "clone", "gc"]);
+        assert_eq!(kind(&commands, "publish"), None);
+        assert_eq!(kind(&commands, "pubish"), None);
+    }
+
+    #[test]
     fn no_argument_changes_the_answer_to_a_dropped_verb() {
+        let commands = registry();
         let lines: &[&[&str]] = &[
             &[],
             &["--dry-run"],
@@ -139,10 +152,10 @@ mod tests {
             &["HEAD~1", "--", "a.rs"],
             &["origin", "main"],
         ];
-        for verb in dropped_commands() {
+        for verb in GIT_VERBS.iter().filter(|verb| kind(&commands, verb) == Some(Kind::Dropped)) {
             for args in lines {
-                let line: Vec<String> = std::iter::once(verb).chain(args.iter().copied()).map(str::to_owned).collect();
-                let failure = dropped(&line).expect(verb);
+                let line: Vec<String> = std::iter::once(*verb).chain(args.iter().copied()).map(str::to_owned).collect();
+                let failure = dropped(&commands, &line).expect(verb);
                 assert_eq!(failure.next, [Next::loom_vcs(&["help", "git", verb])], "{line:?}");
             }
         }
@@ -150,8 +163,9 @@ mod tests {
 
     #[test]
     fn commands_loom_vcs_has_are_not_dropped() {
+        let commands = registry();
         for line in ["commit -m done", "commit --amend", "commit -- --amend", "new", "status", "move @ --onto trunk"] {
-            assert!(dropped(&words(line)).is_none(), "{line}");
+            assert!(dropped(&commands, &words(line)).is_none(), "{line}");
         }
     }
 }

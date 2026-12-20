@@ -110,14 +110,14 @@ impl Ran {
 }
 
 fn execute(commands: &[&Command], argv: &[String], words: &[String], env: &Env) -> Ran {
-    if let Some(failure) = git_map::dropped(words) {
+    if let Some(failure) = git_map::dropped(commands, words) {
         return Ran::unparsed(Err(failure));
     }
     let matches = match parse(commands, argv) {
         Ok(Parsed::Command(matches)) => matches,
         Ok(Parsed::Help(help)) => return Ran::unparsed(Ok(answer("help", help))),
         Ok(Parsed::Version(version)) => return Ran::unparsed(Ok(answer("version", version))),
-        Err(failure) => return Ran::unparsed(Err(failure)),
+        Err(failure) => return Ran::unparsed(Err(git_map::unparsed(commands, words, failure))),
     };
     let globals = Globals::from_matches(&matches);
     let (command, args) = matched(commands, &matches);
@@ -134,12 +134,12 @@ fn execute(commands: &[&Command], argv: &[String], words: &[String], env: &Env) 
     Ran { result, facts: Facts::collect(&ctx), globals: Some(globals), retired }
 }
 
-/// The command a `loom-vcs` line names, if this build would run it: the line parses, names no dropped git form, and
+/// The command a `loom-vcs` line names, if this build would run it: the line parses, names no dropped git verb, and
 /// is not one only the owner can take. Else why not, by rule.
 pub fn runnable<'a>(commands: &[&'a Command], argv: &[String]) -> Result<&'a Command, String> {
     let refused = |failure: Failure| format!("{}: {}", failure.rule.name(), failure.message);
     let (words, _) = globals::strip(argv);
-    if let Some(failure) = git_map::dropped(&words) {
+    if let Some(failure) = git_map::dropped(commands, &words) {
         return Err(refused(failure));
     }
     let command = match parse(commands, argv).map_err(refused)? {
@@ -174,8 +174,10 @@ fn parse(commands: &[&Command], argv: &[String]) -> Result<Parsed, Failure> {
         }
         Err(err) => {
             let text = err.render().to_string();
-            let message = text.lines().next().unwrap_or_default().trim_start_matches("error: ").to_owned();
-            Err(Failure::new(Rule::Usage, message))
+            let mut lines = text.lines();
+            let first = lines.next().unwrap_or_default().trim_start_matches("error: ");
+            let tips = lines.map(str::trim).filter(|line| line.starts_with("tip: "));
+            Err(Failure::new(Rule::Usage, std::iter::once(first).chain(tips).collect::<Vec<_>>().join("; ")))
         }
     }
 }

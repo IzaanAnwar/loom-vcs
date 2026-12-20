@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use common::{Harness, schema_name};
-use loom_vcs::commands::{self, git_map};
+use loom_vcs::commands;
 use loom_vcs::facts::changes::{Backup, BackupWhy, ChangeFacts, Conflict, ConflictKind};
 use serde_json::Value;
 
@@ -35,20 +35,6 @@ fn json_is_answered_even_when_the_line_does_not_parse() {
 }
 
 #[test]
-fn every_dropped_git_command_exits_2_and_names_its_replacement() {
-    let h = Harness::default();
-    for git in git_map::dropped_commands() {
-        let words: Vec<&str> = git.split(' ').collect();
-        let reply = h.json(h.home(), &words);
-        assert_eq!((reply.code, reply.rule()), (2, "dropped-command"), "{git}");
-        assert!(!reply.next().is_empty(), "{git} names a replacement");
-        let (code, _, stderr) = h.human(h.home(), &words);
-        assert_eq!(code, 2);
-        assert!(stderr.contains("next: loom-vcs "), "{git}: {stderr}");
-    }
-}
-
-#[test]
 fn a_dropped_git_line_names_only_help_git_whatever_its_arguments() {
     let h = Harness::default();
     for sample in ["push --dry-run", "pull origin feature", "checkout -b fix", "add -- -odd.rs", "rebase -i HEAD~3"] {
@@ -62,6 +48,22 @@ fn a_dropped_git_line_names_only_help_git_whatever_its_arguments() {
         );
         h.human(h.home(), &line);
     }
+}
+
+#[test]
+fn a_git_verb_is_shared_when_registered_dropped_when_not_and_any_other_word_is_usage() {
+    let h = Harness::default();
+    for verb in ["rm", "tag", "init", "rev-parse", "ls-files", "remote", "config", "blame", "reflog", "clean"] {
+        let reply = h.json(h.home(), &[verb, "-x"]);
+        assert_eq!((reply.code, reply.rule()), (2, "dropped-command"), "{verb}");
+    }
+    for verb in ["status", "commit", "gc"] {
+        assert_ne!(h.json(h.home(), &[verb]).rule(), "dropped-command", "{verb} runs as loom-vcs's own");
+    }
+    let reply = h.json(h.home(), &["pubish"]);
+    assert_eq!(reply.rule(), "usage");
+    let message = reply.json["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("'publish'") && message.contains("help git"), "{message}");
 }
 
 #[test]
@@ -84,19 +86,29 @@ fn version_and_help_answer_without_a_command() {
 }
 
 #[test]
-fn help_git_prints_the_whole_map_or_one_command() {
+fn help_git_lists_every_git_verb_or_one() {
     let h = Harness::default();
     let reply = h.json(h.home(), &["help", "git"]);
     assert_eq!(reply.code, 0);
-    let rows = reply.json["data"]["commands"].as_array().expect("rows");
-    let gits: Vec<&str> = rows.iter().map(|row| row["git"].as_str().expect("git")).collect();
-    assert_eq!(gits, git_map::dropped_commands().collect::<Vec<_>>());
+    let verbs = reply.json["data"]["verbs"].as_array().expect("verbs");
+    for row in verbs {
+        let verb = row["verb"].as_str().expect("verb");
+        let expected = if common::named(&[verb]).is_some() { "shared" } else { "dropped" };
+        assert_eq!(row["kind"], expected, "{verb}");
+        if expected == "dropped" {
+            let reply = h.json(h.home(), &[verb]);
+            assert_eq!((reply.code, reply.rule()), (2, "dropped-command"), "{verb}");
+            let (code, _, stderr) = h.human(h.home(), &[verb]);
+            assert_eq!(code, 2);
+            assert!(stderr.contains(&format!("next: loom-vcs help git {verb}")), "{verb}: {stderr}");
+        }
+    }
+    assert_eq!(verbs.len(), 33);
 
-    let reply = h.json(h.home(), &["help", "git", "checkout"]);
-    assert_eq!(reply.json["data"]["commands"].as_array().expect("rows").len(), 1);
-    let (_, stdout, _) = h.human(h.home(), &["help", "git", "checkout"]);
-    assert!(stdout.contains("git checkout  loom-vcs restore, or copy new"), "{stdout}");
-    assert_eq!(h.json(h.home(), &["help", "git", "status"]).rule(), "usage");
+    let reply = h.json(h.home(), &["help", "git", "status"]);
+    assert_eq!(reply.json["data"]["verbs"], serde_json::json!([{"verb": "status", "kind": "shared"}]));
+    let reply = h.json(h.home(), &["help", "git", "publish"]);
+    assert_eq!((reply.rule(), reply.next()), ("usage", vec![["loom-vcs", "help", "git"].map(str::to_owned).to_vec()]));
 }
 
 #[test]
