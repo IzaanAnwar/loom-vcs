@@ -42,6 +42,10 @@ fn reports_bug(_: &Context, _: &ArgMatches) -> Result<Outcome, Failure> {
     Err(Failure::new(Rule::Bug, "an invariant failed"))
 }
 
+fn refuses_a_write_to_the_past(_: &Context, _: &ArgMatches) -> Result<Outcome, Failure> {
+    Err(Failure::new(Rule::Usage, "past states are read-only"))
+}
+
 fn warns(ctx: &Context, _: &ArgMatches) -> Result<Outcome, Failure> {
     let warning = Warning {
         kind: WarningKind::KeptHasSaves,
@@ -64,6 +68,7 @@ const COMMANDS: &[Command] = &[
     Command::new(&["warns"], "", |c| c, warns),
     Command { from_retired: true, ..Command::new(&["reads"], "", |c| c, warns) },
     Command::new(&["commit"], "", |c| c.arg(Arg::new("message").short('m').required(true)), warns),
+    Command::new(&["diff"], "", |c| c, refuses_a_write_to_the_past),
     Command { from_retired: true, hook: Some(Hook::PreTool), ..Command::new(&["pre-tool-panics"], "", |c| c, panics) },
 ];
 
@@ -212,8 +217,13 @@ fn a_usage_error_on_a_shared_git_verb_names_help_git_and_location_flags_go_befor
         assert_eq!((code, &json["error"]["rule"]), (2, &Value::from("usage")), "{line:?}");
         assert_eq!(json["error"]["next"], serde_json::json!([["loom-vcs", "help", "git", "commit"]]), "{line:?}");
     }
-    let (code, json) = json(&["warns", "-C", "/elsewhere"]);
-    assert_eq!((code, &json["error"]["next"]), (2, &serde_json::json!([])), "only a git verb names help git");
+    let (_, after) = json(&["commit", "-C", "HEAD", "-m", "x"]);
+    let message = after["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("unexpected argument '-C'"), "the parser refuses -C after the verb: {message}");
+    let (code, other) = json(&["warns", "-C", "/elsewhere"]);
+    assert_eq!((code, &other["error"]["next"]), (2, &serde_json::json!([])), "only a git verb names help git");
+    let (code, parsed) = json(&["diff"]);
+    assert_eq!((code, &parsed["error"]["next"]), (2, &serde_json::json!([])), "only a line that does not parse does");
     let ran = run_with(OneCopy { retired: false }, &["-C", "/elsewhere", "commit", "-m", "x"]);
     assert_eq!(ran.printed.code, 0, "{ran:?}", ran = ran.printed);
     assert!(ran.printed.stdout.contains("/elsewhere"), "{}", ran.printed.stdout);

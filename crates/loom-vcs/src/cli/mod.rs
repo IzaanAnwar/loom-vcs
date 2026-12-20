@@ -61,11 +61,10 @@ pub fn run_os(commands: &[&Command], argv: Vec<OsString>, env: &Env) -> Printed 
 pub fn run(commands: &[&Command], argv: &[String], env: &Env) -> Printed {
     let line = globals::strip(argv);
     let words = &line.words;
-    let (mut ran, panic) = match bug::catch(|| execute(commands, argv, &line, env)) {
+    let (ran, panic) = match bug::catch(|| execute(commands, argv, &line, env)) {
         Ok(ran) => (ran, None),
         Err(panic) => (Ran::unparsed(Err(Failure::new(Rule::Bug, "loom-vcs hit a bug"))), Some(panic)),
     };
-    ran.result = ran.result.map_err(|failure| git_map::usage(commands, words, failure));
     let report = match &ran.result {
         Err(failure) if failure.rule == Rule::Bug => {
             let now = (env.now)().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -125,7 +124,7 @@ fn execute(commands: &[&Command], argv: &[String], line: &Line, env: &Env) -> Ra
         Ok(Parsed::Command(matches)) => matches,
         Ok(Parsed::Help(help)) => return Ran::unparsed(Ok(answer("help", help))),
         Ok(Parsed::Version(version)) => return Ran::unparsed(Ok(answer("version", version))),
-        Err(failure) => return Ran::unparsed(Err(failure)),
+        Err(failure) => return Ran::unparsed(Err(git_map::unparsed(commands, words, failure))),
     };
     let globals = Globals::from_matches(&matches);
     let (command, args) = matched(commands, &matches);

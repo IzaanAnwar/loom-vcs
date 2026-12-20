@@ -48,6 +48,8 @@ closed_list! {
         NotConflicted = "not-conflicted",
         /// A git command loom-vcs does not have; `next` names `help git <verb>`, and the error lists what it may mean.
         DroppedCommand = "dropped-command",
+        /// A command this build registers and does not run yet.
+        NotBuilt = "not-built",
         Conflict = "conflict",
         ParentConflict = "parent-conflict",
         /// A resolved file still holds marker lines; `resolve --confirm` accepts them as content.
@@ -92,7 +94,7 @@ impl Rule {
     pub fn exit_code(self) -> u8 {
         match self {
             Rule::Bug => 1,
-            Rule::Usage | Rule::UrlCredentials | Rule::NotConflicted | Rule::DroppedCommand => 2,
+            Rule::Usage | Rule::UrlCredentials | Rule::NotConflicted | Rule::DroppedCommand | Rule::NotBuilt => 2,
             Rule::Conflict | Rule::ParentConflict | Rule::MarkersLeft => 3,
             Rule::CopyBehind
             | Rule::CopyShared

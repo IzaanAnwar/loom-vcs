@@ -78,16 +78,20 @@ fn a_dropped_verb_carries_what_it_may_mean_and_help_git_gives_the_same() {
 }
 
 #[test]
-fn an_example_carries_the_callers_location_flags_which_go_before_the_verb() {
+fn an_example_carries_the_callers_location_flags_given_before_the_verb() {
     let h = Harness::default();
     let reply = h.json(h.home(), &["-C", "../x", "--copy=task", "push", "-C", "y"]);
     let example = &reply.json["error"]["intents"][0]["example"];
     assert_eq!(example, &serde_json::json!(["loom-vcs", "-C", "../x", "--copy=task", "publish"]));
-    let reply = h.json(h.home(), &["commit", "-C", "HEAD"]);
-    assert_eq!(
-        (reply.rule(), reply.next()),
-        ("usage", vec![["loom-vcs", "help", "git", "commit"].map(str::to_owned).to_vec()])
-    );
+}
+
+#[test]
+fn a_command_not_built_yet_says_so_and_names_no_step() {
+    let h = Harness::default();
+    for line in [&["status"][..], &["commit", "-a"]] {
+        let reply = h.json(h.home(), line);
+        assert_eq!((reply.code, reply.rule(), reply.next()), (2, "not-built", vec![]), "{line:?}");
+    }
 }
 
 #[test]

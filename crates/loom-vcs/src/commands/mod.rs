@@ -80,8 +80,8 @@ impl Command {
         Self { path, about, args, run, owner_only: OwnerOnly::Never, from_retired: false, hook: None }
     }
 
-    /// A command whose work is not built yet: it takes any arguments and refuses, so the tree, the git map and every
-    /// `next` already name it.
+    /// A command whose work is not built yet: it takes any arguments and refuses with `not-built`, so the tree, the
+    /// git map and every `next` already name it.
     pub const fn not_built(path: &'static [&'static str], about: &'static str) -> Self {
         Self::new(path, about, any_args, refuse_not_built)
     }
@@ -96,7 +96,7 @@ fn any_args(command: clap::Command) -> clap::Command {
 }
 
 fn refuse_not_built(ctx: &Context, _: &ArgMatches) -> Result<Outcome, Failure> {
-    Err(Failure::new(Rule::Usage, format!("`{}` is not built yet", ctx.command)))
+    Err(Failure::new(Rule::NotBuilt, format!("`{}` is not built yet", ctx.command)))
 }
 
 /// What a command runs with.

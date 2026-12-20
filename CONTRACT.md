@@ -61,7 +61,7 @@ The tests check every `next` any test prints. A process that must be restarted i
 |---|---|---|
 | 0 | Done; anything worth knowing is in `warnings` | |
 | 1 | A bug in loom-vcs; a report was written | `bug` |
-| 2 | The command line is wrong, or names a git command loom-vcs dropped | `usage`, `url-credentials`, `not-conflicted`, `dropped-command` |
+| 2 | The command line is wrong, names a git command loom-vcs dropped, or a command not built yet | `usage`, `url-credentials`, `not-conflicted`, `dropped-command`, `not-built` |
 | 3 | Conflicts: files, a description or parent edges | `conflict`, `parent-conflict`, `markers-left` |
 | 4 | Refused by a rule; `next` names the supported path | `copy-behind`, `copy-shared`, `cwd-retired`, `followed`, `superseded`, `immutable`, `shared-branch`, `built-on-ours`, `branch-orphaned`, `pr-closed`, `protected`, `secret`, `new-path`, `no-description`, `name-taken`, `inside-git`, `git-busy`, `checks-red`, `setup-failed`, `not-owner`, `obstruction`, `store-fs` |
 | 5 | Busy: the store is locked; run again after `retry_after_ms` | `busy`, `stale` |
@@ -82,8 +82,8 @@ writes are refused.
 - **Global flags:** `--json`, `--at-op op` (reads only), `--no-update` and `-q` go before or after the command.
   `-C dir` and `--copy name` say where it runs, and go before it, as git's own `-C` does. After the command, `-C` is
   that command's own flag, so git's `commit -C <commit>` is a usage error, never a folder.
-- **git verbs.** A git verb loom-vcs also has as a command runs as loom-vcs's own, and its usage errors name
-  `["loom-vcs", "help", "git", <verb>]` in `next`. Any other git verb people and agents type exits 2
+- **git verbs.** A git verb loom-vcs also has as a command runs as loom-vcs's own. A line for it that does not
+  parse, such as one with a flag only git has, names `["loom-vcs", "help", "git", <verb>]` in `next`. Any other git verb people and agents type exits 2
   `dropped-command`, whatever its arguments: no argument is read, and no git line is ever answered with a step that
   acts. Its only `next` is `["loom-vcs", "help", "git", <verb>]`, and `intents` lists what the verb may mean, the most
   common first, as `{"intent", "command", "example", "effect"}`:

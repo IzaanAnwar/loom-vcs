@@ -118,15 +118,16 @@ pub fn dropped(commands: &[&Command], words: &[String], location: &[String]) -> 
     Some(Dropped { failure, intents: offered(row(verb)?.intents, location) })
 }
 
-/// A usage error, answered for a git habit. On a shared verb the line may hold a flag or argument only git has, or one
-/// git means otherwise, so it names `help git <verb>`. A first word that is neither a command nor a git verb may be a
-/// git verb the map does not list, so the message names `help git` after clap's own suggestion.
-pub fn usage(commands: &[&Command], words: &[String], failure: Failure) -> Failure {
-    let Some(word) = words.first().filter(|word| failure.rule == Rule::Usage && !word.starts_with('-')) else {
+/// A line that did not parse, answered for a git habit. On a shared verb it may hold a flag or argument only git has,
+/// or one git means otherwise, so it names `help git <verb>`; a command's own refusals once it parsed are its own. A
+/// first word that is neither a command nor a git verb may be a git verb the map does not list, so the message names
+/// `help git` after clap's own suggestion.
+pub fn unparsed(commands: &[&Command], words: &[String], failure: Failure) -> Failure {
+    let Some(word) = words.first().filter(|word| !word.starts_with('-')) else {
         return failure;
     };
     match kind(commands, word) {
-        Some(Kind::Shared) if failure.next.is_empty() => failure.with_next(Next::loom_vcs(&["help", "git", word])),
+        Some(Kind::Shared) => failure.with_next(Next::loom_vcs(&["help", "git", word])),
         None if !registered(commands, word) => {
             Failure { message: format!("{}; for a git command, see loom-vcs help git", failure.message), ..failure }
         }

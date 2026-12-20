@@ -335,6 +335,7 @@
             "url-credentials",
             "not-conflicted",
             "dropped-command",
+            "not-built",
             "conflict",
             "parent-conflict",
             "markers-left",
