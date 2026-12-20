@@ -17,7 +17,7 @@ pub struct Reply {
     pub facts: Facts,
     /// The bug report, when the command hit a bug.
     pub report: Option<PathBuf>,
-    /// What a dropped git verb may mean.
+    /// What a git verb may mean, for a dropped verb or a shared one whose line did not parse.
     pub intents: Vec<Offered>,
 }
 

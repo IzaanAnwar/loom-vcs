@@ -100,38 +100,40 @@ fn offered(intents: &[Intent], location: &[String]) -> Vec<Offered> {
     intents.iter().map(|intent| intent.offered(location)).collect()
 }
 
-/// A dropped git verb's refusal, with what the verb may mean.
-pub struct Dropped {
+/// A refusal of a git habit, with what the verb may mean here.
+pub struct Refusal {
     pub failure: Failure,
     pub intents: Vec<Offered>,
 }
 
 /// The refusal for a dropped git verb, if `words` start with one. `words` are the command line after the global flags,
 /// and `location` the caller's `-C` and `--copy`, which every `loom-vcs` example carries as given.
-pub fn dropped(commands: &[&Command], words: &[String], location: &[String]) -> Option<Dropped> {
+pub fn dropped(commands: &[&Command], words: &[String], location: &[String]) -> Option<Refusal> {
     let verb = words.first()?;
     if kind(commands, verb)? != Kind::Dropped {
         return None;
     }
     let message = format!("loom-vcs has no `git {verb}`; pick what you meant from these");
     let failure = Failure::new(Rule::DroppedCommand, message).with_next(Next::loom_vcs(&["help", "git", verb]));
-    Some(Dropped { failure, intents: offered(row(verb)?.intents, location) })
+    Some(Refusal { failure, intents: offered(row(verb)?.intents, location) })
 }
 
 /// A line that did not parse, answered for a git habit. On a shared verb it may hold a flag or argument only git has,
-/// or one git means otherwise, so it names `help git <verb>`; a command's own refusals once it parsed are its own. A
-/// first word that is neither a command nor a git verb may be a git verb the map does not list, so the message names
-/// `help git` after clap's own suggestion.
-pub fn unparsed(commands: &[&Command], words: &[String], failure: Failure) -> Failure {
-    let Some(word) = words.first().filter(|word| !word.starts_with('-')) else {
-        return failure;
-    };
-    match kind(commands, word) {
-        Some(Kind::Shared) => failure.with_next(Next::loom_vcs(&["help", "git", word])),
-        None if !registered(commands, word) => {
-            Failure { message: format!("{}; for a git command, see loom-vcs help git", failure.message), ..failure }
+/// or one git means otherwise, so it names `help git <verb>` and carries what the verb may mean, as a dropped verb
+/// does; a command's own refusals once it parsed are its own. A first word that is neither a command nor a git verb may
+/// be a git verb the map does not list, so the message names `help git` after clap's own suggestion.
+pub fn unparsed(commands: &[&Command], words: &[String], location: &[String], failure: Failure) -> Refusal {
+    let shared = |verb: &str| kind(commands, verb) == Some(Kind::Shared);
+    match words.first().filter(|word| !word.starts_with('-')) {
+        Some(verb) if shared(verb) => Refusal {
+            failure: failure.with_next(Next::loom_vcs(&["help", "git", verb])),
+            intents: row(verb).map(|row| offered(row.intents, location)).unwrap_or_default(),
+        },
+        Some(word) if !registered(commands, word) && kind(commands, word).is_none() => {
+            let message = format!("{}; for a git command, see loom-vcs help git", failure.message);
+            Refusal { failure: Failure { message, ..failure }, intents: Vec::new() }
         }
-        _ => failure,
+        _ => Refusal { failure, intents: Vec::new() },
     }
 }
 

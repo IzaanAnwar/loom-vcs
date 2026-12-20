@@ -30,7 +30,8 @@ present only when `ok` is true. When `ok` is false, `error` replaces it:
 - `retry` says the same command may succeed if run again; `retry_after_ms` says when, for `busy`.
 - `needs_owner` says only the owner, present at the machine, can take the step that clears it.
 - `report` is the path of the bug report, for `bug` only.
-- `intents` lists what a dropped git verb may mean, and is empty for every other error (see the git verbs rule).
+- `intents` lists what a git verb may mean, on `dropped-command` and on a shared verb's line that does not parse, and
+  is empty for every other error (see the git verbs rule).
 
 `conflicts` lists every conflict in the copy's stack as `{"change", "path", "kind"}`, with `path` set for a file
 conflict only. A conflict's kind is one of `file`, `description`, `parent`. `backups` lists `{"id", "why"}`. A
@@ -83,7 +84,8 @@ writes are refused.
   `-C dir` and `--copy name` say where it runs, and go before it, as git's own `-C` does. After the command, `-C` is
   that command's own flag, so git's `commit -C <commit>` is a usage error, never a folder.
 - **git verbs.** A git verb loom-vcs also has as a command runs as loom-vcs's own. A line for it that does not
-  parse, such as one with a flag only git has, names `["loom-vcs", "help", "git", <verb>]` in `next`. Any other git verb people and agents type exits 2
+  parse, such as one with a flag only git has, names `["loom-vcs", "help", "git", <verb>]` in `next` and carries the
+  verb's `intents`, as below. Any other git verb people and agents type exits 2
   `dropped-command`, whatever its arguments: no argument is read, and no git line is ever answered with a step that
   acts. Its only `next` is `["loom-vcs", "help", "git", <verb>]`, and `intents` lists what the verb may mean, the most
   common first, as `{"intent", "command", "example", "effect"}`:

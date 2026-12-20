@@ -171,7 +171,7 @@ fn a_dropped_verb_answers_the_same_whatever_its_arguments_and_wherever_it_was_ai
 }
 
 #[test]
-fn a_git_only_flag_on_a_shared_verb_names_its_help() {
+fn a_git_only_flag_on_a_shared_verb_names_its_help_and_carries_its_intents() {
     let shared = verbs("shared");
     assert_eq!(shared, ["status", "diff", "log", "show", "commit", "restore", "revert", "clone", "gc"]);
     let built = with_shared_built(&shared);
@@ -180,12 +180,16 @@ fn a_git_only_flag_on_a_shared_verb_names_its_help() {
     let git_only: &[&[&str]] =
         &[&["-a"], &["--oneline"], &["--cached"], &["--staged"], &["-C", "HEAD"], &["HEAD"], &["--", "a.rs"]];
     for verb in &shared {
-        for args in git_only {
-            let line: Vec<String> = [verb.as_str()].iter().chain(args.iter()).map(|w| (*w).to_owned()).collect();
-            let (code, json) = reply_with(&commands, &line);
-            assert_eq!((code, &json["error"]["rule"]), (2, &Value::from("usage")), "{line:?}");
-            assert_eq!(json["error"]["next"], serde_json::json!([["loom-vcs", "help", "git", verb]]), "{line:?}");
-            assert_eq!(json["error"]["intents"], serde_json::json!([]), "{line:?}");
+        for (given, carried) in LOCATIONS {
+            let intents = intents_with(verb, carried);
+            for args in git_only {
+                let line: Vec<String> =
+                    given.iter().chain([&verb.as_str()]).chain(args.iter()).map(|w| (*w).to_owned()).collect();
+                let (code, json) = reply_with(&commands, &line);
+                assert_eq!((code, &json["error"]["rule"]), (2, &Value::from("usage")), "{line:?}");
+                assert_eq!(json["error"]["next"], serde_json::json!([["loom-vcs", "help", "git", verb]]), "{line:?}");
+                assert_eq!(json["error"]["intents"], intents, "{line:?}");
+            }
         }
     }
     let (code, json) = reply_with(&commands, &words(&["-C", "/elsewhere", "commit", "-m", "x"]));

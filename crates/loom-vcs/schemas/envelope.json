@@ -405,7 +405,7 @@
           "items": {
             "$ref": "#/$defs/intent"
           },
-          "description": "What a dropped git verb may mean here; empty for any other error"
+          "description": "What a git verb may mean here, on dropped-command and on a shared verb's line that does not parse; empty for any other error"
         }
       }
     },

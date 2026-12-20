@@ -100,7 +100,7 @@ struct Ran {
     globals: Option<Globals>,
     /// Set when the run was in a folder an update retired, or in a current directory that no longer exists.
     retired: Option<Retired>,
-    /// What a dropped git verb may mean.
+    /// What a git verb may mean, for a dropped verb or a shared one whose line did not parse.
     intents: Vec<Offered>,
 }
 
@@ -124,7 +124,10 @@ fn execute(commands: &[&Command], argv: &[String], line: &Line, env: &Env) -> Ra
         Ok(Parsed::Command(matches)) => matches,
         Ok(Parsed::Help(help)) => return Ran::unparsed(Ok(answer("help", help))),
         Ok(Parsed::Version(version)) => return Ran::unparsed(Ok(answer("version", version))),
-        Err(failure) => return Ran::unparsed(Err(git_map::unparsed(commands, words, failure))),
+        Err(failure) => {
+            let refusal = git_map::unparsed(commands, words, &line.location, failure);
+            return Ran { intents: refusal.intents, ..Ran::unparsed(Err(refusal.failure)) };
+        }
     };
     let globals = Globals::from_matches(&matches);
     let (command, args) = matched(commands, &matches);
