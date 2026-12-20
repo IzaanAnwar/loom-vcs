@@ -23,13 +23,14 @@ present only when `ok` is true. When `ok` is false, `error` replaces it:
 
 ```json
 {"code":4,"rule":"cwd-retired","message":"…","retry":false,"retry_after_ms":null,"needs_owner":false,
- "next":[["cd","/path/to/copy"]],"options":[],"report":null}
+ "next":[["cd","/path/to/copy"]],"options":[],"report":null,"intents":[]}
 ```
 
 - `rule` is one of the closed list below; branch on it, never on `message`.
 - `retry` says the same command may succeed if run again; `retry_after_ms` says when, for `busy`.
 - `needs_owner` says only the owner, present at the machine, can take the step that clears it.
 - `report` is the path of the bug report, for `bug` only.
+- `intents` lists what a dropped git verb may mean, and is empty for every other error (see the git verbs rule).
 
 `conflicts` lists every conflict in the copy's stack as `{"change", "path", "kind"}`, with `path` set for a file
 conflict only. A conflict's kind is one of `file`, `description`, `parent`. `backups` lists `{"id", "why"}`. A
@@ -77,14 +78,26 @@ writes are refused.
 
 ## Rules every command keeps
 
-- **Global flags**, before or after the command: `--json`, `-C dir`, `--copy name`, `--at-op op` (reads only),
-  `--no-update`, `-q`.
-- **git commands loom-vcs dropped** exit 2 `dropped-command`. The map is a closed table of exact forms, and only a
-  listed form fills `next` from its arguments. Any other form (a path without `--`, `--abort` or `--continue`, a
-  range, a reflog name) names `["loom-vcs", "help", "git", <command>]` and no guessed step. Revisions translate only
-  where the meaning is certain: `HEAD~n` is `@` with n+1 dashes, since git's `HEAD` is the change below the working
-  one; trunk's names are `trunk`; `origin/<b>` is `<b>@origin`. Everything after `--` is a path. `loom-vcs help git`
-  prints the map, and `help git <command>` that command's forms.
+- **Global flags:** `--json`, `--at-op op` (reads only), `--no-update` and `-q` go before or after the command.
+  `-C dir` and `--copy name` say where it runs, and go before it, as git's own `-C` does. After the command, `-C` is
+  that command's own flag, so git's `commit -C <commit>` is a usage error, never a folder.
+- **git verbs.** A git verb loom-vcs also has as a command runs as loom-vcs's own, and its usage errors name
+  `["loom-vcs", "help", "git", <verb>]` in `next`. Any other git verb people and agents type exits 2
+  `dropped-command`, whatever its arguments: no argument is read, and no git line is ever answered with a step that
+  acts. Its only `next` is `["loom-vcs", "help", "git", <verb>]`, and `intents` lists what the verb may mean, the most
+  common first, as `{"intent", "command", "example", "effect"}`:
+  - `intent` is what was meant, `command` the command that does it, and `effect` what it does where that differs
+    from git;
+  - `example` is a whole command line with `<placeholders>` to fill in. A `loom-vcs` example carries the caller's
+    `-C` and `--copy` as given, so it acts where the caller's line would have;
+  - when no command does it yet, `example` is `null` and `available` says when one comes;
+  - a shell answer has `"kind": "shell"`, and is never a step;
+  - an example only the owner can run has `"needs_owner": true`.
+
+  `help git <verb>` prints the same list, and with `--json` gives it as `data.intents`, in the same shape, with
+  `data.verb` and `data.kind` (`shared` or `dropped`). `help git` alone says how loom-vcs differs from git, lists
+  what git users most often mean, and gives every verb's kind in `data.verbs`. A first word that is neither a command
+  nor a git verb is a `usage` error that keeps the parser's suggestion and names `help git`.
 - **Owner-only commands** (`gc`, `undo --any-actor`, `abandon --force`) need the owner present at the machine, through
   the operating system's presence check. No flag skips it. Where no check is available they refuse with exit 4
   `not-owner` and `needs_owner: true`.

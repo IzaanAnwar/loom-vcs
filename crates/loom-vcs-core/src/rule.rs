@@ -46,7 +46,7 @@ closed_list! {
         Usage = "usage",
         UrlCredentials = "url-credentials",
         NotConflicted = "not-conflicted",
-        /// A git command loom-vcs does not have; `next` names the replacement.
+        /// A git command loom-vcs does not have; `next` names `help git <verb>`, and the error lists what it may mean.
         DroppedCommand = "dropped-command",
         Conflict = "conflict",
         ParentConflict = "parent-conflict",
