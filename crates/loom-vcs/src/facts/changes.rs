@@ -55,6 +55,8 @@ closed_list! {
         NeverPublished = "never-published",
         /// A commit already on trunk that a merge of operations rewrote; the original is kept.
         RewrittenImmutable = "rewritten-immutable",
+        /// The copy's edits, kept when a change that is not ours has two visible commits, so neither is built on.
+        ForeignDivergent = "foreign-divergent",
     }
 }
 

@@ -60,5 +60,8 @@ fn conflict_kinds_and_backup_reasons_match_the_schema_and_the_contract() {
     let whys = names(BackupWhy::ALL, BackupWhy::name);
     assert_eq!(schema_enum("/$defs/backup/properties/why"), whys);
     assert_eq!(contract_list("A backup's why is one of"), whys);
-    assert!(whys.contains(&"rewritten-immutable".to_owned()) && !whys.contains(&"change-divergent".to_owned()));
+    for kept in ["rewritten-immutable", "foreign-divergent"] {
+        assert!(whys.contains(&kept.to_owned()), "{kept}");
+    }
+    assert!(!whys.contains(&"change-divergent".to_owned()));
 }

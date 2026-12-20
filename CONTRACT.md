@@ -34,7 +34,8 @@ present only when `ok` is true. When `ok` is false, `error` replaces it:
 
 `conflicts` lists every conflict in the copy's stack as `{"change", "path", "kind"}`, with `path` set for a file
 conflict only. A conflict's kind is one of `file`, `description`, `parent`. `backups` lists `{"id", "why"}`. A
-backup's why is one of `foreign`, `ignored`, `change-gone`, `never-published`, `rewritten-immutable`.
+backup's why is one of `foreign`, `ignored`, `change-gone`, `never-published`, `rewritten-immutable`,
+`foreign-divergent`.
 
 `--version` answers with `data.version`, and `--help`, `help` and `help <command>` with `data.help`, without running a
 command.

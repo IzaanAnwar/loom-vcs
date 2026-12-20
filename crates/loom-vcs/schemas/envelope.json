@@ -497,7 +497,8 @@
             "ignored",
             "change-gone",
             "never-published",
-            "rewritten-immutable"
+            "rewritten-immutable",
+            "foreign-divergent"
           ]
         }
       }
