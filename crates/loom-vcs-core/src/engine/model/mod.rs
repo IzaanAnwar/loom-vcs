@@ -1158,6 +1158,34 @@ mod tests {
         assert_eq!(store.store.head().unwrap(), head, "a read published nothing");
     }
 
+    /// A commit under a tag is immutable whether git names the tag (`refs/tags/..`) or the store does (a local tag):
+    /// rewriting or hiding it is refused, and nothing is published.
+    #[test]
+    fn a_commit_under_a_git_tag_or_a_local_tag_is_immutable() {
+        for git_tag in [true, false] {
+            let (_dir, store) = store();
+            let p = prov();
+            let root = store.root_commit_id();
+            let a = store.write_change(&Rev::Commit(&root), &[("f", Some(b"a"))], "a", &p).unwrap();
+            let b = store.write_change(&Rev::Commit(&a.commit_id), &[("g", Some(b"b"))], "b", &p).unwrap();
+            let writer = store.write(&p).unwrap();
+            let mut tx = writer.head.start_transaction();
+            let target = jj_lib::op_store::RefTarget::normal(CommitId::try_from_hex(&b.commit_id).unwrap());
+            match git_tag {
+                true => tx.repo_mut().set_git_ref_target(jj_lib::ref_name::GitRefName::new("refs/tags/v1"), target),
+                false => tx.repo_mut().set_local_tag_target(RefName::new("v1"), target),
+            }
+            writer.commit(tx, "tag").unwrap();
+            let head = store.store.head().unwrap();
+
+            let moved = store.rebase(&Rev::Change(&b.change_id), &Rev::Commit(&root), &p);
+            assert!(matches!(moved, Err(Error::Immutable(_))), "git tag {git_tag}: {moved:?}");
+            let hidden = store.abandon(&Rev::Change(&a.change_id), &p);
+            assert!(matches!(hidden, Err(Error::Immutable(_))), "git tag {git_tag}: {hidden:?}");
+            assert_eq!(store.store.head().unwrap(), head, "nothing published");
+        }
+    }
+
     /// An operation becomes current only through `HEAD`: jj's own publish is refused.
     #[test]
     fn a_stray_publish_of_an_operation_fails_publishes_nothing_and_a_full_check_lists_it() {
