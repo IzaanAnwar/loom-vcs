@@ -120,6 +120,56 @@ fn a_commit_of_ours_on_someone_elses_branch_is_immutable_and_one_on_our_publishe
 /// Random writes through every path the publisher serves, some of them naming hidden, foreign or landed commits:
 /// after each, every change of ours has at most one visible commit, every earlier version stays hidden, every commit
 /// another store wrote stays as it was, and a refused write changed nothing.
+/// Another version of a live change of ours, brought by an import, is refused as a bug until the fetch rules land it
+/// (never mixed in), and the refused import leaves no keep ref: one the next write placed would keep commits nothing
+/// names, for good.
+#[test]
+fn an_import_of_another_version_of_a_live_change_of_ours_is_refused_and_leaves_no_keep_ref() {
+    let env = Env::new(BackendKind::Git);
+    let change = env.write(&env.root(), "a.txt", "ours");
+    let twin_root = env.dir.path().join("twin");
+    copy_tree(env.store.root(), &twin_root);
+    let twin = Repo::open(&twin_root, &common::opts(9)).unwrap();
+    let under = twin.write_change(&Rev::Commit(&env.root()), &[("b.txt", Some(b"b"))], "under", &prov()).unwrap();
+    twin.rebase(&Rev::Change(&change.change_id), &Rev::Commit(&under.commit_id), &prov()).unwrap();
+    let other_version = twin.show(&Rev::Change(&change.change_id)).unwrap().commit_id;
+    let bundle = env.dir.path().join("twin.bundle");
+    twin.bundle_export(&Rev::Commit(&other_version), &[], &bundle).unwrap();
+    let before = env.state();
+
+    let err = env.store.bundle_import(&bundle, &prov()).unwrap_err();
+    assert!(matches!(err, Error::Bug(_)), "{err}");
+    assert_eq!(env.state(), before, "nothing published");
+    env.write(&env.root(), "c.txt", "a later write");
+    let kept = keep_refs(env.store.root());
+    for id in [&other_version, &under.commit_id] {
+        assert!(!kept.iter().any(|name| name.ends_with(id.as_str())), "{id} kept: {kept:?}");
+    }
+}
+
+/// The keep refs in the store's git directory.
+fn keep_refs(store: &Path) -> Vec<String> {
+    let out = std::process::Command::new("git")
+        .args(["--git-dir", &store.join("bridge").display().to_string(), "for-each-ref", "--format=%(refname)"])
+        .arg("refs/jj/keep/")
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().lines().map(str::to_string).collect()
+}
+
+/// A copy of a directory tree's directories and files, as a person copying a store to another device would make.
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let (kind, target) = (entry.file_type().unwrap(), to.join(entry.file_name()));
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
 #[test]
 fn every_write_keeps_one_visible_commit_per_change_of_ours_and_never_rewrites_theirs() {
     for seed in 0..4 {

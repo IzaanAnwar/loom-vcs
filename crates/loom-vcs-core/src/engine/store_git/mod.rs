@@ -382,7 +382,8 @@ impl GitStore {
         git_cmd::run_with_input(&self.git_dir, args, tips.as_bytes()).map(drop)
     }
 
-    /// Takes in commits that `git` put into the store, which need a keep ref like those jj writes.
+    /// Takes in commits that `git` put into the store, which need a keep ref like those jj writes. Called under the
+    /// writer that publishes them, so a write it refuses forgets the keep refs with the rest.
     pub(crate) fn keep_imported(&self, tips: &[CommitId]) -> Result<()> {
         self.backend.git().import_head_commits(tips).ctx("recording the imported commits")?;
         tips.iter().for_each(|tip| self.durability.keep_ref(&tip.hex()));
@@ -583,7 +584,7 @@ impl GitStore {
     }
 
     /// Copies the commit that `git_ref` names in the repository at `path`, with all its ancestors, and keeps it under
-    /// `kept`. That repository is only read.
+    /// `kept`. That repository is only read. The caller takes the commit in with `keep_imported` under its writer.
     pub(crate) fn import_git(&self, path: &Path, git_ref: &str, kept: &str) -> Result<CommitId> {
         let repo = crate::engine::bridge::open_git_readonly(path)?;
         let tip = repo
@@ -613,7 +614,6 @@ impl GitStore {
         }
         self.set_refs(&[(kept.to_string(), id.hex())])?;
         kill_point("import.fetched");
-        self.keep_imported(std::slice::from_ref(&id))?;
         Ok(id)
     }
 

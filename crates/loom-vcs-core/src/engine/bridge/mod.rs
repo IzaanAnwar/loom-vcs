@@ -41,6 +41,7 @@ impl Repo {
         let kept = format!("refs/loom-vcs/import/{bookmark}");
         let commit_id = self.git_store().import_git(git_path, git_ref, &kept)?;
         let writer = self.write(provenance)?;
+        self.git_store().keep_imported(std::slice::from_ref(&commit_id))?;
         let commit = writer.head.store().get_commit(&commit_id).ctx("reading the imported commit")?;
         let mut tx = writer.head.start_transaction();
         block_on(tx.repo_mut().add_head(&commit)).ctx("adding the imported commit")?;
@@ -94,8 +95,8 @@ impl Repo {
         git_cmd::run(git_dir, &args).map(drop)
     }
 
-    /// Imports a bundle from another store. Every commit in it becomes visible; a change edited on both sides shows
-    /// as one change with two commits (divergent), never as an overwrite.
+    /// Imports a bundle from another store. Every commit in it becomes visible. A bundle that brings another version of
+    /// a live change of ours is refused as a bug and publishes nothing, until the fetch rules land such a version.
     pub fn bundle_import(&self, bundle_path: &Path, provenance: &Provenance) -> Result<Vec<ChangeInfo>> {
         let store = self.git_store();
         // Only the objects: refs to them are made once all of them are known to be there.
@@ -118,8 +119,8 @@ impl Repo {
                 )));
             }
         }
-        store.keep_imported(&ids)?;
         let writer = self.write(provenance)?;
+        store.keep_imported(&ids)?;
         let mut tx = writer.head.start_transaction();
         let mut commits = vec![];
         for id in &ids {
