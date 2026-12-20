@@ -197,7 +197,8 @@ const MERGE_INTO: Intent = runs(
     "merge another branch into this work",
     "new",
     &["new", "@", "<rev>"],
-    "new starts a change whose parents are the working change and <rev>; git's origin/<branch> is <branch>@origin",
+    "new starts a change whose parents are the working change and <rev>, and the copy moves onto it; run update to \
+     bring the merged files. git's origin/<branch> is <branch>@origin",
 );
 const RESOLVE: Intent = runs(
     "deal with conflicts",

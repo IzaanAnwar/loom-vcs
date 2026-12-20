@@ -271,6 +271,12 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_says_its_files_come_with_update() {
+        let merge = intents("merge").iter().find(|intent| intent.command == "new").expect("merge into this work");
+        assert!(merge.effect.contains("run update"), "{}", merge.effect);
+    }
+
+    #[test]
     fn an_intent_names_its_own_command_and_every_verb_has_one() {
         let commands = registry();
         for row in GIT_VERBS {
