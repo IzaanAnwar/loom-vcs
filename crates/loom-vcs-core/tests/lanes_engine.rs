@@ -360,7 +360,10 @@ fn a_write_through_a_live_mapping_reaches_the_change_while_the_record_holds() {
     drop(file);
     unsafe { std::ptr::copy_nonoverlapping(b"mmmm".as_ptr(), mapped.cast::<u8>(), 4) };
 
-    assert_eq!(saved_reads(&mut store, copy), 1, "only the mapped file is read");
+    // Linux moves the stamps at the first write to a clean page, so the save reads the file before the look names it,
+    // and again once it does: a later write to the dirty page would move nothing.
+    let reads = if cfg!(target_os = "linux") { 2 } else { 1 };
+    assert_eq!(saved_reads(&mut store, copy), reads, "only the mapped file is read");
     assert_eq!(store.change_file("a.txt").as_deref(), Some("mmmm"));
     unsafe { libc::munmap(mapped, 4) };
 }
@@ -392,9 +395,9 @@ fn a_generation_the_update_s_look_sees_held_is_read_before_the_update_ends() {
     assert_eq!(store.read(copy, "a.txt").as_deref(), Some("4"));
 }
 
-/// A write through a shared mapping of the live generation moves no stamp, and the look that names the file ends after
-/// the save: the build writes the file from the target instead of keeping its clone, and the capture of the
-/// generation the exchange retires reads it, wherever that generation now is.
+/// A write through a shared mapping of the live generation may move no stamp (on APFS none until the mapping goes), and
+/// the look that names the file ends after the save: the build writes the file from the target instead of keeping its
+/// clone, and the capture of the generation the exchange retires reads it, wherever that generation now is.
 #[cfg(all(unix, feature = "test-fault"))]
 #[test]
 fn a_write_through_a_mapping_during_an_update_is_left_out_of_the_build_and_carried_after_the_exchange() {
@@ -417,7 +420,8 @@ fn a_write_through_a_mapping_during_an_update_is_left_out_of_the_build_and_carri
     run_to(&mut run, Step::Act);
     let paused = run.pause();
     let next = store.lane(copy).pending.unwrap().next.unwrap().binding;
-    assert_eq!(store.read_generation(&next, "a.txt").as_deref(), Some("aaaa"), "written from the target");
+    let saved = store.change_file("a.txt");
+    assert_eq!(store.read_generation(&next, "a.txt"), saved, "written from the target, never the clone");
     store.lanes().resume(paused).finish().unwrap();
     assert_eq!(store.change_file("a.txt").as_deref(), Some("mmmm"));
     assert_eq!(store.read(copy, "b.txt").as_deref(), Some("moved"));
