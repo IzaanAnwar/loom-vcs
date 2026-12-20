@@ -22,7 +22,8 @@ pub enum ChangeTree {
     /// One visible commit, with this tree, that no save may rewrite: it is on trunk, a tag or someone else's branch,
     /// or another store wrote it. A capture is kept whole in a backup instead.
     Immutable(TreeId),
-    /// Several visible commits, from a fetch of rewritten history: loom never picks one.
+    /// Several visible commits, none of them ours: another store rewrote a change a copy follows. loom never picks
+    /// one; a capture is kept whole in a backup until a person does.
     Divergent,
     /// No visible commit: the change was abandoned and no rewrite gave the lane a new one.
     Gone,

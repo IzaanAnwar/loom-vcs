@@ -15,7 +15,7 @@ use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::transaction::Transaction;
 
 use self::trees::JjTrees;
-use super::model::{Immutable, Provenance, Repo, apply_capture, only_commit, save_tree, write_backup};
+use super::model::{Immutable, Provenance, Repo, apply_capture, save_tree, visible_commits, write_backup};
 use super::store_git::head::StoreHead;
 use super::store_git::locks::StoreLock;
 use super::store_git::nodes::DiskNodes;
@@ -109,14 +109,16 @@ impl JjHistory {
     }
 }
 
-/// Applies one capture to its change's one commit; `false` when the change has none, and a backup must keep it.
+/// Applies one capture to its change's one commit; `false` when the change has none, or several (another store
+/// rewrote it, and no version is picked), and a backup must keep it.
 fn carried(trees: &JjTrees, tx: &mut Transaction, immutable: &Immutable, carry: &Carry) -> Result<bool> {
     let change = jj_lib::backend::ChangeId::from_bytes(carry.change.as_bytes());
-    let Some(id) = only_commit(tx.repo(), &change)? else { return Ok(false) };
-    if immutable.contains(&id)? {
+    let visible = visible_commits(tx.repo(), &change)?;
+    let [id] = visible.as_slice() else { return Ok(false) };
+    if immutable.contains(id)? {
         return Err(Error::Immutable(format!("change {} is not ours to rewrite", change.reverse_hex())));
     }
-    let commit = tx.repo().store().get_commit(&id).ctx("reading a change")?;
+    let commit = tx.repo().store().get_commit(id).ctx("reading a change")?;
     let tree = apply_capture(&commit.tree(), trees.merged(&carry.base)?, &trees.merged(&carry.captured)?)?;
     if tree.tree_ids() != commit.tree_ids() {
         save_tree(tx.repo_mut(), &commit, tree)?;
@@ -157,9 +159,26 @@ impl History for JjHistory {
     fn change_tree(&self, at: &Head, change: &ChangeId) -> Result<ChangeTree> {
         let repo = self.history_at(at)?;
         let change = jj_lib::backend::ChangeId::from_bytes(change.as_bytes());
-        let Some(id) = only_commit(repo.as_ref(), &change)? else { return Ok(ChangeTree::Gone) };
+        let immutable = Immutable::of(repo.as_ref(), self.repo.git_store())?;
+        let id = match visible_commits(repo.as_ref(), &change)?.as_slice() {
+            [] => return Ok(ChangeTree::Gone),
+            [id] => id.clone(),
+            // Legal only for a change another store rewrote (I1 counts ours): no version is picked.
+            more => {
+                for id in more {
+                    if !immutable.contains(id)? {
+                        return Err(Error::Bug(format!(
+                            "change {} has {} visible commits",
+                            change.reverse_hex(),
+                            more.len()
+                        )));
+                    }
+                }
+                return Ok(ChangeTree::Divergent);
+            }
+        };
         let tree = self.trees.intern(&repo.store().get_commit(&id).ctx("reading a change")?.tree())?;
-        match Immutable::of(repo.as_ref(), self.repo.git_store())?.contains(&id)? {
+        match immutable.contains(&id)? {
             true => Ok(ChangeTree::Immutable(tree)),
             false => Ok(ChangeTree::One(tree)),
         }

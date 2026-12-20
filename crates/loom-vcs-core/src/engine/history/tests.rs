@@ -527,3 +527,38 @@ fn two_copies_of_one_change_that_disagree_leave_one_commit_with_a_conflict() {
         assert!(sides.contains(&Some(side.as_bytes().to_vec())), "{side:?} is a side: {sides:?}");
     }
 }
+
+/// A change another store rewrote shows both its versions here, as two commits neither of which is ours. That is no
+/// bug: the change reads as divergent, no version is picked, and a capture into it is kept whole in a backup.
+#[test]
+fn a_change_another_store_rewrote_is_divergent_here_and_a_save_into_it_is_backed_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = |name: &str, seed: u64| {
+        let opts = StoreOptions { id_seed: Some(seed), ..opts() };
+        Repo::init(&dir.path().join(name), BackendKind::Git, &opts).unwrap()
+    };
+    let (a, b) = (store("a", 1), store("b", 2));
+    let (change, letters) = new_change(&a, &[("a", Some(b"0"))]);
+    let send = |rev: &Rev<'_>, name: &str| {
+        let bundle = dir.path().join(name);
+        a.bundle_export(rev, &[], &bundle).unwrap();
+        b.bundle_import(&bundle, &Default::default()).unwrap();
+    };
+    send(&Rev::Change(&letters), "one.bundle");
+    let root = a.root_commit_id();
+    let under = a.write_change(&Rev::Commit(&root), &[("u", Some(b"u"))], "under", &Default::default()).unwrap();
+    a.rebase(&Rev::Change(&letters), &Rev::Commit(&under.commit_id), &Default::default()).unwrap();
+    send(&Rev::Change(&letters), "two.bundle");
+    assert_eq!(b.change_commits(&letters).unwrap().len(), 2);
+
+    let mut history = JjHistory::new(b, Default::default());
+    let head = history.head().unwrap();
+    assert_eq!(history.change_tree(&head, &change).unwrap(), ChangeTree::Divergent);
+    let base = history.trees_mut().empty_tree().unwrap();
+    let captured = history.trees_mut().edit(&base, &[("s.txt".into(), Some(File::normal(b"saved".to_vec())))]).unwrap();
+    let carry = Carry { change: change.clone(), base, captured: captured.clone() };
+    let edit = Edit { lanes: head.lanes, carries: vec![carry], backups: vec![] };
+    assert!(matches!(history.publish(&head, edit).unwrap(), Published::Done(_)));
+    assert_eq!(history.backups().unwrap(), vec![captured]);
+    assert_eq!(history.repo().change_commits(&letters).unwrap().len(), 2, "no version picked");
+}
