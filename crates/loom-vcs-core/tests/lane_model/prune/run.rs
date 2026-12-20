@@ -176,7 +176,7 @@ impl PruneModel {
                 run.step = step;
                 s.run = Some(run);
             }
-            None if self.replay => s.last_left = run.left_by,
+            None if self.replay.is_some() => s.last_left = run.left_by,
             None => {}
         }
     }
@@ -456,7 +456,7 @@ impl PruneModel {
             }
             Weakening::NoReadCheck => (opened.identity, Captured::Saved { ctime: after.ctime }),
             Weakening::NoRacyRule => (opened.identity, prune::admit(&read(0))),
-            _ => (opened.identity, prune::admit(&read(if self.replay { 0 } else { 1 }))),
+            _ => (opened.identity, prune::admit(&read(if self.stamps_count_writes() { 0 } else { 1 }))),
         }
     }
 

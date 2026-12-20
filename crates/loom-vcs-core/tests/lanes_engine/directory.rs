@@ -50,10 +50,15 @@ impl Directory {
 
     /// Where a generation is now: at its copy's name, in its area, or wherever a test moved it.
     pub fn generation(&self, generation: &Binding) -> PathBuf {
+        self.find(generation).expect("the generation is at a name, in its area or where a test moved it")
+    }
+
+    /// Where a generation is now, if anywhere: a prune that freed it left it nowhere.
+    fn find(&self, generation: &Binding) -> Option<PathBuf> {
         if let Some((_, path)) = self.moved.borrow().iter().find(|(moved, _)| moved == generation) {
-            return path.clone();
+            return Some(path.clone());
         }
-        self.finder.find_generation(generation).unwrap().expect("the generation is at a name or in its area")
+        self.finder.find_generation(generation).unwrap()
     }
 
     /// Moves whatever is at `path` out of loom's folders, as a process taking it for itself would, and says where.
@@ -69,7 +74,7 @@ impl Directory {
     }
 
     fn read_as_owner(&self, generation: &Binding, path: &str) -> Option<FileBytes> {
-        let file = self.generation(generation).join(path);
+        let file = self.find(generation)?.join(path);
         if !self.unreadable.borrow().iter().any(|(g, p)| g == generation && p == path) {
             return read_file(&file);
         }

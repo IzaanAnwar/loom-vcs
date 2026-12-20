@@ -44,6 +44,7 @@ use self::binding::Place;
 use self::identity::{AreaId, Identity};
 use self::ignores::{Caches, IgnoreRules};
 pub use self::probe::Probe;
+pub use self::prune::PRUNE_GRANULE;
 #[cfg(feature = "test-fault")]
 pub use self::read::counting_reads;
 use self::sys::Dir;

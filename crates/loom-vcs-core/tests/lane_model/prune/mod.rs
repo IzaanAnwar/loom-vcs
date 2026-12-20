@@ -170,11 +170,20 @@ pub enum Weakening {
 pub struct PruneModel {
     pub scenario: Scenario,
     pub weakening: Weakening,
-    /// Only what the memory backend can do, where it can do it, so a path can be replayed through the engine: events
-    /// between two of the engine's steps or at one of the backend's hooks, a clock that every write moves on, as the
-    /// backend's stamps do, no granule, a lane capture whole and only where the engine does not hold the copy lock,
-    /// and kills but no power cuts.
-    pub replay: bool,
+    /// Only what this backend can do, where it can do it, so a path can be replayed through the engine over it:
+    /// events between two of the engine's steps or at one of the backend's hooks, a lane capture whole and only where
+    /// the engine does not hold the copy lock, and kills but no power cuts.
+    pub replay: Option<Backend>,
+}
+
+/// The backend a path is replayed through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// A clock that every write moves on, as the backend's stamps do, and no granule.
+    Memory,
+    /// The machine's clock, which a read compares stamps with to a granule, and which the replay moves only between
+    /// two of the engine's steps.
+    Directory,
 }
 
 /// Places a swap exchanges with the file outside.
@@ -348,7 +357,17 @@ impl PruneModel {
             Scenario::Cut => (1, 1, 1, 1),
             Scenario::Unreadable => (1, 1, 0, 0),
         };
-        if self.replay { (events, 0, 0, kills) } else { (events, ticks, cuts, kills) }
+        match self.replay {
+            None => (events, ticks, cuts, kills),
+            Some(Backend::Memory) => (events, 0, 0, kills),
+            Some(Backend::Directory) => (events, ticks, 0, kills),
+        }
+    }
+
+    /// Whether every write moves the clock on and a read sees a write by its stamp alone, as the memory backend's
+    /// stamps are.
+    pub(super) fn stamps_count_writes(&self) -> bool {
+        self.replay == Some(Backend::Memory)
     }
 
     fn initial(&self) -> State {
@@ -435,7 +454,7 @@ impl PruneModel {
             Scenario::Cut => actions.extend([Action::Write(NAME_A), Action::Plant, Action::Swap(Spot::A)]),
             Scenario::Unreadable => actions.extend([Action::Write(NAME_C), Action::Plant]),
         }
-        if self.replay {
+        if self.replay.is_some() {
             let meet = s.run.as_ref().map_or(Meet::Between { copy_locked: false }, Run::meet);
             let events: Vec<Action> = actions.drain(from..).filter(|event| replayable(s, *event, meet)).collect();
             actions.extend(events);
@@ -463,11 +482,11 @@ impl Model for PruneModel {
         if s.events_left > 0 {
             self.events(s, actions);
         }
-        if s.ticks_left > 0 {
+        let between = s.run.as_ref().is_none_or(|run| matches!(run.meet(), Meet::Between { .. }));
+        if s.ticks_left > 0 && (self.replay.is_none() || between) {
             actions.push(Action::Tick);
         }
-        let killable = !self.replay || s.run.as_ref().is_some_and(|run| matches!(run.meet(), Meet::Between { .. }));
-        if s.kills_left > 0 && s.run.is_some() && killable {
+        if s.kills_left > 0 && s.run.is_some() && (self.replay.is_none() || between) {
             actions.push(Action::Kill);
         }
         if s.cuts_left > 0 {
@@ -576,7 +595,7 @@ impl PruneModel {
     }
 }
 
-/// Whether the memory backend can do `event` where the replayed engine is: between two steps, directly, except a lane
+/// Whether a backend can do `event` where the replayed engine is: between two steps, directly, except a lane
 /// operation while the engine holds the copy lock; at the read hook, a write to the file being read; at the root's
 /// hook, a write or a plant. It names a file by its path and a slot's entry by the slot, so only a swap of the
 /// generation itself out of its slot, and no mount or second name, has a counterpart.

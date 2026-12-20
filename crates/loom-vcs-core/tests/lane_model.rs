@@ -12,6 +12,10 @@ mod divergence;
 mod fixture;
 #[path = "lane_model/ns.rs"]
 mod ns;
+#[cfg(all(unix, feature = "test-fault"))]
+#[path = "lanes_engine/directory.rs"]
+#[allow(dead_code)]
+mod on_disk;
 #[path = "lane_model/progress.rs"]
 mod progress;
 #[path = "lane_model/prune/mod.rs"]
@@ -25,7 +29,7 @@ use loom_vcs_core::lanes::engine::{PruneStep, Step as EngineStep};
 use stateright::{Checker, Expectation, HasDiscoveries, Model as _, Path};
 
 use self::progress::ProgressModel;
-use self::prune::replay::InMemory;
+use self::prune::replay::{InMemory, World as PruneWorld};
 use self::prune::{PruneModel, Scenario as PruneScenario, Weakening as PruneWeakening};
 use self::publish::{Action, PublishModel, Scenario, Weakening, World};
 
@@ -213,12 +217,12 @@ const PRUNE_SCENARIOS: [PruneScenario; 4] =
     [PruneScenario::Names, PruneScenario::Writes, PruneScenario::Cut, PruneScenario::Unreadable];
 
 fn prune(scenario: PruneScenario, weakening: PruneWeakening) -> impl Checker<PruneModel> {
-    let model = PruneModel { scenario, weakening, replay: false };
+    let model = PruneModel { scenario, weakening, replay: None };
     measured(&format!("{model:?}"), || model.checker().threads(2).spawn_bfs().join())
 }
 
 fn prune_until(scenario: PruneScenario, weakening: PruneWeakening, property: &'static str) -> impl Checker<PruneModel> {
-    let model = PruneModel { scenario, weakening, replay: false };
+    let model = PruneModel { scenario, weakening, replay: None };
     measured(&format!("{model:?} until {property:?}"), || {
         let until = HasDiscoveries::AnyOf(BTreeSet::from([property]));
         model.checker().finish_when(until).threads(2).spawn_bfs().join()
@@ -288,16 +292,10 @@ fn a_file_a_backup_missed_is_left_and_nothing_is_lost() {
     assert!(checker.discovery("not saved left").is_some(), "the walk never met a file the backup missed");
 }
 
-/// The path to each example the replay mode reaches, run again through the engine's stepped prune over the memory
-/// backend: the model and the engine agree on the record, the generation's place and files, and the change, wherever
-/// they meet. The other examples are out of the replay mode's reach: the memory backend has no swap at a path, mount
-/// or granule (the swaps in the gap, swapped before open, other mount, racy), no hook inside the walk's removal (a
-/// write in the gap), and kills only between steps, never between a mistaken move and the move back (stranded by a
-/// kill; the engine's own test stops it at that hook).
-#[test]
-fn the_engine_follows_the_prune_model_on_each_example() {
+/// Examples the replay mode reaches on every backend.
+const PRUNE_EXAMPLES: [(PruneScenario, &str); 17] = {
     use PruneScenario::{Cut, Names, Unreadable, Writes};
-    let cases = [
+    [
         (Names, "freed"),
         (Names, "moved back"),
         (Names, "stranded reported"),
@@ -315,14 +313,34 @@ fn the_engine_follows_the_prune_model_on_each_example() {
         (Writes, "held kept"),
         (Cut, "resumed after removal began"),
         (Unreadable, "unreadable left"),
-    ];
-    for (scenario, example) in cases {
-        let model = PruneModel { scenario, weakening: PruneWeakening::None, replay: true };
+    ]
+};
+
+/// The path to each example, from the replay mode that keeps to what `W`'s backend can do, run again through the
+/// engine's stepped prune over that backend: the model and the engine agree on the record, the generation's place and
+/// files, and the change, wherever they meet.
+fn the_engine_follows<W: PruneWorld>(examples: &[(PruneScenario, &'static str)]) {
+    for &(scenario, example) in examples {
+        let model = PruneModel { scenario, weakening: PruneWeakening::None, replay: Some(W::BACKEND) };
         let path = prune_path_to(model, example);
-        if let Err(divergence) = prune::replay::replay::<InMemory>(scenario, &path) {
+        if let Err(divergence) = prune::replay::replay::<W>(scenario, &path) {
             panic!("{scenario:?}, {example:?}: {divergence:?}\n{}", prune::replay::describe(&path));
         }
     }
+}
+
+/// The memory backend reaches the examples above only: it has no swap at a path, mount or granule (the swaps in the
+/// gap, swapped before open, other mount, racy), no hook inside the walk's removal (a write in the gap), and kills only
+/// between steps, never between a mistaken move and the move back (stranded by a kill).
+#[test]
+fn the_engine_follows_the_prune_model_on_each_example() {
+    the_engine_follows::<InMemory>(&PRUNE_EXAMPLES);
+}
+
+#[cfg(all(unix, feature = "test-fault"))]
+#[test]
+fn the_engine_on_real_directories_follows_the_prune_model_on_each_example() {
+    the_engine_follows::<prune::replay::OnDisk>(&PRUNE_EXAMPLES);
 }
 
 /// A counterexample of a removed guard, from the replay mode, does not replay: the engine keeps the guard, so the two
@@ -342,7 +360,7 @@ fn the_engine_parts_from_a_prune_counterexample_where_the_guard_acts() {
     ];
     let mut parted_elsewhere = vec![];
     for (weakening, scenario, property, step, field) in cases {
-        let path = prune_path_to(PruneModel { scenario, weakening, replay: true }, property);
+        let path = prune_path_to(PruneModel { scenario, weakening, replay: Some(prune::Backend::Memory) }, property);
         let divergence = prune::replay::replay::<InMemory>(scenario, &path)
             .expect_err(&format!("the engine followed {weakening:?} to break {property:?}"));
         if (divergence.step, divergence.field) != (Some(step), field) {

@@ -10,6 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 
+#[cfg(all(unix, feature = "test-fault"))]
+mod directory;
 mod memory;
 
 use loom_vcs_core::lanes::backend::{CopyBackend, HeldBy};
@@ -23,18 +25,22 @@ use loom_vcs_core::lanes::lane::Binding;
 
 use super::fs::{Bytes, Kind, Name};
 use super::{
-    Action, Kept, LeftKind, Meet, NAME_A, NAME_C, NAME_D, NAME_I, NAME_K, NAME_P, Outcome, PRUNE, ROOT, SLOT, SLOTS,
-    Scenario, Spot, State,
+    Action, Backend, Kept, LeftKind, Meet, NAME_A, NAME_C, NAME_D, NAME_I, NAME_K, NAME_P, Outcome, PRUNE, ROOT, SLOT,
+    SLOTS, Scenario, Spot, State,
 };
 use crate::disk::Disk;
 use crate::divergence::{Divergence, agree};
 use crate::fixture::Store;
 
+#[cfg(all(unix, feature = "test-fault"))]
+pub use self::directory::OnDisk;
 pub use self::memory::InMemory;
 
 /// Where a replay runs: a backend, and the other processes that act inside its steps as the model's events do.
 pub trait World: Sized {
     type Disk: Disk;
+    /// What the model's replay mode keeps to, so its paths can be replayed here.
+    const BACKEND: Backend;
     /// The world around a store the replay set up.
     fn new(store: &mut Store<Self::Disk>) -> Self;
     /// Has `deed` done once, when a run inside `stepping` reaches `hook`.
@@ -43,6 +49,8 @@ pub trait World: Sized {
     fn scheduled(&self) -> usize;
     /// Runs `steps`, some of the engine's steps, with the scheduled deeds done at their hooks.
     fn stepping<T>(&mut self, steps: impl FnOnce() -> T) -> T;
+    /// Moves the clock a prune's read starts at past every stamp a file holds now.
+    fn tick(&mut self);
 }
 
 /// Where inside a backend's step another process acts.
@@ -61,8 +69,9 @@ pub enum Deed {
     Write { generation: Binding, path: &'static str, bytes: String },
 }
 
-/// The model's files by the memory backend's paths: the two it saved, the plant, the ignored file and the cache entry.
-const FILES: [(Name, &str); 5] = [(NAME_A, "a"), (NAME_C, "d/c"), (NAME_P, "p"), (NAME_I, "i"), (NAME_K, "k")];
+/// The model's files by their paths: the two it saved, the plant, the ignored file and the cache entry, which is a file
+/// in the declared cache `k`, since a cache on disk is a directory.
+const FILES: [(Name, &str); 5] = [(NAME_A, "a"), (NAME_C, "d/c"), (NAME_P, "p"), (NAME_I, "i"), (NAME_K, "k/x")];
 const THEIRS: &[u8] = b"theirs";
 
 /// Replays `path` from its first state in the world `W`. A harness fault, a path the replay cannot follow, panics with
@@ -139,7 +148,7 @@ impl<W: World> Replay<W> {
         let old = store.lane(copy).live.expect("a live generation").binding;
         store.move_change(&[("a", &saved), ("d/c", &saved), ("x", "moved")]);
         assert!(store.lanes().update(copy).unwrap().published);
-        let written = if scenario == Scenario::Writes { ["a", "d/c", "k"].as_slice() } else { &["a", "d/c"] };
+        let written = if scenario == Scenario::Writes { ["a", "d/c", "k/x"].as_slice() } else { &["a", "d/c"] };
         for path in written {
             store.outside.write(&old, path, Some(unsaved.as_bytes())).unwrap();
         }
@@ -178,7 +187,8 @@ impl<W: World> Replay<W> {
             }
             Action::Step => return self.step(after),
             Action::Kill => self.run = None,
-            Action::LaneStep | Action::Tick | Action::Cut { .. } => panic!("{action:?} is not in the replay mode"),
+            Action::Tick => self.world.tick(),
+            Action::LaneStep | Action::Cut { .. } => panic!("{action:?} is not in the replay mode"),
             event => self.event(before, event, after),
         }
         Ok(())
@@ -233,16 +243,26 @@ impl<W: World> Replay<W> {
                 outside.plant_prune(&self.place, &[("theirs.txt", THEIRS)]).unwrap();
                 return;
             }
+            // The generation is moved away first, so its files stay where the replay reads them.
             Action::Swap(Spot::Slot) => {
-                outside.replace_slot(&self.place, self.slot, &[("theirs.txt", THEIRS)]).unwrap();
+                assert!(outside.move_away(&self.place, &self.binding).unwrap());
+                outside.plant_slot(&self.place, self.slot, &[("theirs.txt", THEIRS)]).unwrap();
                 return;
             }
             Action::MoveOut => {
                 assert!(outside.move_away(&self.place, &self.binding).unwrap());
                 return;
             }
+            // Real directories capture a retired generation only while a look sees a process holding it, so the
+            // writer that wrote it holds it through the update.
             Action::LaneCapture => {
+                if !before.held {
+                    outside.hold(&self.binding, HeldBy::Descriptor).unwrap();
+                }
                 self.store.lanes().update(self.copy).unwrap();
+                if !before.held {
+                    outside.release(&self.binding).unwrap();
+                }
                 return;
             }
             Action::Acquire => {
@@ -310,12 +330,19 @@ impl<W: World> Replay<W> {
         agree(self.action, self.step, field, model, engine)
     }
 
+    /// The copy's area as the backend lists it, each entry with whether it is the generation.
+    fn engine_area(&mut self) -> Vec<(bool, AreaEntry)> {
+        let backend = &mut self.store.backend;
+        let items = backend.area(&self.place).unwrap();
+        items.into_iter().map(|item| (backend.same_entry(&item.binding, &self.binding).unwrap(), item.entry)).collect()
+    }
+
     fn engine_location(&mut self) -> &'static str {
-        let items = self.store.backend.area(&self.place).unwrap();
-        let ours = items.iter().filter(|item| item.binding == self.binding);
+        let area = self.engine_area();
+        let ours = area.iter().filter(|(ours, _)| *ours).map(|(_, entry)| entry);
         let mut location = "nowhere";
-        for item in ours {
-            location = match item.entry {
+        for entry in ours {
+            location = match *entry {
                 AreaEntry::Slot { generation, .. } if generation == self.slot => "slot",
                 AreaEntry::Prune => "prune",
                 _ => "elsewhere",
@@ -326,9 +353,8 @@ impl<W: World> Replay<W> {
 
     /// Whether something else is in the generation's slot, and how many entries the prune area holds besides it.
     fn engine_foreign(&mut self) -> (bool, usize) {
-        let items = self.store.backend.area(&self.place).unwrap();
-        let theirs: Vec<AreaEntry> =
-            items.into_iter().filter(|item| item.binding != self.binding).map(|item| item.entry).collect();
+        let area = self.engine_area();
+        let theirs: Vec<AreaEntry> = area.into_iter().filter(|(ours, _)| !ours).map(|(_, entry)| entry).collect();
         let slot =
             theirs.iter().any(|entry| matches!(entry, AreaEntry::Slot { generation, .. } if *generation == self.slot));
         (slot, theirs.iter().filter(|entry| **entry == AreaEntry::Prune).count())

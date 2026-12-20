@@ -242,7 +242,7 @@ impl DiskBackend {
 
 /// How far from the read's start a file's stamps must be for the prune to tell a write from the read. The start comes
 /// from the machine's clock and the stamps from the volume's, which a network or external volume can drift from.
-const GRANULE: i128 = 1_000_000_000;
+pub const PRUNE_GRANULE: i128 = 1_000_000_000;
 
 /// An entry's key in a capture set: its inode number and birth time, which name one file for its whole life.
 fn key(ino: u64, birth: Time) -> Box<[u8]> {
@@ -274,7 +274,8 @@ fn read_admitted(dir: &Dir, name: &CStr, path: &str, listed: &Stat, now: i128) -
             mtime: listed.mtime.nanos(),
             ctime: listed.ctime.nanos(),
         };
-        let read = prune::Read { before, opened: stat(&opened), after: stat(&after), started: now, granule: GRANULE };
+        let read =
+            prune::Read { before, opened: stat(&opened), after: stat(&after), started: now, granule: PRUNE_GRANULE };
         let captured = prune::admit(&read);
         let kind = if after.mode() & 0o111 != 0 { FileKind::Executable } else { FileKind::Normal };
         Ok((captured, Some(File { kind, bytes: bytes.into() })))

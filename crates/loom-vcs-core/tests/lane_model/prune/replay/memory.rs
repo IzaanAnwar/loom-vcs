@@ -2,7 +2,7 @@
 
 use loom_vcs_core::lanes::memory::{Act, During, Outside};
 
-use super::{Deed, Hook, World};
+use super::{Backend, Deed, Hook, World};
 use crate::fixture::Store;
 
 pub struct InMemory {
@@ -11,6 +11,7 @@ pub struct InMemory {
 
 impl World for InMemory {
     type Disk = Outside;
+    const BACKEND: Backend = Backend::Memory;
 
     fn new(store: &mut Store<Outside>) -> Self {
         Self { outside: store.outside.clone() }
@@ -33,5 +34,9 @@ impl World for InMemory {
 
     fn stepping<T>(&mut self, steps: impl FnOnce() -> T) -> T {
         steps()
+    }
+
+    fn tick(&mut self) {
+        panic!("the memory backend's clock moves with each write")
     }
 }
