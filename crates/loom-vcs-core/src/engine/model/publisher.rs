@@ -46,7 +46,7 @@ pub(in crate::engine) struct Writer<'a> {
     pub(in crate::engine) head: Arc<ReadonlyRepo>,
     lock: Hold<'a>,
     /// Where the keep refs of the commits this writer writes start: a writer dropped unpublished forgets them.
-    refs_mark: usize,
+    refs_mark: u64,
     published: bool,
     /// Every commit written meanwhile records this provenance, also those jj restacks on its own.
     _context: ContextGuard,

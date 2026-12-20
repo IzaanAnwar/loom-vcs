@@ -19,6 +19,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use super::incoming::Incoming;
@@ -122,7 +123,8 @@ pub(crate) fn barrier(any_path_on_volume: &Path) -> Result<()> {
 struct Written {
     /// In the order they were written, which puts an object after those it names.
     objects: Vec<PathBuf>,
-    refs: Vec<PathBuf>,
+    /// Each with the number it was listed under, which no placement changes: what a refused write forgets.
+    refs: Vec<(u64, PathBuf)>,
     /// What either list holds. A process that stays open writes the same objects again and again without publishing.
     listed: HashSet<PathBuf>,
 }
@@ -138,6 +140,8 @@ pub(crate) struct Durability {
     git_dir: PathBuf,
     incoming: Incoming,
     written: Mutex<Written>,
+    /// The number the next keep ref is listed under.
+    next_ref: AtomicU64,
     /// Held for a whole flush, so a flush never returns while another is still moving files it took from `written`.
     flushing: Mutex<()>,
 }
@@ -153,6 +157,7 @@ impl Durability {
             git_dir: git_dir.to_path_buf(),
             incoming,
             written: Mutex::default(),
+            next_ref: AtomicU64::new(0),
             flushing: Mutex::default(),
         }
     }
@@ -176,26 +181,30 @@ impl Durability {
         let path = Path::new(KEEP_PREFIX).join(hex);
         let mut written = lock(&self.written);
         if written.listed.insert(path.clone()) {
-            written.refs.push(path);
+            written.refs.push((self.next_ref.fetch_add(1, Ordering::Relaxed), path));
         }
     }
 
-    /// Where the list of keep refs ends now: `forget_refs_since` drops what a refused write adds after it.
-    pub(crate) fn refs_mark(&self) -> usize {
-        lock(&self.written).refs.len()
+    /// The number the next keep ref is listed under: `forget_refs_since` drops what a refused write lists from it on.
+    pub(crate) fn refs_mark(&self) -> u64 {
+        let _written = lock(&self.written);
+        self.next_ref.load(Ordering::Relaxed)
     }
 
-    /// Drops the keep refs listed since `mark`, for a write that was never published: each would keep forever a commit
-    /// nothing names. What is not listed is never placed, and the next process sets `incoming` aside. The name goes
-    /// from `listed` too, so the same commit written again later lists its ref again and git's garbage collection
-    /// never takes it.
-    pub(crate) fn forget_refs_since(&self, mark: usize) {
-        let mut written = lock(&self.written);
-        let mark = mark.min(written.refs.len());
-        let dropped = written.refs.split_off(mark);
-        for path in dropped {
-            written.listed.remove(&path);
-        }
+    /// Drops the keep refs listed since `mark` and not placed yet, for a write that was never published: each would
+    /// keep forever a commit nothing names. What is not listed is never placed, and the next process sets `incoming`
+    /// aside. The name goes from `listed` too, so the same commit written again later lists its ref again and git's
+    /// garbage collection never takes it.
+    pub(crate) fn forget_refs_since(&self, mark: u64) {
+        let written = &mut *lock(&self.written);
+        let listed = &mut written.listed;
+        written.refs.retain(|(number, path)| {
+            let before = *number < mark;
+            if !before {
+                listed.remove(path);
+            }
+            before
+        });
     }
 
     /// Makes sure of the names of every object in the store, for history this process relies on and did not write.
@@ -258,7 +267,8 @@ impl Durability {
     }
 
     fn place_all(&self, written: &Written) -> Result<()> {
-        for path in written.objects.iter().chain(&written.refs) {
+        let refs: Vec<PathBuf> = written.refs.iter().map(|(_, path)| path.clone()).collect();
+        for path in written.objects.iter().chain(&refs) {
             if_present(sync_file(&self.incoming.git_dir().join(path)))?;
         }
         if_present(sync_file(&self.root.join(ProvenanceLog::FILE)))?;
@@ -269,7 +279,7 @@ impl Durability {
         self.place(&written.objects, intact_object)?;
         kill_point("flush.objects.after");
         // A keep ref is named by the commit it holds, so one already there is the same.
-        self.place(&written.refs, |_, _| Ok(true))
+        self.place(&refs, |_, _| Ok(true))
     }
 
     /// Puts everything written so far into the store under its names, flushed and ordered before anything written
@@ -398,6 +408,22 @@ mod tests {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         Durability::new(root, &root.join("bridge"), Incoming::take(root).unwrap())
+    }
+
+    /// A refused write forgets exactly the keep refs listed since its mark, even when a placement in between took the
+    /// list: forgetting by position would keep one listed after that placement, and the next write would place it.
+    #[test]
+    fn a_refused_write_forgets_the_refs_it_listed_even_after_a_placement_took_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let durability = durability(dir.path());
+        durability.keep_ref("before");
+        let mark = durability.refs_mark();
+        durability.keep_ref("taken");
+        durability.place_written().unwrap();
+        durability.keep_ref("after");
+        durability.forget_refs_since(mark);
+        let written = lock(&durability.written);
+        assert!(written.refs.is_empty() && written.listed.is_empty(), "{written:?}");
     }
 
     /// A flush that returned while another one still held files taken from the shared record would let its operation
