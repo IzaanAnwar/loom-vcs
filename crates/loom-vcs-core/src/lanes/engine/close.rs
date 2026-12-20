@@ -2,9 +2,9 @@
 //! between never redirects the prune.
 
 use super::prune::{ArchiveOutcome, PruneOptions, PruneReport, prune};
-use super::{Lanes, lane_at};
+use super::{Lanes, lane_at, transact};
 use crate::lanes::backend::CopyBackend;
-use crate::lanes::history::History;
+use crate::lanes::history::{Head, History};
 use crate::lanes::ids::CopyId;
 use crate::lanes::lane::LaneState;
 use crate::lanes::name_key::NameKey;
@@ -28,10 +28,19 @@ pub enum CloseTarget {
 /// still keeps generations, or, when every one is pruned, the only copy that had it, which a close finishes at once.
 pub fn close_target(history: &dyn History, name: &str) -> Result<CloseTarget> {
     let key = NameKey::of(name)?;
-    let head = history.head()?;
+    loop {
+        let head = history.head()?;
+        match target_at(history, &head, &key, name) {
+            Err(Error::Stale(_)) if transact::moved_on(history, &head.op)? => {}
+            target => return target,
+        }
+    }
+}
+
+fn target_at(history: &dyn History, head: &Head, key: &NameKey, name: &str) -> Result<CloseTarget> {
     let nodes = history.nodes();
-    let holder = head.lanes.copy_named(nodes, &key)?;
-    let archived = head.lanes.archived_named(nodes, &key)?;
+    let holder = head.lanes.copy_named(nodes, key)?;
+    let archived = head.lanes.archived_named(nodes, key)?;
     let mut unfinished = vec![];
     for &copy in &archived {
         if !head.lanes.retired(nodes, copy)?.is_empty() {

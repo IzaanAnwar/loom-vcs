@@ -6,12 +6,15 @@ mod publishing;
 
 pub(super) use self::publishing::abandoned;
 
+use std::time::Instant;
+
 use super::area;
 use super::transact::{self, Change};
 use super::{Backup, Behind, Chain, Op, Report, Why, lane_at, wanted_tree};
 use crate::lanes::backend::{CopyBackend, CopyLock};
 use crate::lanes::decide::recovery::{self, Recovery};
 use crate::lanes::decide::{Obstruction, publish};
+use crate::lanes::dirty::Dirty;
 use crate::lanes::history::{ChangeTree, History, PublisherLock};
 use crate::lanes::ids::{CopyId, GenId, TreeId};
 use crate::lanes::lane::{Gen, Lane, LaneState, PendingKind};
@@ -47,8 +50,12 @@ pub struct Paused {
     copy: CopyId,
     op: Op,
     at: Step,
-    /// The kind of the publish in progress: the op's, or a pending one's under recovery.
-    kind: PendingKind,
+    /// The kind of the publish in progress: the op's, or a pending one's under recovery. `None` while saving, which
+    /// publishes no generation.
+    kind: Option<PendingKind>,
+    /// What the save step reads of the live generation: for a save, what its journal and its caller say was
+    /// written; for every other operation the whole generation.
+    reads: Dirty,
     target: Option<TreeId>,
     building: Option<Gen>,
     /// The fresh slot an archive moves the copy into.
@@ -81,14 +88,16 @@ impl<'a> Run<'a> {
         backend: &'a mut dyn CopyBackend,
         copy: CopyId,
         op: Op,
+        until: Option<Instant>,
     ) -> Result<Self> {
         let place = lane_at(history, copy)?.place;
-        let _lock = backend.lock_copy(&place)?;
+        let _lock = backend.lock_copy(&place, until)?;
         let state = Paused {
             copy,
             op,
             at: Step::Cleanup,
             kind: kind_of(op),
+            reads: Dirty::Unknown,
             target: None,
             building: None,
             archive_slot: None,
@@ -100,6 +109,11 @@ impl<'a> Run<'a> {
             _lock,
         };
         Ok(Self { history, backend, state })
+    }
+
+    /// Has the save step read only what `dirty` says was written.
+    pub(super) fn reading(&mut self, dirty: Dirty) {
+        self.state.reads = dirty;
     }
 
     pub(super) fn resume(history: &'a mut dyn History, backend: &'a mut dyn CopyBackend, state: Paused) -> Self {
@@ -116,8 +130,19 @@ impl<'a> Run<'a> {
         self.state.at
     }
 
-    /// Runs one step. Returns the report once the operation is over.
+    /// Runs one step. Returns the report once the operation is over. A step that met a record node a sweep removed
+    /// runs again on the new head: every step can run again, as it does after a crash.
     pub fn step(&mut self) -> Result<Option<Report>> {
+        loop {
+            let since = self.history.head()?.op;
+            match self.attempt() {
+                Err(Error::Stale(_)) if transact::moved_on(self.history, &since)? => {}
+                done => return done,
+            }
+        }
+    }
+
+    fn attempt(&mut self) -> Result<Option<Report>> {
         let next = match self.state.at {
             Step::Cleanup => self.cleanup()?,
             Step::Recover | Step::Check => self.observe()?,
@@ -173,6 +198,7 @@ impl<'a> Run<'a> {
                 ChangeTree::One(tree) if tree == live.seen => Behind::Current,
                 ChangeTree::One(tree) => Behind::Behind { tree },
                 ChangeTree::Gone => Behind::ChangeGone,
+                ChangeTree::Immutable(_) => Behind::ChangeImmutable,
                 ChangeTree::Divergent => Behind::ChangeDivergent,
             }),
             _ => None,
@@ -230,7 +256,7 @@ impl<'a> Run<'a> {
         let lane = self.lane()?;
         let pending = lane.pending.ok_or_else(|| Error::Refused("no publish is pending".into()))?;
         let evidence = self.backend.observe(&lane.place, &pending)?;
-        self.state.kind = pending.kind;
+        self.state.kind = Some(pending.kind);
         self.state.building = pending.next.clone();
         Ok(match recovery::decide(pending.kind, evidence) {
             Recovery::Finish(obstruction) => {
@@ -250,6 +276,10 @@ impl<'a> Run<'a> {
     }
 
     fn ready(&mut self) -> Result<Option<Step>> {
+        // A save reads the live generation by identity, wherever it is: what is at the name does not matter.
+        if self.state.kind.is_none() {
+            return Ok(Some(Step::Save));
+        }
         let lane = self.lane()?;
         if self.state.op == Op::Create {
             return Ok(match lane.state {
@@ -277,10 +307,11 @@ impl<'a> Run<'a> {
     }
 }
 
-fn kind_of(op: Op) -> PendingKind {
+fn kind_of(op: Op) -> Option<PendingKind> {
     match op {
-        Op::Create => PendingKind::Create,
-        Op::Update => PendingKind::Update,
-        Op::Archive => PendingKind::Archive,
+        Op::Create => Some(PendingKind::Create),
+        Op::Update => Some(PendingKind::Update),
+        Op::Archive => Some(PendingKind::Archive),
+        Op::Save => None,
     }
 }

@@ -3,28 +3,36 @@
 //! ```text
 //! <store>/store.toml       store format, backend, object format
 //! <store>/bridge/          bare git repository: every commit, tree and blob; never colocated, never a work tree
-//! <store>/repo/            jj's stores: backend metadata (store/), operations, operation heads, index
+//! <store>/HEAD             the commit point: the current operation and records (`head`)
+//! <store>/lock, open       the store lock and the open lock, with `open.d/`, a record per open (`locks`)
+//! <store>/records/         the records' nodes (`nodes`)
+//! <store>/repo/            jj's stores: backend metadata (store/), operations, index
 //! <store>/provenance.log   who wrote each commit (never stored in the commit itself)
 //! <store>/incoming/<n>/    what one open store wrote and has not published (`incoming`)
 //! <store>/torn/            torn tails, stale locks and unpublished writes set aside; never deleted
 //! <store>/wc/<wc>/         working-copy state
 //! ```
 //!
-//! Durability: every object, operation, view, metadata file and provenance record a transaction writes is in the store
-//! and flushed before its operation head exists (`durable`, `op_heads`). Keep refs are folded into an archive chain
-//! once there are more than a bound (`keep`), so fetch stays fast. Nothing is ever pruned: the engine cannot
+//! Durability: every object, operation, view, metadata file and provenance record a write makes is in the store and
+//! flushed before the `HEAD` that names it is renamed in (`durable`, `head`). Keep refs are folded into an archive
+//! chain once there are more than a bound (`keep`), so fetch stays fast. Nothing is ever pruned: the engine cannot
 //! garbage-collect, and repacking keeps unreachable objects.
 
+pub(crate) mod anchor;
 pub(crate) mod backend;
 pub(crate) mod durable;
 mod fsck;
+pub(crate) mod head;
 pub(crate) mod import_check;
 mod incoming;
 pub(crate) mod keep;
+pub(crate) mod locks;
+pub(crate) mod nodes;
 pub(crate) mod object_copy;
 pub(crate) mod op_heads;
 mod op_store;
 pub(crate) mod provenance;
+pub(crate) mod sweep;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -38,7 +46,7 @@ use jj_lib::git_backend::{GitBackend, GitBackendSettings};
 use jj_lib::index_store::IndexStore;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_heads_store::OpHeadsStore;
-use jj_lib::op_store::{OpStore, RootOperationData};
+use jj_lib::op_store::{OpStore, OperationId, RootOperationData};
 use jj_lib::settings::UserSettings;
 use jj_lib::signing::Signer;
 use jj_lib::simple_op_store::SimpleOpStore;
@@ -49,15 +57,19 @@ use jj_lib::workspace_store::WorkspaceStore;
 
 use self::backend::VcsGitBackend;
 use self::durable::Durability;
+use self::head::StoreHead;
 use self::incoming::Incoming;
 pub use self::keep::{FoldReport, KeepPolicy};
-use self::op_heads::{Flush, VcsOpHeadsStore};
+use self::locks::StoreLock;
+use self::nodes::DiskNodes;
+use self::op_heads::VcsOpHeadsStore;
 use self::op_store::VcsOpStore;
 use self::provenance::ProvenanceLog;
 use super::store::{FsckDepth, FsckReport, Shared};
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
 use crate::git_cmd;
+use crate::lanes::trie::Root;
 
 /// Directory of jj's stores inside a store.
 pub(crate) const REPO_DIR: &str = "repo";
@@ -65,8 +77,11 @@ pub(crate) const REPO_DIR: &str = "repo";
 pub(crate) const BRIDGE_DIR: &str = "bridge";
 pub(crate) const TORN_DIR: &str = "torn";
 const LAYOUT_FILE: &str = "store.toml";
-/// The store format this build reads and writes.
-pub(crate) const FORMAT: u32 = 2;
+/// Where jj names what an operation writes, under `repo/`: each file is flushed by jj before it is named.
+const JJ_WRITES: [&str; 6] =
+    ["op_store/operations", "op_store/views", "store/extra", "store/extra/heads", "index/op_links", "index/segments"];
+/// The store format this build reads and writes: 3 has one commit point, `HEAD`, where 2 had jj's operation heads.
+pub(crate) const FORMAT: u32 = 3;
 /// Locks older than this were left by a process that died; live git commands hold ref locks for milliseconds.
 const STALE_LOCK_SECS: u64 = 600;
 
@@ -121,8 +136,9 @@ pub(crate) fn init_jj_stores(root: &Path, settings: &UserSettings, backend: Back
         backend,
         workspace_store: &|_, path| Ok(Box::new(SimpleWorkspaceStore::init(path)?)),
         op_store: &|_, path, root_data| Ok(Box::new(SimpleOpStore::init(path, root_data)?)),
-        op_heads_store: &|_, path, root_op| {
-            Ok(Box::new(VcsOpHeadsStore::init(path, root_op).map_err(|e| BackendInitError(e.into()))?))
+        op_heads_store: &|_, _, root_op| {
+            StoreHead::first(root_op.clone()).install(root).map_err(|e| BackendInitError(e.into()))?;
+            Ok(Box::new(VcsOpHeadsStore::new(root)))
         },
         index_store: &|_, path| Ok(Box::new(DefaultIndexStore::init(path).map_err(|e| BackendInitError(e.into()))?)),
         submodule_store: &|_, path| Ok(Box::new(DefaultSubmoduleStore::init(path))),
@@ -148,13 +164,12 @@ impl std::fmt::Debug for JjStores {
 }
 
 impl JjStores {
-    /// With `flush`, publishing flushes before it adds the new head.
-    pub(crate) fn load(root: &Path, root_commit_id: &CommitId, flush: Option<Arc<dyn Flush>>) -> Result<Self> {
+    pub(crate) fn load(root: &Path, root_commit_id: &CommitId) -> Result<Self> {
         let repo_dir = root.join(REPO_DIR);
         let root_data = RootOperationData { root_commit_id: root_commit_id.clone() };
         Ok(Self {
             op_store: Arc::new(VcsOpStore(SimpleOpStore::load(&repo_dir.join("op_store"), root_data))),
-            op_heads: Arc::new(VcsOpHeadsStore::load(&repo_dir.join("op_heads"), flush)),
+            op_heads: Arc::new(VcsOpHeadsStore::new(root)),
             index: Arc::new(DefaultIndexStore::load(&repo_dir.join("index"))),
             workspace: Arc::new(
                 SimpleWorkspaceStore::load(&repo_dir.join("workspace_store")).ctx("loading the workspace store")?,
@@ -248,6 +263,7 @@ impl GitStore {
         // Made here, so its name is as durable as the store. What is added to it later is flushed by the file alone.
         let provenance = root.join(ProvenanceLog::FILE);
         std::fs::write(&provenance, "").map_err(Error::io(provenance.display()))?;
+        DiskNodes::init(root)?;
         // `store.toml` certifies the layout, so everything it certifies is durable first.
         durable::sync_tree(root)?;
         durable::barrier(root)?;
@@ -264,7 +280,7 @@ impl GitStore {
         let provenance = Arc::new(ProvenanceLog::new(root));
         let git = git.ctx("loading the git backend")?;
         let backend = Arc::new(VcsGitBackend::new(git, durability.clone(), provenance.clone()));
-        let stores = JjStores::load(root, backend.root_commit_id(), Some(durability.clone()))?;
+        let stores = JjStores::load(root, backend.root_commit_id())?;
         Ok(Self {
             root: root.to_path_buf(),
             git_dir,
@@ -309,6 +325,56 @@ impl GitStore {
         self.durability.settle()
     }
 
+    /// The current head.
+    pub(crate) fn head(&self) -> Result<StoreHead> {
+        StoreHead::read(&self.root)
+    }
+
+    /// The publisher's last step, under the store lock (`_lock`): when `HEAD` is still at `base_version`, makes
+    /// everything the write put down durable, then current the head naming `op` (a content write; a records-only write
+    /// keeps the operation) and, when given, the records at a new root. `None` when another write came first, naming
+    /// nothing.
+    pub(crate) fn publish(
+        &self,
+        _lock: &StoreLock,
+        base_version: u64,
+        op: Option<&OperationId>,
+        records: Option<(&mut DiskNodes, Root)>,
+    ) -> Result<Option<StoreHead>> {
+        let base = self.head()?;
+        if base.version != base_version {
+            return Ok(None);
+        }
+        // A records-only write that wrote no object, such as a lane's state moving on, has nothing of git's or jj's
+        // to make durable.
+        if op.is_some() || !self.durability.nothing_written() {
+            self.durability.place_written()?;
+        }
+        let mut head = StoreHead { version: base.version + 1, op: op.unwrap_or(&base.op).clone(), ..base };
+        if let Some((nodes, root)) = records {
+            head.written_since_sweep += nodes.place(root)?;
+            head.records = root;
+        }
+        if op.is_some() {
+            let jj = self.root.join(REPO_DIR);
+            for dir in JJ_WRITES {
+                durable::sync_dir(&jj.join(dir))?;
+            }
+        }
+        head.install(&self.root)?;
+        Ok(Some(head))
+    }
+
+    /// Where the keep refs of the commits written so far end, for `forget_unpublished`.
+    pub(crate) fn refs_mark(&self) -> u64 {
+        self.durability.refs_mark()
+    }
+
+    /// Forgets the keep refs of the commits written since `mark`, by a write that was never published.
+    pub(crate) fn forget_unpublished(&self, mark: u64) {
+        self.durability.forget_refs_since(mark)
+    }
+
     /// Fails when anything the commits `tips` reach is missing, as far as no ref vouches for it: a ref is made only
     /// once everything under it is in the store.
     pub(crate) fn check_history(&self, tips: &[CommitId]) -> Result<()> {
@@ -317,7 +383,8 @@ impl GitStore {
         git_cmd::run_with_input(&self.git_dir, args, tips.as_bytes()).map(drop)
     }
 
-    /// Takes in commits that `git` put into the store, which need a keep ref like those jj writes.
+    /// Takes in commits that `git` put into the store, which need a keep ref like those jj writes. Called under the
+    /// writer that publishes them, so a write it refuses forgets the keep refs with the rest.
     pub(crate) fn keep_imported(&self, tips: &[CommitId]) -> Result<()> {
         self.backend.git().import_head_commits(tips).ctx("recording the imported commits")?;
         tips.iter().for_each(|tip| self.durability.keep_ref(&tip.hex()));
@@ -355,14 +422,20 @@ impl GitStore {
         durable::barrier(&self.git_dir)
     }
 
-    /// The commits of the refs under `prefix`, by the rest of their names.
+    /// The commits of the refs under `prefix`, by the rest of their names. Read in process: the publisher reads the
+    /// push records on every content write.
     pub(crate) fn refs(&self, prefix: &str) -> Result<BTreeMap<String, CommitId>> {
-        let out = git_cmd::run(&self.git_dir, ["for-each-ref", "--format=%(objectname) %(refname)", prefix])?;
-        let entry = |line: &str| {
-            let (id, name) = line.split_once(' ')?;
-            Some((name.strip_prefix(prefix)?.to_string(), CommitId::try_from_hex(id)?))
-        };
-        Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(entry).collect())
+        let repo = gix::open_opts(&self.git_dir, gix::open::Options::isolated()).ctx("opening the bridge")?;
+        let refs = repo.references().ctx("reading refs")?;
+        let mut found = BTreeMap::new();
+        for reference in refs.prefixed(prefix).ctx("reading refs")? {
+            let reference = reference.ctx("reading a ref")?;
+            let name = reference.name().as_bstr().to_string();
+            if let (Some(rest), Some(id)) = (name.strip_prefix(prefix), reference.target().try_id()) {
+                found.insert(rest.to_string(), CommitId::from_bytes(id.as_bytes()));
+            }
+        }
+        Ok(found)
     }
 
     /// Whether this store wrote the commit: who wrote it is recorded then, and by nothing else. A rewrite another store
@@ -512,7 +585,7 @@ impl GitStore {
     }
 
     /// Copies the commit that `git_ref` names in the repository at `path`, with all its ancestors, and keeps it under
-    /// `kept`. That repository is only read.
+    /// `kept`. That repository is only read. The caller takes the commit in with `keep_imported` under its writer.
     pub(crate) fn import_git(&self, path: &Path, git_ref: &str, kept: &str) -> Result<CommitId> {
         let repo = crate::engine::bridge::open_git_readonly(path)?;
         let tip = repo
@@ -542,7 +615,6 @@ impl GitStore {
         }
         self.set_refs(&[(kept.to_string(), id.hex())])?;
         kill_point("import.fetched");
-        self.keep_imported(std::slice::from_ref(&id))?;
         Ok(id)
     }
 

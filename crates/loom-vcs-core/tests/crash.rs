@@ -1,6 +1,6 @@
 //! Crash safety: a real child process is killed at each kill point while it saves, updates, rebases, imports or folds,
-//! then the store is reopened. Nothing that was saved or typed is lost, the operation log stays readable, divergent
-//! operation heads left by the crash are merged on the next load, and the store passes a full consistency check.
+//! then the store is reopened. Nothing that was saved or typed is lost, the operation log stays readable, the head
+//! names one operation and records whose every node reads, and the store passes a full consistency check.
 //!
 //! Each kill point also runs as a power cut: after the kill, every write the store's own flush journal does not show
 //! as durable is undone, in each of the ways a file system may leave it (`common::power`).
@@ -15,8 +15,9 @@ use std::process::Command;
 use common::other::Other;
 use common::power::{UNFLUSHED, Unflushed, power_cut, tree_under};
 use common::{Env, file, prov};
-use loom_vcs_core::engine::{BackendKind, ChangeInfo, FsckDepth, Repo, Rev};
+use loom_vcs_core::engine::{BackendKind, ChangeInfo, FsckDepth, JjHistory, Repo, Rev, UndoTarget};
 use loom_vcs_core::fault::KILLED_AT;
+use loom_vcs_core::lanes::history::{Edit, History as _, Published};
 use loom_vcs_fixtures::write;
 
 /// Kill points on the snapshot path, in the order a snapshot passes them.
@@ -24,14 +25,13 @@ const SNAPSHOT_POINTS: &[&str] = &[
     "wc.snapshot.after",
     "tx.write.before",
     "tx.publish.before",
-    "op_heads.flush.before",
     "flush.contents.after",
     "flush.moved",
     "flush.moved#2",
     "flush.objects.after",
-    "op_heads.add.before",
-    "op_heads.remove_old.before",
-    "op_heads.remove_old.after",
+    "head.rename.before",
+    "head.renamed",
+    "head.barrier.before",
     "tx.publish.after",
     "wc.finish.before",
 ];
@@ -44,18 +44,21 @@ const CHECKOUT_POINTS: &[&str] =
 const TRANSACTION_POINTS: &[&str] = &[
     "tx.write.before",
     "tx.publish.before",
-    "op_heads.flush.before",
     "flush.contents.after",
     "flush.moved",
     "flush.moved#2",
     "flush.objects.after",
-    "op_heads.add.before",
-    "op_heads.remove_old.before",
-    "op_heads.remove_old.after",
+    "head.rename.before",
+    "head.renamed",
+    "head.barrier.before",
     "tx.publish.after",
 ];
 
 const FOLD_POINTS: &[&str] = &["fold.objects.after", "fold.chain.after", "fold.done"];
+
+/// Kill points of a records-only write, in the order it passes them.
+const RECORDS_POINTS: &[&str] =
+    &["nodes.ordered", "nodes.renamed", "head.rename.before", "head.renamed", "head.barrier.before"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cut {
@@ -130,6 +133,17 @@ fn run_killed(kind: BackendKind, store: &Path, wc: &Path, point: &str, action: &
     );
 }
 
+/// The child run to its end.
+fn run_child(store: &Path, wc: &Path, action: &[&str]) {
+    let name = wc.file_name().unwrap().to_str().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_loom-vcs-crash-child"))
+        .args([kind_arg(BackendKind::Git), &store.display().to_string(), name, &wc.display().to_string()])
+        .args(action)
+        .output()
+        .expect("running the child");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// The child killed at `point`; for a power cut, then everything under `cut_root` it had not made durable undone.
 fn crash_child_in(cut_root: &Path, kind: BackendKind, store: &Path, wc: &Path, point: &str, cut: Cut, action: &[&str]) {
     let before = tree_under(cut_root);
@@ -176,10 +190,9 @@ fn snapshot_crash(kind: BackendKind, point: &str, cut: Cut) {
     let what = format!("{point} {cut:?}");
     let store = env.reopen();
     let heads = store.op_heads().unwrap_or_else(|e| panic!("{what}: {e:?}"));
-    assert!(heads.len() <= 2, "{what}");
+    assert_eq!(heads.len(), 1, "{what}: the one HEAD names");
     store.oplog(1000).unwrap();
     store.snapshot("w", &wc, &prov("a")).unwrap();
-    assert_eq!(store.op_heads().unwrap().len(), 1, "{what}: heads merged");
     assert_eq!(file(&wc, "a.txt").unwrap(), "1\n", "{what}: file on disk");
     assert_eq!(store.read_file(&Rev::WorkingCopy("w"), "a.txt").unwrap().unwrap(), b"1\n", "{what}: saved");
     assert_eq!(store.snapshot("w", &wc, &prov("a")).unwrap().op_id, None, "{what}: settled");
@@ -250,6 +263,36 @@ fn rebase_crash(point: &str, cut: Cut) {
     assert_consistent(&store, &what);
 }
 
+/// A carry cut anywhere leaves the change and the change above it one visible commit each, the one above on the
+/// change's, with the saved file or without it; the save then runs again to the same end.
+fn carry_crash(point: &str, cut: Cut) {
+    let env = Env::new(BackendKind::Git);
+    let p = prov("a");
+    let root = env.store.root_commit_id();
+    let change = env.store.write_change(&Rev::Commit(&root), &[("f.txt", Some(b"f\n"))], "change", &p).unwrap();
+    let above = env.store.write_change(&Rev::Commit(&change.commit_id), &[("a.txt", Some(b"a\n"))], "above", &p);
+    let above = above.unwrap();
+    let wc = env.wc_path("w");
+    let carry = ["carry", change.change_id.as_str(), "saved.txt", "s\n"];
+
+    crash_child(BackendKind::Git, env.store.root(), &wc, point, cut, &carry);
+
+    let what = format!("{point} {cut:?}");
+    let store = env.reopen();
+    assert_consistent(&store, &what);
+    let stacked = |store: &Repo| {
+        let [now] = &store.change_commits(&change.change_id).unwrap()[..] else { panic!("{what}: one commit") };
+        let [top] = &store.change_commits(&above.change_id).unwrap()[..] else { panic!("{what}: one above") };
+        assert_eq!(store.show(&Rev::Commit(top)).unwrap().parent_commit_ids, vec![now.clone()], "{what}");
+    };
+    stacked(&store);
+    run_child(store.root(), &wc, &carry);
+    stacked(&store);
+    assert_eq!(store.read_file(&Rev::Change(&change.change_id), "saved.txt").unwrap().unwrap(), b"s\n", "{what}");
+    assert_eq!(store.read_file(&Rev::Change(&above.change_id), "saved.txt").unwrap().unwrap(), b"s\n", "{what}");
+    assert_consistent(&store, &what);
+}
+
 fn import_crash(point: &str, cut: Cut) {
     let env = Env::new(BackendKind::Git);
     let source = loom_vcs_fixtures::git::Repo::init(&env.dir.path().join("clone"));
@@ -298,6 +341,113 @@ fn fold_crash(point: &str, cut: Cut) {
     for id in &written {
         store.show(&Rev::Commit(id)).unwrap();
     }
+}
+
+/// The store's version, and the number the records hand out next.
+fn records_state(store: Repo) -> (u64, u64) {
+    let history = JjHistory::new(store, Default::default());
+    let head = history.head().unwrap();
+    let version = u64::from_be_bytes(head.op.as_bytes()[..8].try_into().unwrap());
+    let mut lanes = head.lanes;
+    (version, lanes.allocate())
+}
+
+/// Records-only writes in this process, each handing out one more number.
+fn write_records(store: Repo, writes: u32) {
+    let mut history = JjHistory::new(store, Default::default());
+    for _ in 0..writes {
+        loop {
+            let head = history.head().unwrap();
+            let mut lanes = head.lanes;
+            lanes.allocate();
+            let edit = Edit { lanes, carries: vec![], backups: vec![] };
+            if let Published::Done(_) = history.publish(&head, edit).unwrap() {
+                break;
+            }
+        }
+    }
+}
+
+/// A records-only write cut at `point`: the head is the one before or the one after, every node it names reads, and
+/// the same write done again, which finds the nodes the cut one left under their names, lands.
+fn records_crash(point: &str, cut: Cut) {
+    let env = Env::new(BackendKind::Git);
+    write_records(env.reopen(), 2);
+    let before = records_state(env.reopen());
+    let wc = env.wc_path("w");
+
+    crash_child(BackendKind::Git, env.store.root(), &wc, point, cut, &["records", "1"]);
+
+    let what = format!("{point} {cut:?}");
+    let after = records_state(env.reopen());
+    assert!(after == before || after == (before.0 + 1, before.1 + 1), "{what}: {before:?} then {after:?}");
+    assert_consistent(&env.reopen(), &what);
+    write_records(env.reopen(), 1);
+    assert_eq!(records_state(env.reopen()), (after.0 + 1, after.1 + 1), "{what}: the write again");
+    assert_consistent(&env.reopen(), &what);
+}
+
+/// A sweep cut between its steps: every node the head names reads, and the next sweep finishes the work.
+fn sweep_crash(cut: Cut) {
+    let env = Env::new(BackendKind::Git);
+    write_records(env.reopen(), 600);
+    let before = records_state(env.reopen());
+    let wc = env.wc_path("w");
+
+    crash_child(BackendKind::Git, env.store.root(), &wc, "sweep.step", cut, &["sweep"]);
+
+    let what = format!("sweep.step {cut:?}");
+    assert_eq!(records_state(env.reopen()), before, "{what}: a sweep moves no head");
+    assert_consistent(&env.reopen(), &what);
+    assert!(env.reopen().sweep().unwrap().ran, "{what}");
+    write_records(env.reopen(), 1);
+    assert_consistent(&env.reopen(), &what);
+}
+
+#[test]
+fn a_crash_at_any_point_of_a_records_write_leaves_one_head_whose_records_read() {
+    let points = RECORDS_POINTS.iter().flat_map(|point| CUTS.iter().map(move |cut| (*point, *cut)));
+    each(points, |(point, cut)| records_crash(point, *cut));
+}
+
+/// The store's first records write, by a process cut once it published: its records read after any power cut.
+#[test]
+fn the_first_records_write_reads_after_a_power_cut_once_published() {
+    let once = Env::new(BackendKind::Git);
+    write_records(once.reopen(), 1);
+    let published = records_state(once.reopen());
+    each(UNFLUSHED, |&&left| {
+        let env = Env::new(BackendKind::Git);
+        let wc = env.wc_path("w");
+        crash_child(BackendKind::Git, env.store.root(), &wc, "nodes.ordered#2", Cut::Power(left), &["records", "2"]);
+        let what = format!("{left:?}");
+        assert_eq!(records_state(env.reopen()), published, "{what}");
+        assert_consistent(&env.reopen(), &what);
+    });
+}
+
+/// A write cut once its nodes are renamed into a shard it made, the same write again finding them there, then a power
+/// cut after that write's barrier: the head the retry published reads, so it made the shard's name durable before
+/// naming the nodes in it.
+#[test]
+fn a_retry_that_finds_a_cut_writes_nodes_makes_their_names_durable_before_the_head_names_them() {
+    let once = Env::new(BackendKind::Git);
+    write_records(once.reopen(), 1);
+    let published = records_state(once.reopen());
+    each(UNFLUSHED, |&&left| {
+        let env = Env::new(BackendKind::Git);
+        let wc = env.wc_path("w");
+        let runs: &[(&str, &[&str])] = &[("nodes.renamed", &["records", "1"]), ("nodes.ordered", &["records", "2"])];
+        crash_children(&env, &wc, left, runs);
+        let what = format!("{left:?}");
+        assert_eq!(records_state(env.reopen()), published, "{what}");
+        assert_consistent(&env.reopen(), &what);
+    });
+}
+
+#[test]
+fn a_crash_between_sweep_steps_keeps_every_named_node() {
+    each(CUTS, |cut| sweep_crash(**cut));
 }
 
 store_test!(a_crash_at_any_point_of_a_snapshot_loses_nothing, |kind| {
@@ -370,6 +520,13 @@ fn a_file_an_update_took_away_stays_away_once_a_later_save_is_durable() {
         store.update("w", &wc, &p).unwrap();
         assert_eq!(file(&wc, "gone.txt"), None, "{left:?}");
         assert_eq!(store.read_file(&Rev::WorkingCopy("w"), "gone.txt").unwrap(), None, "{left:?}");
+    });
+}
+
+#[test]
+fn a_crash_at_any_point_of_a_carry_leaves_each_change_one_commit_and_the_save_can_be_redone() {
+    each(TRANSACTION_POINTS.iter().flat_map(|point| CUTS.iter().map(move |cut| (*point, *cut))), |(point, cut)| {
+        carry_crash(point, *cut)
     });
 }
 
@@ -548,7 +705,7 @@ fn a_change_whose_content_only_an_unfinished_import_brought_keeps_it_once_it_pub
 
 #[test]
 fn an_import_keeps_objects_a_killed_snapshot_had_already_written() {
-    each(cuts_at(&["op_heads.flush.before", "flush.moved"]), |(point, left)| {
+    each(cuts_at(&["tx.publish.before", "flush.moved"]), |(point, left)| {
         // The killed snapshot left the import's blob and tree as loose files whose names nobody flushed; the import
         // finds them in the store and does not copy them.
         let env = Env::new(BackendKind::Git);
@@ -583,10 +740,10 @@ fn a_bundle_import_keeps_commits_a_killed_writer_had_already_written() {
         let env = Env::new(BackendKind::Git);
         let root = env.store.root();
         let wc = env.wc_path("w");
-        env.store.add_working_copy("w", &wc, None, &prov("a")).unwrap();
         let before = tree_under(root);
         let journal = root.with_extension("flush-journal");
-        run_killed(BackendKind::Git, root, &wc, "op_heads.add.before", &["write-snapshot", "a.txt", "a\n"], &journal);
+        let write = ["write", &env.store.root_commit_id(), "a.txt", "a\n"];
+        run_killed(BackendKind::Git, root, &wc, "head.rename.before", &write, &journal);
 
         let bridge = env.store.git_dir();
         let git = |args: &[&str]| {
@@ -678,7 +835,7 @@ fn a_fold_after_a_killed_writer_never_archives_objects_that_a_power_cut_loses() 
 
         // The writer dies with its commit's objects and keep ref written but never flushed; the fold that follows sees
         // them and archives them; then the power goes.
-        run_killed(BackendKind::Git, root, &wc, "op_heads.flush.before", &["write-snapshot", "b.txt", "2\n"], &journal);
+        run_killed(BackendKind::Git, root, &wc, "tx.publish.before", &["write-snapshot", "b.txt", "2\n"], &journal);
         run_killed(BackendKind::Git, root, &wc, "fold.done", &["fold"], &journal);
         power_cut(root, &before, &journal, left);
 
@@ -948,7 +1105,7 @@ fn a_commit_an_earlier_import_brought_stays_reachable_when_its_branch_is_rewritt
 
 #[test]
 fn a_commit_no_operation_published_is_not_built_on() {
-    for point in ["tx.publish.before", "flush.objects.after", "op_heads.add.before"] {
+    for point in ["tx.publish.before", "flush.objects.after", "head.rename.before"] {
         let env = Env::new(BackendKind::Git);
         let root = env.store.root_commit_id();
         let wc = env.wc_path("w");
@@ -974,12 +1131,14 @@ fn an_operation_that_was_never_published_is_neither_undone_nor_restored() {
     let before = operations();
     let wc = env.wc_path("w");
     let child: &[&str] = &["write", &root, "x.txt", "x\n"];
-    crash_child(BackendKind::Git, env.store.root(), &wc, "op_heads.add.before", Cut::Kill, child);
+    crash_child(BackendKind::Git, env.store.root(), &wc, "head.rename.before", Cut::Kill, child);
     let left = operations().into_iter().find(|id| !before.contains(id)).expect("the killed child's operation");
     let store = env.reopen();
     let heads = store.visible_heads().unwrap();
-    for (what, done) in [("restore", store.restore(&left, &prov("a"))), ("undo", store.undo(&left, &prov("a")))] {
-        assert!(done.is_err(), "{what} took an operation nobody published");
+    let to = store.undo_to(&left, false, &common::NoLandings, &prov("a"));
+    let undone = store.undo(UndoTarget::Op(&left), &common::NoLandings, &prov("a"));
+    for (what, done) in [("undo --to", to.map(drop)), ("undo", undone.map(drop))] {
+        assert!(matches!(done, Err(loom_vcs_core::Error::NotFound(_))), "{what} took an operation nobody published");
     }
     assert_eq!(store.visible_heads().unwrap(), heads);
 }
@@ -1261,9 +1420,8 @@ fn a_commit_a_teammate_puts_on_the_branch_during_the_push_of_the_same_one_is_the
     let (status, said) = push.end();
     assert!(status.success(), "it is there: {said}");
     let store = r.env.reopen();
-    let next = store.describe("w", "work v2", &p).unwrap();
-    let pushed = store.push("origin", &r.url(), "work", &Rev::Commit(&next.commit_id), &[], &p);
-    assert!(pushed.unwrap_err().to_string().contains("someone else put there"));
+    let err = store.describe("w", "work v2", &p).unwrap_err();
+    assert!(matches!(err, loom_vcs_core::Error::Immutable(_)), "on a branch someone else put it on: {err}");
     assert_eq!(r.remote_branch("work"), Some(change.commit_id));
 }
 

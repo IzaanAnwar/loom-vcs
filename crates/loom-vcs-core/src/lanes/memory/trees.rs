@@ -43,6 +43,7 @@ fn kind_of(value: &[u8]) -> Result<(FileKind, &[u8])> {
         b'n' => FileKind::Normal,
         b'x' => FileKind::Executable,
         b'l' => FileKind::Symlink,
+        b'g' => FileKind::Gitlink,
         _ => return Err(Error::Refused(corrupt())),
     };
     Ok((kind, id))
@@ -59,6 +60,7 @@ fn value_of(nodes: &mut dyn NodeStore, file: &File) -> Result<Box<[u8]>> {
         FileKind::Normal => b'n',
         FileKind::Executable => b'x',
         FileKind::Symlink => b'l',
+        FileKind::Gitlink => b'g',
     };
     Ok([&[kind][..], &blob.0].concat().into_boxed_slice())
 }
@@ -166,6 +168,11 @@ impl Trees for MemoryTrees {
         let mut diff: Vec<_> = changes(self, from, to)?.into_iter().map(|(path, _, after)| (path, after)).collect();
         diff.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(diff)
+    }
+
+    fn markers_left(&self, _base: &TreeId, _edited: &TreeId) -> Result<Vec<String>> {
+        // Memory trees hold no conflicts: their merge keeps both versions as text.
+        Ok(vec![])
     }
 
     fn paths(&self, tree: &TreeId) -> Result<Vec<(String, FileKind)>> {

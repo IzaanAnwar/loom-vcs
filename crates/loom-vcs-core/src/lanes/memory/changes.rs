@@ -9,6 +9,7 @@ use crate::{Error, Result};
 const ONE: u8 = 1;
 const DIVERGENT: u8 = 2;
 const GONE: u8 = 3;
+const IMMUTABLE: u8 = 4;
 
 /// The change's state in `changes`. A change never set has no visible commit.
 pub(super) fn get(nodes: &dyn NodeStore, changes: Root, change: &ChangeId) -> Result<ChangeTree> {
@@ -17,6 +18,7 @@ pub(super) fn get(nodes: &dyn NodeStore, changes: Root, change: &ChangeId) -> Re
         Some((&ONE, tree)) => Ok(ChangeTree::One(TreeId::new(tree)?)),
         Some((&DIVERGENT, [])) => Ok(ChangeTree::Divergent),
         Some((&GONE, [])) => Ok(ChangeTree::Gone),
+        Some((&IMMUTABLE, tree)) => Ok(ChangeTree::Immutable(TreeId::new(tree)?)),
         _ => Err(Error::Refused(format!("the state of {change:?} is corrupt"))),
     }
 }
@@ -27,6 +29,7 @@ pub(super) fn set(nodes: &mut dyn NodeStore, changes: Root, change: &ChangeId, s
         ChangeTree::One(tree) => [&[ONE], tree.as_bytes()].concat(),
         ChangeTree::Divergent => vec![DIVERGENT],
         ChangeTree::Gone => vec![GONE],
+        ChangeTree::Immutable(tree) => [&[IMMUTABLE], tree.as_bytes()].concat(),
     };
     Ok(Some(trie::insert(nodes, changes, change.as_bytes(), &value)?))
 }

@@ -2,6 +2,8 @@
 //! operations, and publishing a new operation if the head has not moved. The history's own types stay behind this
 //! trait, so lane code never sees jj.
 
+use std::time::Instant;
+
 use super::ids::{ChangeId, OpId, TreeId};
 use super::lane_store::LaneRoot;
 use super::trie::NodeStore;
@@ -19,7 +21,11 @@ pub struct Head {
 pub enum ChangeTree {
     /// One visible commit, with this tree.
     One(TreeId),
-    /// Several visible commits, from a fetch of rewritten history: loom never picks one.
+    /// One visible commit, with this tree, that no save may rewrite: it is on trunk, a tag or someone else's branch,
+    /// or another store wrote it. A capture is kept whole in a backup instead.
+    Immutable(TreeId),
+    /// Several visible commits, none of them ours: another store rewrote a change a copy follows. loom never picks
+    /// one; a capture is kept whole in a backup until a person does.
     Divergent,
     /// No visible commit: the change was abandoned and no rewrite gave the lane a new one.
     Gone,
@@ -65,6 +71,8 @@ pub enum FileKind {
     Executable,
     /// A symbolic link; the bytes are its target, never followed.
     Symlink,
+    /// Another repository's commit pinned at this path; the bytes are its id. A copy never reads inside one.
+    Gitlink,
 }
 
 impl File {
@@ -84,6 +92,9 @@ pub trait Trees {
     fn diff(&self, from: &TreeId, to: &TreeId) -> Result<Vec<(String, Option<File>)>>;
     /// Every path the tree holds and its kind, in path order, without reading any file's bytes.
     fn paths(&self, tree: &TreeId) -> Result<Vec<(String, FileKind)>>;
+    /// The paths `base` holds conflicted and `edited` holds resolved with marker lines still in them: a resolution
+    /// nobody may publish until a person confirms the lines are content.
+    fn markers_left(&self, base: &TreeId, edited: &TreeId) -> Result<Vec<String>>;
 }
 
 /// The operation log, as lane code sees it.
@@ -94,8 +105,14 @@ pub trait History {
     fn publish(&mut self, base: &Head, edit: Edit) -> Result<Published>;
     /// Held across a rebuild after lost compares: no other publish moves the head while it is held.
     fn lock_publisher(&mut self) -> Result<Box<dyn PublisherLock>>;
+    /// Ends this history's waits for the publisher lock at `until`: a publish, or `lock_publisher`, still waiting then
+    /// returns `Error::Busy` with nothing written. `None` waits as long as it takes.
+    fn bound_waits(&mut self, until: Option<Instant>);
     fn trees(&self) -> &dyn Trees;
     fn trees_mut(&mut self) -> &mut dyn Trees;
+    /// Removes what no head names any more, when enough was written since it last ran. Never from a hook, whose reply
+    /// must not wait on it. Readers that meet what it removed read the new head and start over.
+    fn sweep_if_due(&mut self) -> Result<()>;
     /// Where the lane tries' nodes live.
     fn nodes(&self) -> &dyn NodeStore;
     fn nodes_mut(&mut self) -> &mut dyn NodeStore;

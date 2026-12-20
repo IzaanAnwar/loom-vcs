@@ -3,23 +3,22 @@
 use loom_vcs_core::lanes::backend::CopyBackend;
 use loom_vcs_core::lanes::decide::Obstruction;
 use loom_vcs_core::lanes::engine::{self, Disposition, Kept, Op, PruneOptions, Step, Why};
-use loom_vcs_core::lanes::history::{ChangeTree, History};
+use loom_vcs_core::lanes::history::ChangeTree;
 use loom_vcs_core::lanes::ids::CopyId;
 use loom_vcs_core::lanes::lane::Binding;
 use loom_vcs_core::lanes::memory::{Act, During};
 
-use super::fixture::{Store, run_to};
+use super::fixture::{Store, TestHistory, run_to};
 
-fn change_tree(store: &Store) -> ChangeTree {
+fn change_tree<H: TestHistory>(store: &Store<H>) -> ChangeTree {
     let head = store.history.head().unwrap();
     store.history.change_tree(&head, &store.change).unwrap()
 }
 
 /// An edit saved while the change has several visible commits waits in the copy, and reaches the change once a person
 /// picks one, even when the pick is the tree the copy last saw.
-#[test]
-fn an_edit_made_during_divergence_reaches_the_change_once_it_is_resolved() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn an_edit_made_during_divergence_reaches_the_change_once_it_is_resolved<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let original = change_tree(&store);
     let change = store.change.clone();
@@ -37,10 +36,9 @@ fn an_edit_made_during_divergence_reaches_the_change_once_it_is_resolved() {
 
 /// A write into a retired generation after the update that retired it reaches the change at the next operation,
 /// even one with nothing else to publish, and even when the window capture never ran.
-#[test]
-fn a_late_write_into_a_retired_generation_reaches_the_change_at_the_next_update() {
+fn a_late_write_into_a_retired_generation_reaches_the_change_at_the_next_update<H: TestHistory>() {
     for stop_before_window in [false, true] {
-        let mut store = Store::with(&[("a.txt", "1")]);
+        let mut store = Store::<H>::with(&[("a.txt", "1")]);
         let copy = store.create("main");
         let old = store.lane(copy).live.unwrap().binding;
         store.move_change(&[("a.txt", "2")]);
@@ -62,9 +60,8 @@ fn a_late_write_into_a_retired_generation_reaches_the_change_at_the_next_update(
 }
 
 /// An archive carries what was written into the copy's retired generations, as it carries the copy's own edits.
-#[test]
-fn an_archive_carries_late_writes_into_retired_generations() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn an_archive_carries_late_writes_into_retired_generations<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let old = store.lane(copy).live.unwrap().binding;
     store.move_change(&[("a.txt", "2")]);
@@ -77,9 +74,8 @@ fn an_archive_carries_late_writes_into_retired_generations() {
 
 /// A retired generation whose change is divergent is kept, and says why, with its capture in a backup; once a person
 /// resolves the change, the next prune carries its late write and frees it.
-#[test]
-fn a_generation_is_kept_while_its_change_is_divergent_and_freed_once_it_resolves() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_generation_is_kept_while_its_change_is_divergent_and_freed_once_it_resolves<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let old = store.lane(copy).live.unwrap().binding;
     store.move_change(&[("a.txt", "2")]);
@@ -89,7 +85,7 @@ fn a_generation_is_kept_while_its_change_is_divergent_and_freed_once_it_resolves
     store.history.set_change(&change, ChangeTree::Divergent);
     store.outside.write(&old, "late.txt", Some(b"late")).unwrap();
 
-    let prune = |store: &mut Store| {
+    let prune = |store: &mut Store<H>| {
         let report = engine::prune(&mut store.history, &mut store.backend, copy, PruneOptions::default()).unwrap();
         report.generations.into_iter().map(|g| (g.disposition, g.backups)).collect::<Vec<_>>()
     };
@@ -110,9 +106,8 @@ fn a_generation_is_kept_while_its_change_is_divergent_and_freed_once_it_resolves
 
 /// A write into a retired generation whose capture the change could not take, because it was divergent, is captured
 /// again at later operations until the change takes it.
-#[test]
-fn a_late_write_a_divergent_change_could_not_take_is_captured_again_once_it_resolves() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_late_write_a_divergent_change_could_not_take_is_captured_again_once_it_resolves<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let old = store.lane(copy).live.unwrap().binding;
     store.move_change(&[("a.txt", "2")]);
@@ -132,8 +127,8 @@ fn a_late_write_a_divergent_change_could_not_take_is_captured_again_once_it_reso
 }
 
 /// A copy updated once, so its first generation is retired, with a write into that generation since.
-fn retired_with_a_late_write() -> (Store, CopyId, Binding) {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn retired_with_a_late_write<H: TestHistory>() -> (Store<H>, CopyId, Binding) {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let old = store.lane(copy).live.unwrap().binding;
     store.move_change(&[("a.txt", "2")]);
@@ -144,9 +139,8 @@ fn retired_with_a_late_write() -> (Store, CopyId, Binding) {
 
 /// The process stops after a capture is saved and before the backend is told: the generation stays listed, and the
 /// next operation reads it again and saves nothing twice.
-#[test]
-fn a_capture_saved_but_not_acknowledged_is_read_again_and_saved_once() {
-    let (mut store, copy, _) = retired_with_a_late_write();
+fn a_capture_saved_but_not_acknowledged_is_read_again_and_saved_once<H: TestHistory>() {
+    let (mut store, copy, _) = retired_with_a_late_write::<H>();
     let place = store.lane(copy).place;
     store.outside.during(During::Captured, Act::Stop);
     assert!(store.lanes().update(copy).is_err(), "the process stopped");
@@ -163,9 +157,8 @@ fn a_capture_saved_but_not_acknowledged_is_read_again_and_saved_once() {
 
 /// A write after the epoch was sampled and before the capture is acknowledged leaves a later epoch: the generation
 /// stays listed, and the operation's capture after its publish carries the write.
-#[test]
-fn a_write_after_the_epoch_was_sampled_is_carried_and_not_lost() {
-    let (mut store, copy, old) = retired_with_a_late_write();
+fn a_write_after_the_epoch_was_sampled_is_carried_and_not_lost<H: TestHistory>() {
+    let (mut store, copy, old) = retired_with_a_late_write::<H>();
     let place = store.lane(copy).place;
     let act = Act::Write { generation: old, path: "later.txt".into(), bytes: Some(b"later".to_vec().into()) };
     store.outside.during(During::Captured, act);
@@ -175,3 +168,16 @@ fn a_write_after_the_epoch_was_sampled_is_carried_and_not_lost() {
     assert_eq!(store.change_file("later.txt").as_deref(), Some("later"), "listed again after its publish");
     assert_eq!(store.backend.written(&place).unwrap(), vec![]);
 }
+
+crate::on_both_histories!(
+    a_late_write_into_a_retired_generation_reaches_the_change_at_the_next_update,
+    an_archive_carries_late_writes_into_retired_generations,
+    a_capture_saved_but_not_acknowledged_is_read_again_and_saved_once,
+    a_write_after_the_epoch_was_sampled_is_carried_and_not_lost,
+);
+
+crate::on_memory_history!(
+    an_edit_made_during_divergence_reaches_the_change_once_it_is_resolved,
+    a_generation_is_kept_while_its_change_is_divergent_and_freed_once_it_resolves,
+    a_late_write_a_divergent_change_could_not_take_is_captured_again_once_it_resolves,
+);

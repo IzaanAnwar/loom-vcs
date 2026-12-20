@@ -228,7 +228,7 @@ fn crash_recovery(kind_arg: &str, store_dir: &Path, wc: &Path) {
         return;
     }
     let exe = std::env::current_exe().unwrap();
-    for point in ["op_heads.remove_old.before", "tx.publish.before", "wc.finish.before"] {
+    for point in ["head.renamed", "tx.publish.before", "wc.finish.before"] {
         let status = Command::new(&exe)
             .args(["crash", kind_arg, &store_dir.display().to_string(), "main", &wc.display().to_string()])
             .env("LOOM_VCS_KILL_AT", point)

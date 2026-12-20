@@ -1,5 +1,6 @@
-//! The lane engine: creating, updating and archiving copies, recovering an interrupted publish, and pruning retired
-//! generations when a person or an agent asks, over any `History` and `CopyBackend`.
+//! The lane engine: creating, updating and archiving copies, saving what was written in them, recovering an
+//! interrupted publish, and pruning retired generations when a person or an agent asks, over any `History` and
+//! `CopyBackend`.
 //!
 //! Every operation is a run of steps in the order the model checker proved (`tests/lane_model`), and every decision is
 //! one of the `decide` functions the model calls. A run can stop after any step, as a killed process does; the next
@@ -13,8 +14,11 @@ mod retired;
 mod run;
 mod transact;
 
+use std::time::{Duration, Instant};
+
 use crate::lanes::backend::CopyBackend;
 use crate::lanes::decide::Obstruction;
+use crate::lanes::dirty::Dirty;
 use crate::lanes::history::{ChangeTree, History};
 use crate::lanes::ids::{ChangeId, CopyId, TreeId};
 use crate::lanes::lane::{Lane, LaneState};
@@ -46,6 +50,22 @@ pub struct Report {
     pub behind: Option<Behind>,
     /// The backups this operation saved, each with why.
     pub backups: Vec<Backup>,
+    /// Why the sweep due after the operation failed. The operation stands; the next one runs the sweep again.
+    pub sweep_failed: Option<String>,
+    /// What the operation read of the copy is in the history: carried into the change, kept in a backup, or found to
+    /// hold nothing new.
+    pub saved: bool,
+}
+
+/// What became of a save.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Saved {
+    Done(Report),
+    /// The copy or the store stayed busy for the whole budget. Nothing is lost: the copy's journal keeps what was
+    /// written, for the next save.
+    Deferred {
+        why: String,
+    },
 }
 
 /// A tree kept whole in the history, because no change could take it.
@@ -63,6 +83,8 @@ pub enum Why {
     Ignored,
     /// A capture whose change has no visible commit.
     ChangeGone,
+    /// A capture whose change no save may rewrite.
+    Immutable,
     /// A capture whose change has several visible commits; it is carried once a person picks one.
     ChangeDivergent,
     /// What was written into a build that was never published.
@@ -93,6 +115,8 @@ pub enum Behind {
     Behind { tree: TreeId },
     /// The change has no visible commit: no update helps, the copy keeps its tree.
     ChangeGone,
+    /// The change is no longer ours to save into: no update helps, the copy keeps its tree.
+    ChangeImmutable,
     /// The change has several visible commits: no update helps until a person picks one.
     ChangeDivergent,
 }
@@ -102,9 +126,12 @@ pub enum Op {
     Create,
     Update,
     Archive,
+    /// Carries what was written into the change, and publishes no generation.
+    Save,
 }
 
-/// Lane operations over one history and one backend.
+/// Lane operations over one history and one backend. `create`, `update` and `archive` then run a sweep of the history
+/// when one is due, since a person or an agent asked for them; a hook's save never does.
 pub struct Lanes<'a> {
     history: &'a mut dyn History,
     backend: &'a mut dyn CopyBackend,
@@ -117,24 +144,66 @@ impl<'a> Lanes<'a> {
 
     /// Makes a copy named `name` that follows `change`. The name is claimed first, so two copies never share one.
     pub fn create(&mut self, name: &str, change: &ChangeId) -> Result<(CopyId, Report)> {
-        let copy = self.reserve(name, change)?;
-        let report = self.start(copy, Op::Create)?.finish()?;
-        Ok((copy, report))
+        let made = self.reserve(name, change).and_then(|copy| Ok((copy, self.start(copy, Op::Create)?.finish()?)));
+        self.then_sweep(made, |(_, report)| report)
     }
 
     /// Publishes the change's tree into the copy, after carrying the copy's own edits into the change.
     pub fn update(&mut self, copy: CopyId) -> Result<Report> {
-        self.start(copy, Op::Update)?.finish()
+        let updated = self.start(copy, Op::Update).and_then(Run::finish);
+        self.then_sweep(updated, |report| report)
     }
 
     /// Closes the copy: its edits are carried into the change, the copy leaves its name, and the name is free again.
     pub fn archive(&mut self, copy: CopyId) -> Result<Report> {
-        self.start(copy, Op::Archive)?.finish()
+        let archived = self.start(copy, Op::Archive).and_then(Run::finish);
+        self.then_sweep(archived, |report| report)
+    }
+
+    /// Saves what was written in the copy since its last save: the paths `dirty` names, with every path its journal
+    /// holds, or the whole live generation when either says `Unknown`. `dirty` goes into the journal first, so a save
+    /// that defers or dies leaves it for the next one; the journal lets go of what this save read only once that is
+    /// in the history. Waits at most `budget` for the copy and the store, then defers. Never sweeps: a hook's reply
+    /// must not wait on it.
+    pub fn save(&mut self, copy: CopyId, dirty: &Dirty, budget: Duration) -> Result<Saved> {
+        let until = Instant::now() + budget;
+        self.history.bound_waits(Some(until));
+        let saved = self.save_by(copy, dirty, until);
+        self.history.bound_waits(None);
+        match saved {
+            Err(Error::Busy(why)) => Ok(Saved::Deferred { why }),
+            saved => saved.map(Saved::Done),
+        }
+    }
+
+    fn save_by(&mut self, copy: CopyId, dirty: &Dirty, until: Instant) -> Result<Report> {
+        let mut journal = self.backend.journal(&lane_at(self.history, copy)?.place)?;
+        journal.append(dirty)?;
+        let mut run = Run::start(self.history, self.backend, copy, Op::Save, Some(until))?;
+        // Read under the copy's lock: what any save before this one left open is here.
+        let open = journal.open()?;
+        run.reading(open.dirty);
+        let report = run.finish()?;
+        if report.saved {
+            journal.clear_through(open.through)?;
+        }
+        Ok(report)
+    }
+
+    /// Runs a due sweep once the operation is done, whatever became of it. The sweep is upkeep: it never fails the
+    /// operation or holds up its publish, and a sweep that fails is reported in the operation's report.
+    fn then_sweep<T>(&mut self, done: Result<T>, report: impl FnOnce(&mut T) -> &mut Report) -> Result<T> {
+        let swept = self.history.sweep_if_due();
+        let mut done = done?;
+        if let Err(err) = swept {
+            report(&mut done).sweep_failed = Some(err.to_string());
+        }
+        Ok(done)
     }
 
     /// An operation as single steps, for a caller that stops between them.
     pub fn start(&mut self, copy: CopyId, op: Op) -> Result<Run<'_>> {
-        Run::start(self.history, self.backend, copy, op)
+        Run::start(self.history, self.backend, copy, op, None)
     }
 
     /// A paused run, from where it stopped. It must have been started on this store.
@@ -174,14 +243,20 @@ impl<'a> Lanes<'a> {
 
 /// The copy's lane at the head.
 pub(super) fn lane_at(history: &dyn History, copy: CopyId) -> Result<Lane> {
-    let head = history.head()?;
-    head.lanes.lane(history.nodes(), copy)?.ok_or_else(|| Error::NotFound(format!("copy {copy}")))
+    loop {
+        let head = history.head()?;
+        match head.lanes.lane(history.nodes(), copy) {
+            Err(Error::Stale(_)) if transact::moved_on(history, &head.op)? => {}
+            read => return read?.ok_or_else(|| Error::NotFound(format!("copy {copy}"))),
+        }
+    }
 }
 
-/// The tree a copy should hold: its change's one visible commit.
+/// The tree a copy should hold: its change's one visible commit, while the change is ours to save into.
 pub(super) fn wanted_tree(state: ChangeTree) -> std::result::Result<TreeId, Obstruction> {
     match state {
         ChangeTree::One(tree) => Ok(tree),
+        ChangeTree::Immutable(_) => Err(Obstruction::ChangeImmutable),
         ChangeTree::Divergent => Err(Obstruction::ChangeDivergent),
         ChangeTree::Gone => Err(Obstruction::ChangeGone),
     }

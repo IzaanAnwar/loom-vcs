@@ -17,10 +17,20 @@
 //!   import <git> <ref> <bm>   import a ref from a git repository as bookmark <bm>
 //!   write <parent> <f> <text> write a file on a commit, as a change of its own
 //!   rebase <change> <commit>  rebase a change (and its descendants) onto a commit
+//!   records <n>               publish n records-only writes, each handing out one more number
+//!   carry <change> <f> <text> save a file into a change through the lanes history, restacking what is above it
+//!   sweep                     sweep the records' nodes
+//!   journal-append <path>     append a path of generation 1 to the save journal in <store>, a plain directory
+//!   journal-open              print the number of the journal's last open entry
+//!   journal-clear <through>   clear the journal's entries up to <through>
 
 use std::path::Path;
 
-use loom_vcs_core::engine::{BackendKind, Identity, Provenance, Repo, Rev, StoreOptions};
+use loom_vcs_core::engine::{BackendKind, Identity, JjHistory, Provenance, Repo, Rev, StoreOptions};
+use loom_vcs_core::lanes::dirty::{Dirty, Touched};
+use loom_vcs_core::lanes::history::{Carry, ChangeTree, Edit, File, History as _, Published};
+use loom_vcs_core::lanes::ids::{ChangeId, GenId};
+use loom_vcs_core::lanes::journal::{FileJournal, Journal as _};
 use loom_vcs_core::network::Network;
 
 fn main() {
@@ -37,6 +47,13 @@ fn main() {
         signer: None,
         network: Network::isolated(),
     };
+    if let Some(journaled) = journal(Path::new(store), action, rest) {
+        if let Err(e) = journaled {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if action == "init" {
         if let Err(e) = Repo::init(Path::new(store), BackendKind::Git, &opts) {
             eprintln!("{e}");
@@ -46,6 +63,41 @@ fn main() {
     }
     let store = Repo::open(Path::new(store), &opts).expect("opening the store");
     let prov: Provenance = [("loom-vcs.via".to_string(), "crash-child".to_string())].into();
+    if let ("carry", [change, file, text]) = (action.as_str(), rest) {
+        let letters = jj_lib::backend::ChangeId::try_from_reverse_hex(change).expect("a change id");
+        let letters = jj_lib::object_id::ObjectId::as_bytes(&letters);
+        let change = ChangeId::new(letters).expect("a change id");
+        let mut history = JjHistory::new(store, prov);
+        loop {
+            let head = history.head().expect("reading the head");
+            let Ok(ChangeTree::One(base)) = history.change_tree(&head, &change) else {
+                eprintln!("the change has no one commit to save into");
+                std::process::exit(1);
+            };
+            let edits = [(file.clone(), Some(File::normal(text.as_bytes())))];
+            let captured = history.trees_mut().edit(&base, &edits).expect("writing the tree");
+            let carry = Carry { change: change.clone(), base, captured };
+            let edit = Edit { lanes: head.lanes, carries: vec![carry], backups: vec![] };
+            if let Published::Done(_) = history.publish(&head, edit).expect("publishing") {
+                return;
+            }
+        }
+    }
+    if let ("records", [n]) = (action.as_str(), rest) {
+        let mut history = JjHistory::new(store, Default::default());
+        for _ in 0..n.parse::<u32>().expect("a count") {
+            loop {
+                let head = history.head().expect("reading the head");
+                let mut lanes = head.lanes;
+                lanes.allocate();
+                let edit = Edit { lanes, carries: vec![], backups: vec![] };
+                if let Published::Done(_) = history.publish(&head, edit).expect("publishing") {
+                    break;
+                }
+            }
+        }
+        return;
+    }
     let wc_path = Path::new(wc_path);
     let result = match (action.as_str(), rest) {
         ("snapshot", []) => store.snapshot(wc, wc_path, &prov).map(|_| ()),
@@ -59,6 +111,7 @@ fn main() {
         ("add", [parent]) => store.add_working_copy(wc, wc_path, Some(&Rev::Commit(parent)), &prov).map(|_| ()),
         ("edit", [commit]) => store.edit_working_copy(wc, wc_path, &Rev::Commit(commit), &prov).map(|_| ()),
         ("fold", []) => store.fold_keep_refs().map(|_| ()),
+        ("sweep", []) => store.sweep().map(|_| ()),
         ("maintain", []) => store.maintain().map(|_| ()),
         ("bundle-import", [file]) => store.bundle_import(Path::new(file), &prov).map(|_| ()),
         ("fetch", [remote, url]) => store.fetch(remote, url, &prov).map(|_| ()),
@@ -81,4 +134,17 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(1);
     }
+}
+
+/// The journal actions, which need no store.
+fn journal(dir: &Path, action: &str, rest: &[String]) -> Option<loom_vcs_core::Result<()>> {
+    let mut journal = FileJournal::at(dir);
+    Some(match (action, rest) {
+        ("journal-append", [path]) => {
+            journal.append(&Dirty::Paths([Touched { generation: GenId(1), path: path.clone() }].into()))
+        }
+        ("journal-open", []) => journal.open().map(|open| println!("{}", open.through)),
+        ("journal-clear", [through]) => journal.clear_through(through.parse().expect("a number")),
+        _ => return None,
+    })
 }

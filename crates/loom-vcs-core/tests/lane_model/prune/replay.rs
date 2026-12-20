@@ -26,7 +26,7 @@ use super::{
     Scenario, Spot, State,
 };
 use crate::divergence::{Divergence, agree};
-use crate::fixture::Store;
+use crate::fixture::MemoryStore as Store;
 
 /// The model's files by the memory backend's paths: the two it saved, the plant, the ignored file and the cache entry.
 const FILES: [(Name, &str); 5] = [(NAME_A, "a"), (NAME_C, "d/c"), (NAME_P, "p"), (NAME_I, "i"), (NAME_K, "k")];

@@ -6,11 +6,22 @@
 //! that lane's path.
 
 use super::codec::{self, Reader, Writer};
-use super::ids::{CopyId, GenId};
+use std::collections::BTreeSet;
+
+use super::ids::{CopyId, GenId, TreeId};
 use super::lane::{Binding, Lane, LaneState, Retired};
 use super::name_key::NameKey;
 use super::trie::{self, NodeId, NodeStore, Root};
 use crate::{Error, Result};
+
+/// What a trie's values are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nesting {
+    /// Records.
+    Flat,
+    /// Roots of inner tries, one per outer key, whose values are records.
+    Nested,
+}
 
 /// The roots of a store's lane tries, and the next unused number for a copy, a generation or a foreign entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,6 +53,11 @@ impl LaneRoot {
 
     pub fn lane(&self, nodes: &dyn NodeStore, copy: CopyId) -> Result<Option<Lane>> {
         trie::get(nodes, self.lanes, &copy.0.to_be_bytes())?.map(|b| codec::decode_lane(&b)).transpose()
+    }
+
+    /// Every lane, archived ones included.
+    pub fn lanes(&self, nodes: &dyn NodeStore) -> Result<Vec<Lane>> {
+        trie::entries(nodes, self.lanes)?.iter().map(|(_, bytes)| codec::decode_lane(bytes)).collect()
     }
 
     /// Stores a lane. Its name key must be free, or already its own, unless the lane is archived, which frees it. A
@@ -173,6 +189,36 @@ impl LaneRoot {
         let key = codec::encode_binding(entry)?;
         self.foreign = set_nested(nodes, self.foreign, &copy.0.to_be_bytes(), &key, Some(&order))?;
         Ok(true)
+    }
+
+    /// Every trie the lanes keep, with whether each value of it is the root of a trie of its own.
+    /// Every tree the lanes name: each generation's, live, being published or retired, and each retired generation's
+    /// last capture. What git's garbage collection must keep, and what a full check reads.
+    pub fn trees(&self, nodes: &dyn NodeStore) -> Result<BTreeSet<TreeId>> {
+        let mut trees = BTreeSet::new();
+        for (_, value) in trie::entries(nodes, self.lanes)? {
+            let lane = codec::decode_lane(&value)?;
+            let pending = lane.pending.iter().flat_map(|pending| pending.next.iter().chain(&pending.prior));
+            trees.extend(lane.live.iter().chain(pending).map(|generation| generation.seen.clone()));
+        }
+        for (_, inner) in trie::entries(nodes, self.retired)? {
+            for (_, value) in trie::entries(nodes, Some(node_id_of(&inner)?))? {
+                let retired = codec::decode_retired(&value)?;
+                trees.extend([retired.generation.seen, retired.last_capture]);
+            }
+        }
+        Ok(trees)
+    }
+
+    pub fn tries(&self) -> [(Root, Nesting); 6] {
+        [
+            (self.lanes, Nesting::Flat),
+            (self.names, Nesting::Flat),
+            (self.archived, Nesting::Nested),
+            (self.retired, Nesting::Nested),
+            (self.slots, Nesting::Nested),
+            (self.foreign, Nesting::Nested),
+        ]
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {

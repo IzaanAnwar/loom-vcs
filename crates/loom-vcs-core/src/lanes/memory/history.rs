@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Instant;
 
 use super::changes;
 use super::trees::{Costs, MemoryTrees, changes};
@@ -94,7 +95,8 @@ impl MemoryHistory {
         OpId::new(&(self.ops.len() as u64 - 1).to_be_bytes()).expect("eight bytes")
     }
 
-    /// Applies each carry to its change, or keeps the capture as a backup when the change has no single commit.
+    /// Applies each carry to its change, or keeps the capture as a backup when the change has no single commit. A store
+    /// refuses a carry into an immutable change, so the engine backs such captures up itself.
     fn apply(&mut self, mut changes: Root, carries: Vec<Carry>) -> Result<Root> {
         for carry in carries {
             match changes::get(&self.trees, changes, &carry.change)? {
@@ -103,6 +105,9 @@ impl MemoryHistory {
                     changes = changes::set(&mut self.trees, changes, &carry.change, &ChangeTree::One(merged))?;
                 }
                 ChangeTree::Divergent | ChangeTree::Gone => self.backups.push(carry.captured),
+                ChangeTree::Immutable(_) => {
+                    return Err(Error::Immutable(format!("{:?} is not ours to rewrite", carry.change)));
+                }
             }
         }
         Ok(changes)
@@ -143,6 +148,14 @@ impl History for MemoryHistory {
         self.ops.push(Snapshot { lanes: edit.lanes, changes, backups: self.backups.len() });
         self.head().map(|head| Published::Done(Box::new(head)))
     }
+
+    /// Memory keeps every node it was given: nothing to sweep.
+    fn sweep_if_due(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// One process holds a memory history, so nothing here waits.
+    fn bound_waits(&mut self, _until: Option<Instant>) {}
 
     fn lock_publisher(&mut self) -> Result<Box<dyn PublisherLock>> {
         if self.publisher_locked.replace(true) {
