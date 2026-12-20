@@ -96,7 +96,8 @@ const COMMIT: Intent = runs(
     "record your edits as a commit",
     "commit",
     &["commit", "-m", "<message>"],
-    "there is no index: commit records every edit in the copy, as git's -a would, and starts a new empty change on top",
+    "there is no index: commit records every edit in the copy, new files included (git's -a leaves those out), and \
+     starts a new empty change on top",
 );
 const STAGE: Intent = runs(
     "stage edits for the next commit",
@@ -184,14 +185,16 @@ const SYNC: Intent = runs(
     "catch up with trunk",
     "sync",
     &["sync"],
-    "sync fetches, lands what merged and restacks your changes onto trunk in the store, with no merge commit, and may \
-     push the PR above a landed change to retarget it; your files change only when you then run update",
+    "sync fetches, lands what merged and restacks each stack onto its base, trunk unless you chose another, with no \
+     merge commit, and may push the PR above a landed change to retarget it; your files change only when you then \
+     run update",
 );
 const UPDATE: Intent = runs(
     "bring the files up to date after sync",
     "update",
     &["update"],
-    "update swaps the copy's files to its change's tree in one step",
+    "update swaps the copy's folder for one at its change's tree in one step; a shell that did not load shell-init \
+     must cd back into the copy",
 );
 const MERGE_INTO: Intent = runs(
     "merge another branch into this work",
@@ -246,8 +249,13 @@ const UNDO: Intent = runs(
     &["undo"],
     "undo reverts this session's last operation other than a save; later saves stay, and so does trunk",
 );
-const OP_LOG: Intent =
-    runs("see what happened", "op log", &["op", "log"], "op log lists the store's operations, each one undoable");
+const OP_LOG: Intent = runs(
+    "see what happened",
+    "op log",
+    &["op", "log"],
+    "op log lists the store's operations; undo reverts this session's own, another session's needs the owner, and \
+         landings and publish records stay",
+);
 const UNDO_OTHER: Intent = owner(runs(
     "undo another session's operation",
     "undo",

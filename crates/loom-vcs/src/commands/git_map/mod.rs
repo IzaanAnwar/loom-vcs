@@ -267,6 +267,17 @@ mod tests {
     }
 
     #[test]
+    fn effect_lines_claim_no_more_than_the_command_does() {
+        let effect = |verb: &str, command: &str| {
+            intents(verb).iter().find(|intent| intent.command == command).expect(command).effect
+        };
+        assert!(effect("commit", "commit").contains("new files included"));
+        assert!(effect("pull", "sync").contains("onto its base"));
+        assert!(effect("pull", "update").contains("cd back into"));
+        assert!(!effect("reflog", "op log").contains("each one undoable"));
+    }
+
+    #[test]
     fn an_intent_names_its_own_command_and_every_verb_has_one() {
         let commands = registry();
         for row in GIT_VERBS {
