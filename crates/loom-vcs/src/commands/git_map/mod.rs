@@ -255,6 +255,16 @@ mod tests {
         }
     }
 
+    fn intents(verb: &str) -> &'static [Intent] {
+        row(verb).expect(verb).intents
+    }
+
+    #[test]
+    fn staging_offers_nothing_that_commits() {
+        assert!(matches!(intents("add")[0].example, Example::LoomVcs(&["status"])));
+        assert!(intents("add").iter().all(|intent| intent.command != "commit"));
+    }
+
     #[test]
     fn an_intent_names_its_own_command_and_every_verb_has_one() {
         let commands = registry();

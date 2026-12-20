@@ -100,9 +100,10 @@ const COMMIT: Intent = runs(
 );
 const STAGE: Intent = runs(
     "stage edits for the next commit",
-    "commit",
-    &["commit", "-m", "<message>"],
-    "there is no index: every edit is already saved into the working change, and commit records all of them",
+    "status",
+    &["status"],
+    "nothing to stage: edits are saved into the working change as you go, and commit records all of them when you \
+     are ready",
 );
 const SPLIT: Intent =
     later("commit only some paths", "split", SLICE_2, "until then, commit records every edit in the copy");
