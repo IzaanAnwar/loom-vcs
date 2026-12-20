@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Instant;
 
 use super::changes;
 use super::trees::{Costs, MemoryTrees, changes};
@@ -152,6 +153,9 @@ impl History for MemoryHistory {
     fn sweep_if_due(&mut self) -> Result<()> {
         Ok(())
     }
+
+    /// One process holds a memory history, so nothing here waits.
+    fn bound_waits(&mut self, _until: Option<Instant>) {}
 
     fn lock_publisher(&mut self) -> Result<Box<dyn PublisherLock>> {
         if self.publisher_locked.replace(true) {

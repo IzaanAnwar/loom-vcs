@@ -23,7 +23,7 @@ pub(super) struct Change<'a> {
 
 /// What became of a capture saved against the followed change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Saved {
+pub(super) enum Stored {
     /// Merged into the change's one commit.
     Carried,
     /// The change is gone or immutable, so the capture is kept whole in a backup.
@@ -33,10 +33,10 @@ pub(super) enum Saved {
     Frozen,
 }
 
-impl Saved {
+impl Stored {
     /// Whether the capture's tree becomes the base of the next capture.
     pub fn advances_base(self) -> bool {
-        self != Saved::Frozen
+        self != Stored::Frozen
     }
 }
 
@@ -57,13 +57,13 @@ impl Change<'_> {
     /// Saves a capture of the followed change, by what the change resolves to at this change's head: never against an
     /// earlier look, which another writer may have made stale. With no change followed, as for a build never
     /// published, the capture goes to a backup.
-    pub fn keep(&mut self, base: &TreeId, captured: &TreeId) -> Result<Saved> {
+    pub fn keep(&mut self, base: &TreeId, captured: &TreeId) -> Result<Stored> {
         let (kept, into) = match &self.followed {
-            None => (Saved::BackedUp, Err(Why::NeverPublished)),
-            Some((change, ChangeTree::One(_))) => (Saved::Carried, Ok(change)),
-            Some((_, ChangeTree::Gone)) => (Saved::BackedUp, Err(Why::ChangeGone)),
-            Some((_, ChangeTree::Immutable(_))) => (Saved::BackedUp, Err(Why::Immutable)),
-            Some((_, ChangeTree::Divergent)) => (Saved::Frozen, Err(Why::ChangeDivergent)),
+            None => (Stored::BackedUp, Err(Why::NeverPublished)),
+            Some((change, ChangeTree::One(_))) => (Stored::Carried, Ok(change)),
+            Some((_, ChangeTree::Gone)) => (Stored::BackedUp, Err(Why::ChangeGone)),
+            Some((_, ChangeTree::Immutable(_))) => (Stored::BackedUp, Err(Why::Immutable)),
+            Some((_, ChangeTree::Divergent)) => (Stored::Frozen, Err(Why::ChangeDivergent)),
         };
         if base != captured {
             match into {

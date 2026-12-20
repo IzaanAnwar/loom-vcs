@@ -19,6 +19,7 @@ mod working_copy;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use futures::StreamExt as _;
 use jj_lib::backend::{ChangeId, CommitId, TreeValue};
@@ -279,11 +280,17 @@ impl Repo {
 
     /// Takes the store lock, telling `on_wait`'s callback when it has to wait.
     pub(in crate::engine) fn lock_store(&self) -> Result<StoreLock> {
-        StoreLock::take(&self.root, &|holder| {
+        self.lock_store_until(None)
+    }
+
+    /// The store lock, or `busy` once `until` passes without it.
+    pub(in crate::engine) fn lock_store_until(&self, until: Option<Instant>) -> Result<StoreLock> {
+        let waiting = |holder: Option<&Holder>| {
             if let Some(waiting) = &self.waiting {
                 waiting(holder);
             }
-        })
+        };
+        StoreLock::take(&self.root, &waiting, until)
     }
 
     pub fn kind(&self) -> BackendKind {

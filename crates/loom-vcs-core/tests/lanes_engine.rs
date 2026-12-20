@@ -11,6 +11,8 @@ mod fixture;
 mod prune;
 #[path = "lanes_engine/recovery.rs"]
 mod recovery;
+#[path = "lanes_engine/saves.rs"]
+mod saves;
 #[path = "lanes_engine/scale.rs"]
 mod scale;
 

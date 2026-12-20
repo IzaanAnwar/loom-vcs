@@ -2,6 +2,8 @@
 //! operations, and publishing a new operation if the head has not moved. The history's own types stay behind this
 //! trait, so lane code never sees jj.
 
+use std::time::Instant;
+
 use super::ids::{ChangeId, OpId, TreeId};
 use super::lane_store::LaneRoot;
 use super::trie::NodeStore;
@@ -103,6 +105,9 @@ pub trait History {
     fn publish(&mut self, base: &Head, edit: Edit) -> Result<Published>;
     /// Held across a rebuild after lost compares: no other publish moves the head while it is held.
     fn lock_publisher(&mut self) -> Result<Box<dyn PublisherLock>>;
+    /// Ends this history's waits for the publisher lock at `until`: a publish, or `lock_publisher`, still waiting then
+    /// returns `Error::Busy` with nothing written. `None` waits as long as it takes.
+    fn bound_waits(&mut self, until: Option<Instant>);
     fn trees(&self) -> &dyn Trees;
     fn trees_mut(&mut self) -> &mut dyn Trees;
     /// Removes what no head names any more, when enough was written since it last ran. Never from a hook, whose reply

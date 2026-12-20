@@ -3,7 +3,7 @@
 //! while it removes files, so these captures run beside it and read its record's state when they save.
 
 use super::Backup;
-use super::transact::{self, Saved};
+use super::transact::{self, Stored};
 use crate::Result;
 use crate::lanes::backend::{Capture, CopyBackend, Epoch};
 use crate::lanes::decide::prune::State as PruneState;
@@ -14,7 +14,7 @@ use crate::lanes::lane::Retired;
 /// What a capture of a retired generation saved: the entry as saved, what became of the capture, and its backups.
 pub(super) struct Captured {
     pub after: Retired,
-    pub saved: Saved,
+    pub saved: Stored,
     pub backups: Vec<Backup>,
 }
 
@@ -66,7 +66,7 @@ pub(super) fn capture_written(
         if captured.saved.advances_base() {
             backend.captured(&retired.generation, *epoch)?;
         }
-        carried |= captured.saved == Saved::Carried && captured.after.last_capture != retired.last_capture;
+        carried |= captured.saved == Stored::Carried && captured.after.last_capture != retired.last_capture;
         backups.extend(captured.backups);
     }
     Ok((carried, backups))

@@ -87,7 +87,7 @@ impl Replay {
         let change = store.change.clone();
         let copy = match scenario {
             Scenario::Create => store.lanes().reserve("copy", &change).unwrap(),
-            Scenario::Update | Scenario::Archive => store.create("copy"),
+            Scenario::Update | Scenario::Archive | Scenario::Save => store.create("copy"),
         };
         // The model's Archive starts after an update that left the tracked file as it was; the others start from a
         // change that moved it.
@@ -130,6 +130,7 @@ impl Replay {
                     Op::Create => EngineOp::Create,
                     Op::Update => EngineOp::Update,
                     Op::Archive => EngineOp::Archive,
+                    Op::Save => EngineOp::Save,
                 };
                 self.run = Some(self.store.lanes().start(self.copy, op).unwrap().pause());
             }
@@ -201,7 +202,7 @@ impl Replay {
         self.last = Some(ran);
         if let (Some(slot), Some(p)) = (paused.archive_slot(), &after.process)
             && at == Step::Save
-            && p.kind == PendingKind::Archive
+            && p.kind == Some(PendingKind::Archive)
         {
             self.learn(p.building, slot, None);
         }

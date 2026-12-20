@@ -44,6 +44,28 @@ fn wait_lock(file: &File, exclusive: bool, path: &Path) -> Result<()> {
     os::lock(file, exclusive, true).map_err(Error::io(path.display()))
 }
 
+/// Takes the lock on `file` by `until`, or returns `busy()`: tries again with a pause that doubles up to 100 ms. With
+/// no `until`, waits as long as it takes.
+fn lock_until(
+    file: &File,
+    exclusive: bool,
+    path: &Path,
+    until: Option<Instant>,
+    busy: impl Fn() -> Error,
+) -> Result<()> {
+    let Some(until) = until else { return wait_lock(file, exclusive, path) };
+    let mut pause = Duration::from_millis(5);
+    while !try_lock(file, exclusive, path)? {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(busy());
+        }
+        std::thread::sleep(pause.min(left));
+        pause = (pause * 2).min(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 /// `flock`: whole-file, and never in the way of a read, so anyone may read a holder's record.
 #[cfg(not(windows))]
 mod os {
@@ -231,16 +253,9 @@ impl OpenHold {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = root.join(OPEN_FILE);
         let open = lock_file(&path)?;
-        let deadline = Instant::now() + wait;
-        let mut pause = Duration::from_millis(5);
-        while !try_lock(&open, false, &path)? {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(Error::Busy("git's collection holds the store alone; run this again once it ends".into()));
-            }
-            std::thread::sleep(pause.min(left));
-            pause = (pause * 2).min(Duration::from_millis(100));
-        }
+        lock_until(&open, false, &path, Some(Instant::now() + wait), || {
+            Error::Busy("git's collection holds the store alone; run this again once it ends".into())
+        })?;
         let dir = root.join(OPEN_DIR);
         std::fs::create_dir_all(&dir).map_err(Error::io(dir.display()))?;
         let record = dir.join(format!("{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
@@ -307,13 +322,18 @@ pub(crate) struct StoreLock {
 }
 
 impl StoreLock {
-    /// Takes the store lock, telling `waiting` who holds it when it has to wait, then probes the file system.
-    pub(crate) fn take(root: &Path, waiting: &dyn Fn(Option<&Holder>)) -> Result<Self> {
+    /// Takes the store lock, telling `waiting` who holds it when it has to wait, then probes the file system. Past
+    /// `until`, returns `busy` naming the holder; with no `until`, waits as long as it takes.
+    pub(crate) fn take(root: &Path, waiting: &dyn Fn(Option<&Holder>), until: Option<Instant>) -> Result<Self> {
         let path = root.join(STORE_LOCK);
         let file = lock_file(&path)?;
         if !try_lock(&file, true, &path)? {
-            waiting(holder(&path).as_ref());
-            wait_lock(&file, true, &path)?;
+            let held_by = holder(&path);
+            waiting(held_by.as_ref());
+            lock_until(&file, true, &path, until, || {
+                let who = held_by.as_ref().map_or("another process".to_string(), ToString::to_string);
+                Error::Busy(format!("{who} holds the store lock"))
+            })?;
         }
         probe(root, &path)?;
         Holder::this_process().write_into(&file, &path)?;
@@ -468,7 +488,7 @@ mod tests {
     #[test]
     fn a_held_lock_is_never_taken_by_a_second_open_here() {
         let dir = tempfile::tempdir().unwrap();
-        let held = StoreLock::take(dir.path(), &|_| panic!("nobody else holds it")).unwrap();
+        let held = StoreLock::take(dir.path(), &|_| panic!("nobody else holds it"), None).unwrap();
         probe(dir.path(), &dir.path().join(STORE_LOCK)).unwrap();
         drop(held);
         assert!(dir.path().join(STORE_LOCK).is_file(), "a lock file is never removed");

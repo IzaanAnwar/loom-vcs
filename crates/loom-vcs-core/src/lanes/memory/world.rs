@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use super::journal::Entries;
 use crate::lanes::backend::{Epoch, HeldBy, Holder};
 use crate::lanes::history::{FileBytes, Trees};
 use crate::lanes::ids::{GenId, TreeId};
@@ -259,6 +260,10 @@ pub(super) struct State {
     /// Entries and generations the backend looked at to list an area, what changed in it, or what was written: the
     /// work a sweep costs, counted.
     pub(super) visits: Cell<u64>,
+    /// Files a capture read: what a save costs, counted.
+    pub(super) reads: Cell<u64>,
+    /// Each copy's save journal, by the copy's number.
+    pub(super) journals: BTreeMap<u64, Rc<RefCell<Entries>>>,
     /// The tree an entry another process makes starts from: the empty tree of the history loom runs with.
     pub(super) empty: TreeId,
 }
@@ -277,6 +282,8 @@ impl State {
             scheduled: vec![],
             dirty: BTreeSet::new(),
             visits: Cell::new(0),
+            reads: Cell::new(0),
+            journals: BTreeMap::new(),
             empty,
         }
     }

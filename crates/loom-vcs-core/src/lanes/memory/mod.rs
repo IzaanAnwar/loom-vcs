@@ -5,6 +5,7 @@ mod backend;
 mod changes;
 mod handle;
 mod history;
+mod journal;
 mod trees;
 mod world;
 

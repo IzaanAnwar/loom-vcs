@@ -8,6 +8,7 @@ pub(crate) use self::trees::git_tree_of;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
@@ -37,13 +38,15 @@ pub struct JjHistory {
     publisher: Rc<RefCell<Option<StoreLock>>>,
     /// The history at the operation changes were last looked up at: lane code asks about several at one head.
     loaded: RefCell<Option<(OperationId, Arc<ReadonlyRepo>)>>,
+    /// When a wait for the store lock gives up (`History::bound_waits`).
+    until: Option<Instant>,
 }
 
 impl JjHistory {
     pub fn new(repo: Repo, provenance: Provenance) -> Self {
         let trees = JjTrees::new(repo.jj_store().clone());
         let nodes = DiskNodes::new(repo.root());
-        Self { repo, provenance, trees, nodes, publisher: Rc::default(), loaded: RefCell::default() }
+        Self { repo, provenance, trees, nodes, publisher: Rc::default(), loaded: RefCell::default(), until: None }
     }
 
     fn head_of(&self, head: &StoreHead) -> Result<Head> {
@@ -149,6 +152,10 @@ impl History for JjHistory {
         }
     }
 
+    fn bound_waits(&mut self, until: Option<Instant>) {
+        self.until = until;
+    }
+
     fn sweep_if_due(&mut self) -> Result<()> {
         if self.publisher.borrow().is_some() {
             return Err(Error::Bug("a sweep waits for the store lock this history holds".into()));
@@ -190,7 +197,7 @@ impl History for JjHistory {
         let held = held.borrow();
         let taken = match held.as_ref() {
             Some(_) => None,
-            None => Some(self.repo.lock_store()?),
+            None => Some(self.repo.lock_store_until(self.until)?),
         };
         let lock = held.as_ref().or(taken.as_ref()).expect("one of the two holds the lock");
         let at = self.repo.git_store().head()?;
@@ -216,7 +223,7 @@ impl History for JjHistory {
         if self.publisher.borrow().is_some() {
             return Err(Error::Bug("the publisher lock is held by this history already".into()));
         }
-        *self.publisher.borrow_mut() = Some(self.repo.lock_store()?);
+        *self.publisher.borrow_mut() = Some(self.repo.lock_store_until(self.until)?);
         Ok(Box::new(HeldPublisher(self.publisher.clone())))
     }
 
