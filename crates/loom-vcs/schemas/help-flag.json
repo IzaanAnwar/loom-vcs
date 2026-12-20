@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "help-flag.json",
+  "title": "data of any command run with --help",
+  "type": "object",
+  "required": [
+    "help"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "help": {
+      "type": "string"
+    }
+  }
+}

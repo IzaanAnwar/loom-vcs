@@ -1,0 +1,9 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "hook.session-end.json",
+  "title": "data of hook session-end",
+  "$comment": "Not built yet: a hook that cannot run answers with no data and a hook-failed warning.",
+  "type": "object",
+  "properties": {},
+  "additionalProperties": false
+}
