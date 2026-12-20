@@ -365,12 +365,12 @@ impl GitStore {
     }
 
     /// Where the keep refs of the commits written so far end, for `forget_unpublished`.
-    pub(crate) fn refs_mark(&self) -> usize {
+    pub(crate) fn refs_mark(&self) -> u64 {
         self.durability.refs_mark()
     }
 
     /// Forgets the keep refs of the commits written since `mark`, by a write that was never published.
-    pub(crate) fn forget_unpublished(&self, mark: usize) {
+    pub(crate) fn forget_unpublished(&self, mark: u64) {
         self.durability.forget_refs_since(mark)
     }
 
