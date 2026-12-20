@@ -13,12 +13,17 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 
 const OPEN_FILE: &str = "open";
 const OPEN_DIR: &str = "open.d";
 const STORE_LOCK: &str = "lock";
+
+/// How long opening the store waits while `gc` holds it alone. A hook's save has a second or two; a person told the
+/// store is busy runs the command again once `gc` ends.
+pub(crate) const OPEN_WAIT: Duration = Duration::from_secs(2);
 
 fn lock_file(path: &Path) -> Result<File> {
     let mut options = std::fs::OpenOptions::new();
@@ -210,12 +215,21 @@ pub(crate) struct OpenHold {
 }
 
 impl OpenHold {
-    /// Holds the store open, waiting while `gc` runs.
-    pub(crate) fn shared(root: &Path) -> Result<Self> {
+    /// Holds the store open, waiting up to `wait` while `gc` holds it alone, then refusing as busy.
+    pub(crate) fn shared(root: &Path, wait: Duration) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = root.join(OPEN_FILE);
         let open = lock_file(&path)?;
-        wait_lock(&open, false, &path)?;
+        let deadline = Instant::now() + wait;
+        let mut pause = Duration::from_millis(5);
+        while !try_lock(&open, false, &path)? {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::Busy("git's collection holds the store alone; run this again once it ends".into()));
+            }
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(Duration::from_millis(100));
+        }
         let dir = root.join(OPEN_DIR);
         std::fs::create_dir_all(&dir).map_err(Error::io(dir.display()))?;
         let record = dir.join(format!("{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
@@ -363,6 +377,21 @@ fn fs_kind_refused(kind: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// While `gc` holds the store alone, opening it waits its bound and then refuses as busy, never longer: a hook's
+    /// save has a second or two. Once `gc` lets go, it opens.
+    #[test]
+    fn opening_a_store_held_alone_waits_its_bound_then_refuses_as_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let alone = OpenHold::alone(dir.path()).unwrap();
+        let started = Instant::now();
+        let err = OpenHold::shared(dir.path(), Duration::from_millis(200)).unwrap_err();
+        let waited = started.elapsed();
+        assert!(matches!(err, Error::Busy(_)), "{err}");
+        assert!(waited >= Duration::from_millis(200) && waited < Duration::from_secs(2), "{waited:?}");
+        drop(alone);
+        OpenHold::shared(dir.path(), Duration::ZERO).unwrap();
+    }
 
     #[test]
     fn a_holder_record_reads_back_and_a_torn_or_damaged_one_names_nobody() {
