@@ -200,6 +200,10 @@ impl Dir {
 
     /// Exchanges `from` in this directory with `to` in `dir`, atomically. Both must exist.
     pub fn exchange(&self, from: &CStr, dir: &Dir, to: &CStr) -> io::Result<()> {
+        #[cfg(test)]
+        if NO_EXCHANGE.get() {
+            return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+        }
         platform::exchange(self, from, dir, to)
     }
 
@@ -290,6 +294,20 @@ pub fn random(buf: &mut [u8]) -> Result<()> {
 
 pub fn cstring(bytes: &[u8]) -> Result<CString> {
     CString::new(bytes).map_err(|_| Error::Refused(format!("{:?} holds a NUL byte", String::from_utf8_lossy(bytes))))
+}
+
+#[cfg(test)]
+thread_local! {
+    static NO_EXCHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` on a volume that cannot exchange two names, as HFS+ cannot, on this thread.
+#[cfg(test)]
+pub fn without_exchange<T>(f: impl FnOnce() -> T) -> T {
+    NO_EXCHANGE.set(true);
+    let out = f();
+    NO_EXCHANGE.set(false);
+    out
 }
 
 pub fn is_missing(e: &io::Error) -> bool {

@@ -34,18 +34,22 @@ const SCRATCH: &str = ".probe-";
 impl DiskBackend {
     /// Tries each guarantee once in a scratch directory beside the copies' areas, and removes what it made.
     pub fn probe(&self) -> Result<Probe> {
-        let areas = Dir::open(&self.settings.areas)?;
-        let name = sys::cstring(format!("{SCRATCH}{}", area::random_hex()?).as_bytes())?;
-        if !areas.mkdir_at(&name, 0o700).map_err(Error::io("make a probe's scratch directory"))? {
-            return Err(Error::Unavailable("another probe's scratch directory has this name".into()));
-        }
-        let scratch = areas.open_at(&name).map_err(Error::io("open a probe's scratch directory"))?;
-        let probe = try_each(&scratch);
-        let cleared = clear(&scratch).and_then(|()| areas.rmdir_at(&name));
-        let probe = probe?;
-        cleared.map_err(Error::io("remove a probe's scratch directory"))?;
-        Ok(probe)
+        probe_in(&Dir::open(&self.settings.areas)?)
     }
+}
+
+/// Tries each guarantee once in a scratch directory made in `areas`, and removes what it made.
+pub fn probe_in(areas: &Dir) -> Result<Probe> {
+    let name = sys::cstring(format!("{SCRATCH}{}", area::random_hex()?).as_bytes())?;
+    if !areas.mkdir_at(&name, 0o700).map_err(Error::io("make a probe's scratch directory"))? {
+        return Err(Error::Unavailable("another probe's scratch directory has this name".into()));
+    }
+    let scratch = areas.open_at(&name).map_err(Error::io("open a probe's scratch directory"))?;
+    let probe = try_each(&scratch);
+    let cleared = clear(&scratch).and_then(|()| areas.rmdir_at(&name));
+    let probe = probe?;
+    cleared.map_err(Error::io("remove a probe's scratch directory"))?;
+    Ok(probe)
 }
 
 fn try_each(dir: &Dir) -> Result<Probe> {

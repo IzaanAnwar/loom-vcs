@@ -66,6 +66,15 @@ impl Area {
                 root.display()
             )));
         }
+        let probe = super::probe::probe_in(&root_dir)?;
+        let lacking =
+            [(probe.exchange, "exchange two names in one step"), (probe.exclusive_rename, "rename without replacing")];
+        if let Some((_, what)) = lacking.iter().find(|(has, _)| !has) {
+            return Err(Error::Refused(format!(
+                "the volume holding {} cannot {what}, and publishing a generation needs it",
+                root.display()
+            )));
+        }
         let temp = sys::cstring(format!(".new-{}", random_hex()?).as_bytes())?;
         make_whole(&root_dir, &temp)?;
         match root_dir.rename_no_replace(&temp, &root_dir, &name) {
@@ -331,6 +340,15 @@ mod tests {
     fn an_area_is_refused_on_a_volume_without_birth_times() {
         let err = Area::open_or_make(Path::new("/proc/loom-area")).err().expect("refused");
         assert!(matches!(&err, Error::Refused(why) if why.contains("no birth times")), "{err:?}");
+    }
+
+    /// A volume that cannot exchange two names cannot publish, so no area is made on it, and the refusal says why.
+    #[test]
+    fn an_area_is_refused_on_a_volume_that_cannot_exchange_two_names() {
+        let scratch = tempfile::tempdir().unwrap();
+        let err = sys::without_exchange(|| Area::open_or_make(&scratch.path().join("area"))).err().expect("refused");
+        assert!(matches!(&err, Error::Refused(why) if why.contains("cannot exchange two names")), "{err:?}");
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0, "nothing made");
     }
 
     #[test]
