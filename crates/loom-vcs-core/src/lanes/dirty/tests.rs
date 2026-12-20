@@ -67,14 +67,20 @@ fn a_path_outside_the_copy_drops_out() {
 }
 
 #[test]
-fn a_removed_path_still_maps_and_dot_dot_through_what_is_gone_is_unknown() {
+fn a_removed_path_still_maps_and_dot_dot_through_what_is_gone_means_what_the_platform_makes_of_it() {
     let copy = copy();
     assert_eq!(normalised(&copy, &[copy.live.join("gone/old.txt")]), Dirty::Paths([touched(2, "gone/old.txt")].into()));
     assert_eq!(
         normalised(&copy, &[copy.live.join("src/../src/Main.rs")]),
         Dirty::Paths([touched(2, "src/Main.rs")].into())
     );
-    assert_eq!(normalised(&copy, &[copy.live.join("gone/../src/Main.rs")]), Dirty::Unknown);
+    // Windows takes `gone/..` away by its name, so a tool that wrote there wrote `src/Main.rs`; elsewhere `..` climbs
+    // out of the missing folder, which names no file.
+    let through_gone = match cfg!(windows) {
+        true => Dirty::Paths([touched(2, "src/Main.rs")].into()),
+        false => Dirty::Unknown,
+    };
+    assert_eq!(normalised(&copy, &[copy.live.join("gone/../src/Main.rs")]), through_gone);
 }
 
 #[cfg(unix)]

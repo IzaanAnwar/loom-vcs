@@ -140,7 +140,9 @@ fn map(path: &Path, roots: &[(GenId, PathBuf)], fold_case: bool) -> Mapped {
 }
 
 /// `path` with every link and `..` resolved, as far as it exists: the rest is appended as written, so a path a tool
-/// removed still maps. `None` when it is relative or what does not exist climbs with `..`.
+/// removed still maps. `None` when it is relative or what does not exist climbs with `..`. Each `..` means what it
+/// means to the file system: on Windows it takes away the name before it, whether or not that exists, as it did for
+/// the tool that wrote there.
 fn resolve(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
