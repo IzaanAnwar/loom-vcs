@@ -115,7 +115,12 @@ fn help_git_prints_the_whole_map_and_one_command_with_its_exact_forms() {
         rows[0]["forms"].as_array().expect("forms").iter().filter_map(|f| f["git"].as_str()).collect();
     assert!(forms.contains(&"checkout <rev> -- <paths>"), "{forms:?}");
     let (_, stdout, _) = h.human(h.home(), &["help", "git", "commit"]);
-    assert!(stdout.contains("git commit --amend -m <msg>  =>  loom-vcs describe -m <msg>"), "{stdout}");
+    assert!(
+        stdout.contains("git commit --amend") && stdout.contains("describe") && stdout.contains("squash"),
+        "{stdout}"
+    );
+    let (_, stdout, _) = h.human(h.home(), &["help", "git", "checkout"]);
+    assert!(stdout.contains("git checkout <rev> -- <paths>  =>  loom-vcs restore --from <rev> <paths>"), "{stdout}");
     assert_eq!(h.json(h.home(), &["help", "git", "status"]).rule(), "usage");
 }
 

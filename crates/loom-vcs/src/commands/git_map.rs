@@ -53,7 +53,6 @@ const STATUS: &[&str] = &["status"];
 const LEASED: &str = "publish leases every push, so it never overwrites work it has not seen";
 const NOT_DELETED: &str = "a published branch keeps its name and is never deleted; abandon drops a change, recoverably";
 const NOTHING_STAGED: &str = "there is no index, so nothing is staged and the files stay as they are";
-const SAVED: &str = "saves already put every edit into the working change";
 
 const DROPPED: &[Dropped] = &[
     Dropped {
@@ -233,16 +232,10 @@ const DROPPED: &[Dropped] = &[
     },
     Dropped {
         git: "commit --amend",
-        instead: "describe",
-        why: "saves already amend the working change; describe changes its message",
-        forms: &[
-            form("--amend", &["describe"]),
-            noted("--amend --no-edit", SAVE, SAVED),
-            form("--amend -m <msg>", &["describe -m <msg>"]),
-            form("-m <msg> --amend", &["describe -m <msg>"]),
-            form("--amend -m<msg>", &["describe -m <msg>"]),
-            form("--amend --message=<msg>", &["describe -m <msg>"]),
-        ],
+        instead: "describe (the working change's message); squash, in a later release, to fold work into the change below",
+        why: "git's amend folds the work into the last commit, the change below the working one (@-), which takes \
+              squash; saves already put every edit into the working change, and describe changes its message",
+        forms: &[],
     },
 ];
 
@@ -512,12 +505,6 @@ mod tests {
         ("reset HEAD -- a.rs", &["status"]),
         ("reset --mixed -- a.rs", &["status"]),
         ("reset HEAD a.rs b.rs", &["status"]),
-        ("commit --amend", &["describe"]),
-        ("commit --amend --no-edit", &["save"]),
-        ("commit --amend -m fix", &["describe -m fix"]),
-        ("commit -m fix --amend", &["describe -m fix"]),
-        ("commit --amend -mfix", &["describe -m fix"]),
-        ("commit --amend --message=fix", &["describe -m fix"]),
     ];
 
     #[test]
@@ -585,6 +572,10 @@ mod tests {
             "stash pop",
             "add -p",
             "commit --amend -a",
+            "commit --amend",
+            "commit --amend --no-edit",
+            "commit --amend -m fix",
+            "commit -m fix --amend",
         ] {
             let failure = dropped(&words(line)).expect(line);
             let command = line.split(' ').next().expect("command");
