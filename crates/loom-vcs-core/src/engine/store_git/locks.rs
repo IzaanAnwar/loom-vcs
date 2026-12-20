@@ -111,6 +111,7 @@ mod os {
 pub struct Holder {
     pub host: String,
     pub pid: u32,
+    /// The program's name and its subcommand.
     pub command: String,
 }
 
@@ -128,11 +129,7 @@ const RECORD_MAGIC: &[u8; 4] = b"lvh1";
 
 impl Holder {
     fn this_process() -> Self {
-        Self {
-            host: host_name(),
-            pid: std::process::id(),
-            command: std::env::args().take(3).collect::<Vec<_>>().join(" "),
-        }
+        Self { host: host_name(), pid: std::process::id(), command: command_of(std::env::args()) }
     }
 
     fn encode(&self) -> [u8; RECORD_LEN] {
@@ -187,6 +184,21 @@ fn write_at_start(file: &File, bytes: &[u8]) -> std::io::Result<()> {
         done += std::os::windows::fs::FileExt::seek_write(file, &bytes[done..], done as u64)?;
     }
     Ok(())
+}
+
+/// What a process runs, for its holder record: the program's name and its subcommand, a plain word. Anyone with the
+/// store can read the record, and any other argument may be a path or a URL with credentials in it.
+fn command_of(mut args: impl Iterator<Item = String>) -> String {
+    let program = args.next().map(|path| {
+        let name = Path::new(&path).file_name().map(|name| name.to_string_lossy().into_owned());
+        name.unwrap_or_default()
+    });
+    let plain = |word: &String| {
+        word.chars().next().is_some_and(|first| first.is_ascii_alphanumeric())
+            && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    let subcommand = args.next().filter(plain);
+    program.into_iter().chain(subcommand).collect::<Vec<_>>().join(" ")
 }
 
 /// Who holds the lock at `path`, by its record, read without locking.
@@ -391,6 +403,17 @@ mod tests {
         assert!(waited >= Duration::from_millis(200) && waited < Duration::from_secs(2), "{waited:?}");
         drop(alone);
         OpenHold::shared(dir.path(), Duration::ZERO).unwrap();
+    }
+
+    /// Anyone with the store can read a holder record, so it names the program and its subcommand and nothing else:
+    /// an argument can be a URL with credentials in it, or a path.
+    #[test]
+    fn a_holder_record_names_the_program_and_its_subcommand_only() {
+        let command = |args: &[&str]| command_of(args.iter().map(|arg| arg.to_string()));
+        assert_eq!(command(&["/opt/tools/loom-vcs", "push", "https://me:token@host/repo"]), "loom-vcs push");
+        assert_eq!(command(&["loom-vcs", "https://me:token@host/repo"]), "loom-vcs");
+        assert_eq!(command(&["loom-vcs", "--token=secret", "push"]), "loom-vcs");
+        assert_eq!(command(&[]), "");
     }
 
     #[test]
