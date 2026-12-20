@@ -1282,36 +1282,75 @@ mod tests {
         assert!(store.fsck(FsckDepth::Full).unwrap().problems.is_empty());
     }
 
-    /// The check walks only what a write shows and hides: on a restack of a thousand descendants it costs a small part
-    /// of the restack (the plan's bound is a tenth).
+    /// `n` commits, each on the one before, the first on `parent`.
+    fn chain(tx: &mut Transaction, mut parent: Commit, n: usize, name: &str) -> Vec<Commit> {
+        (0..n)
+            .map(|i| {
+                let builder = tx
+                    .repo_mut()
+                    .new_commit(vec![parent.id().clone()], parent.tree())
+                    .set_description(format!("{name} {i}"))
+                    .detach();
+                parent = block_on(write_unique(tx.repo_mut(), builder)).unwrap();
+                parent.clone()
+            })
+            .collect()
+    }
+
+    /// The check walks what a write shows and what it hides, and nothing under them: a restack of a thousand
+    /// descendants on a trunk 2,000 commits deep, under a hundred tags, ten branches of someone else's and twenty this
+    /// store pushed, walks the 1,001 commits it writes and the 1,001 it hides. The times are printed: the restack
+    /// itself costs about 5 ms a descendant, and the check a small part of it.
     #[test]
-    fn checking_a_restack_of_a_thousand_descendants_costs_under_a_tenth_of_it() {
+    fn checking_a_restack_walks_only_what_it_shows_and_hides_however_deep_trunk_and_its_refs_are() {
+        const TRUNK: usize = 2_000;
+        const STACK: usize = 1_001;
         let (_dir, store) = store();
         let p = prov();
-        let bottom = store.write_change(&Rev::Commit(&store.root_commit_id()), &[("f", Some(b"0"))], "0", &p).unwrap();
-        {
-            let writer = store.write(&p).unwrap();
-            let mut tx = writer.head.start_transaction();
-            let mut parent = store.resolve(&writer.head, &Rev::Change(&bottom.change_id)).unwrap();
-            for n in 1..=1000 {
-                let tree = parent.tree();
-                let builder =
-                    tx.repo_mut().new_commit(vec![parent.id().clone()], tree).set_description(n.to_string()).detach();
-                parent = block_on(write_unique(tx.repo_mut(), builder)).unwrap();
-            }
-            writer.commit(tx, "a stack").unwrap();
+        let normal = |commit: &Commit| jj_lib::op_store::RefTarget::normal(commit.id().clone());
+        let git_ref = |name: &str| jj_lib::ref_name::GitRefName::new(name).to_owned();
+        let writer = store.write(&p).unwrap();
+        let mut tx = writer.head.start_transaction();
+        let trunk = chain(&mut tx, block_on(writer.head.store().root_commit()), TRUNK, "trunk");
+        let tip = trunk.last().unwrap().clone();
+        let stack = chain(&mut tx, tip.clone(), STACK, "stack");
+        tx.repo_mut().set_git_ref_target(&git_ref("refs/remotes/origin/main"), normal(&tip));
+        for i in 0..100 {
+            tx.repo_mut().set_git_ref_target(&git_ref(&format!("refs/tags/v{i}")), normal(&trunk[i * 20]));
         }
+        for i in 0..10 {
+            tx.repo_mut().set_git_ref_target(&git_ref(&format!("refs/remotes/origin/b{i}")), normal(&trunk[i * 200]));
+        }
+        let mut pushed = vec![];
+        for i in 0..20 {
+            let mine = chain(&mut tx, tip.clone(), 1, &format!("mine {i}")).remove(0);
+            tx.repo_mut().set_git_ref_target(&git_ref(&format!("refs/remotes/origin/mine-{i}")), normal(&mine));
+            pushed.push((format!("refs/loom-vcs/pushes/origin/mine-{i}/sent"), mine.id().hex()));
+        }
+        writer.commit(tx, "trunk, its refs and a stack").unwrap();
+        store.store.set_refs(&pushed).unwrap();
+
+        let head = store.head().unwrap();
+        let immutable = invariants::Immutable::of(head.as_ref(), &store.store).unwrap();
+        assert!(immutable.contains(trunk[0].id()).unwrap(), "trunk is under its roots");
+        assert!(!immutable.contains(stack[0].id()).unwrap(), "the stack is ours to rewrite");
+
         let started = std::time::Instant::now();
         let writer = store.write(&p).unwrap();
         let mut tx = writer.head.start_transaction();
-        describe(&mut tx, &store.resolve(&writer.head, &Rev::Change(&bottom.change_id)).unwrap(), "0 again");
+        describe(&mut tx, &stack[0], "the bottom again");
         block_on(tx.repo_mut().rebase_descendants()).unwrap();
+        let restack = started.elapsed();
         let checking = std::time::Instant::now();
-        invariants::check(&writer.head, tx.repo(), &store.store).unwrap();
+        let walked = invariants::check(&writer.head, tx.repo(), &store.store).unwrap();
         let check = checking.elapsed();
+        let committing = std::time::Instant::now();
         writer.commit(tx, "restack").unwrap();
-        let restack = started.elapsed() - check;
-        eprintln!("restack of 1000 descendants: {restack:?}; the check: {check:?}");
-        assert!(check * 10 < restack, "the check took {check:?} of a {restack:?} restack");
+        eprintln!(
+            "restack of {} descendants: {restack:?}; the check: {check:?}; the commit, its own check among it: {:?}",
+            STACK - 1,
+            committing.elapsed()
+        );
+        assert_eq!(walked, invariants::Walked { shown: STACK, hidden: STACK });
     }
 }

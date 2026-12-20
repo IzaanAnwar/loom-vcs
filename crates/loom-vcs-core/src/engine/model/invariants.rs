@@ -58,10 +58,18 @@ impl<'a> Immutable<'a> {
     }
 }
 
+/// The commits a check looked at: what the write shows and what it hides, and nothing else, however deep the history
+/// under them.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::engine) struct Walked {
+    pub shown: usize,
+    pub hidden: usize,
+}
+
 /// Refuses `tx`, built on `base`, when publishing it would break I1 or I2: `Superseded` for an old version of a
 /// change of ours made visible again, `Immutable` for a commit outside ours rewritten or dropped, `Bug` for a change
 /// of ours left with two visible commits.
-pub(in crate::engine) fn check(base: &ReadonlyRepo, tx: &MutableRepo, store: &GitStore) -> Result<()> {
+pub(in crate::engine) fn check(base: &ReadonlyRepo, tx: &MutableRepo, store: &GitStore) -> Result<Walked> {
     let before = RevsetExpression::commits(base.view().heads().iter().cloned().collect()).ancestors();
     let after = RevsetExpression::commits(tx.view().heads().iter().cloned().collect()).ancestors();
     let shown = after.minus(&before).evaluate(tx).ctx("finding what the write shows")?;
@@ -93,10 +101,12 @@ pub(in crate::engine) fn check(base: &ReadonlyRepo, tx: &MutableRepo, store: &Gi
         }
     }
     let immutable = Immutable::of(base, store)?;
-    let hidden = before.minus(&after).evaluate(tx).ctx("finding what the write hides")?;
-    let mut stream = hidden.stream();
+    let hides = before.minus(&after).evaluate(tx).ctx("finding what the write hides")?;
+    let mut stream = hides.stream();
+    let mut hidden = 0;
     while let Some(id) = block_on(stream.next()) {
         let id = id.ctx("walking what the write hides")?;
+        hidden += 1;
         if immutable.contains(&id)? {
             return Err(Error::Immutable(format!(
                 "commit {} is not ours to rewrite: it is on trunk, a tag or someone else's branch, or another store \
@@ -105,7 +115,7 @@ pub(in crate::engine) fn check(base: &ReadonlyRepo, tx: &MutableRepo, store: &Gi
             )));
         }
     }
-    Ok(())
+    Ok(Walked { shown: shown_ids.len(), hidden })
 }
 
 /// The commits of `change` that `repo`'s view shows.
