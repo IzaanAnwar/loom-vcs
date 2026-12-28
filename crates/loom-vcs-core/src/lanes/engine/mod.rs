@@ -175,7 +175,7 @@ impl<'a> Lanes<'a> {
     /// `Repo::open_within` and the same budget.
     pub fn save(&mut self, copy: CopyId, dirty: &Dirty, budget: Duration) -> Result<Saved> {
         let until = Instant::now() + budget;
-        let mut bounded = Bounded::new(self, until);
+        let bounded = Bounded::new(self, until);
         let saved = bounded.0.save_by(copy, dirty, until);
         drop(bounded);
         match saved {
