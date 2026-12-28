@@ -26,7 +26,7 @@ use loom_vcs_core::lanes::engine::{PruneStep, Step as EngineStep};
 use stateright::{Checker, Expectation, HasDiscoveries, Model as _, Path};
 
 use self::fixture::TestHistory;
-use self::journal::{JournalModel, Left, Weakening as JournalWeakening};
+use self::journal::{JournalModel, Left, Mode as JournalMode, Weakening as JournalWeakening};
 use self::progress::ProgressModel;
 use self::prune::{PruneModel, Scenario as PruneScenario, Weakening as PruneWeakening};
 use self::publish::{Action, PublishModel, Scenario, Weakening, World};
@@ -397,33 +397,48 @@ crate::on_both_histories!(
     the_engine_parts_from_a_prune_counterexample_where_the_guard_acts,
 );
 
-/// Writes, appends whole, torn and past the lock, a lost journal, a lost marks directory, a power cut back to any
-/// earlier journal, two saves that may overlap and a killed save, in every order.
-const JOURNAL: JournalModel = JournalModel {
-    weakening: JournalWeakening::None,
-    left: Left { writes: 3, tears: 1, marks: 1, losses: 1, marks_dir_losses: 1, cuts: 1, kills: 1, saves: 2 },
-};
-const JOURNAL_EXAMPLES: [&str; 7] = [
-    "an append between a save's read and its clear",
-    "a tear after a save's read",
-    "a loss during a save",
-    "a mark after a save's read",
-    "a save reads while another is left to clear",
-    "a power cut brings back an older journal",
-    "a mark lost with its directory",
+/// Writes and their hooks, whole, torn or giving up; a create run again; three removals of the journal, its token or
+/// its directory; a power cut; two saves that may overlap and a killed save; in every order.
+const JOURNAL_LEFT: Left =
+    Left { writes: 3, tears: 1, fails: 1, deletions: 3, cuts: 1, kills: 1, saves: 2, creates: 1 };
+const JOURNAL: [JournalModel; 2] = [
+    JournalModel { mode: JournalMode::NamedBoot, weakening: JournalWeakening::None, left: JOURNAL_LEFT },
+    JournalModel { mode: JournalMode::Durable, weakening: JournalWeakening::None, left: JOURNAL_LEFT },
 ];
-const JOURNAL_WEAKENINGS: [JournalWeakening; 10] = [
-    JournalWeakening::DedupAtAppend,
-    JournalWeakening::ClearDropsTear,
-    JournalWeakening::NoJournalId,
-    JournalWeakening::NoBootCheck,
-    JournalWeakening::MarksIgnored,
-    JournalWeakening::ClearDropsEveryMark,
-    JournalWeakening::NoUnknownFirst,
-    JournalWeakening::MarksDirLossIgnored,
-    JournalWeakening::AnyClearMakesMarksDir,
-    JournalWeakening::RemakeOnMissing,
+/// What the checker must reach, and where the boot is named or not.
+const JOURNAL_EXAMPLES: [(&str, &[JournalMode]); 8] = [
+    ("an append between a save's read and its clear", &[JournalMode::NamedBoot, JournalMode::Durable]),
+    ("a tear after a save's read", &[JournalMode::NamedBoot, JournalMode::Durable]),
+    ("trust taken while a save runs", &[JournalMode::NamedBoot, JournalMode::Durable]),
+    ("a directory lost during a save", &[JournalMode::NamedBoot, JournalMode::Durable]),
+    ("a save reads while another is left to clear", &[JournalMode::NamedBoot, JournalMode::Durable]),
+    ("a directory lost while a hook holds it", &[JournalMode::NamedBoot, JournalMode::Durable]),
+    ("a token for another journal", &[JournalMode::NamedBoot, JournalMode::Durable]),
+    ("a power cut brings back an older journal", &[JournalMode::NamedBoot]),
 ];
+/// Each guard of the file journal, and where the boot is named or not the checker breaks the property without it.
+const JOURNAL_WEAKENINGS: [(JournalWeakening, JournalMode); 15] = [
+    (JournalWeakening::DedupAtAppend, JournalMode::NamedBoot),
+    (JournalWeakening::ClearRepairs, JournalMode::NamedBoot),
+    (JournalWeakening::NoJournalId, JournalMode::NamedBoot),
+    (JournalWeakening::NoBootCheck, JournalMode::NamedBoot),
+    (JournalWeakening::RemakeOnMissing, JournalMode::NamedBoot),
+    (JournalWeakening::ClearMakesToken, JournalMode::NamedBoot),
+    (JournalWeakening::HookMakesToken, JournalMode::NamedBoot),
+    (JournalWeakening::ResetAfterWalk, JournalMode::NamedBoot),
+    (JournalWeakening::TokenIgnored, JournalMode::NamedBoot),
+    (JournalWeakening::AppendRepairsUntrusted, JournalMode::NamedBoot),
+    (JournalWeakening::CreateRemakesToken, JournalMode::NamedBoot),
+    (JournalWeakening::HookCachesDir, JournalMode::NamedBoot),
+    (JournalWeakening::HookErrorIsGone, JournalMode::NamedBoot),
+    (JournalWeakening::TokenWithoutId, JournalMode::Durable),
+    (JournalWeakening::UntrustedLeftAsIs, JournalMode::Durable),
+];
+const OWED: &str = "every owed edit stays covered";
+
+fn journal_model(mode: JournalMode) -> JournalModel {
+    JOURNAL.into_iter().find(|model| model.mode == mode).expect("a model for each mode")
+}
 
 /// The path the checker finds first to `property` in the journal model, on one thread so it is the same every run.
 fn journal_path_to(model: JournalModel, property: &'static str) -> Vec<(journal::World, Option<journal::Action>)> {
@@ -434,34 +449,45 @@ fn journal_path_to(model: JournalModel, property: &'static str) -> Vec<(journal:
     found.discovery(property).unwrap_or_else(|| panic!("{property:?} not reached in {model:?}")).into_vec()
 }
 
+/// In every state, each edit whose hook returned is named by what a save would read now or by a running save.
 #[test]
-fn nothing_a_hook_put_in_the_journal_is_lost_to_a_save_that_read_before_it() {
-    let checker = measured(&format!("{JOURNAL:?}"), || JOURNAL.checker().threads(2).spawn_bfs().join());
-    checker.assert_no_discovery("nothing hooked is lost");
-    for example in JOURNAL_EXAMPLES {
-        assert!(checker.discovery(example).is_some(), "{example:?} not reached");
+fn every_edit_a_hook_returned_from_stays_covered_in_every_state() {
+    // The largest model here: every core the runner has.
+    let threads = std::thread::available_parallelism().map_or(2, usize::from);
+    for model in JOURNAL {
+        let checker = measured(&format!("{model:?}"), || model.checker().threads(threads).spawn_bfs().join());
+        checker.assert_no_discovery(OWED);
+        for (example, modes) in JOURNAL_EXAMPLES {
+            if modes.contains(&model.mode) {
+                assert!(checker.discovery(example).is_some(), "{example:?} not reached in {:?}", model.mode);
+            }
+        }
     }
 }
 
-/// Each guard of the file journal is needed: without it a save that read before a hook's append loses that edit.
+/// Each guard of the file journal is needed: without it an edit whose hook returned is lost to every save.
 #[test]
 fn each_journal_guard_is_needed() {
-    for weakening in JOURNAL_WEAKENINGS {
-        journal_path_to(JournalModel { weakening, ..JOURNAL }, "nothing hooked is lost");
+    for (weakening, mode) in JOURNAL_WEAKENINGS {
+        journal_path_to(JournalModel { weakening, ..journal_model(mode) }, OWED);
     }
 }
 
-/// The model's journal reads as the file journal does: on each example path, and on no path a weakening breaks the
-/// property on, since the file journal keeps every guard.
+/// The model's journal reads as the file journal does, and the property holds on what the file journal reads: on each
+/// example path, and on no path a weakening breaks the property on, since the file journal keeps every guard.
+#[cfg(feature = "test-fault")]
 #[test]
 fn the_journal_model_reads_as_the_file_journal_does() {
-    for example in JOURNAL_EXAMPLES {
-        let path = journal_path_to(JOURNAL, example);
-        journal::replay(&path, JournalWeakening::None)
-            .unwrap_or_else(|parted| panic!("{example:?}: {parted}\n{path:#?}"));
+    for (example, modes) in JOURNAL_EXAMPLES {
+        for mode in modes {
+            let model = journal_model(*mode);
+            let path = journal_path_to(model, example);
+            journal::replay(&model, &path).unwrap_or_else(|parted| panic!("{example:?} {mode:?}: {parted}\n{path:#?}"));
+        }
     }
-    for weakening in JOURNAL_WEAKENINGS {
-        let path = journal_path_to(JournalModel { weakening, ..JOURNAL }, "nothing hooked is lost");
-        assert!(journal::replay(&path, weakening).is_err(), "the file journal followed {weakening:?}:\n{path:#?}");
+    for (weakening, mode) in JOURNAL_WEAKENINGS {
+        let model = JournalModel { weakening, ..journal_model(mode) };
+        let path = journal_path_to(model, OWED);
+        assert!(journal::replay(&model, &path).is_err(), "the file journal followed {weakening:?}:\n{path:#?}");
     }
 }

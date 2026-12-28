@@ -234,7 +234,10 @@ impl Journal for FileJournal {
             file.seek(SeekFrom::Start(read.parsed.end as u64)).map_err(Error::io(path.display()))?;
             let entry = Entry { number: read.parsed.next, dirty: dirty.clone() };
             file.write_all(&entry.encode()).map_err(Error::io(path.display()))?;
-            dir.sync_file(&file, JOURNAL, self.flush())
+            dir.sync_file(&file, JOURNAL, self.flush())?;
+            // The names this append went through may be a reset's that was never flushed, its save killed first; a
+            // power cut could then bring back an older journal and its token, both trusted, without this entry.
+            dir.sync(self.flush())
         });
         match appended {
             Ok(Some(())) => Ok(()),
