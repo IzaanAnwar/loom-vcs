@@ -446,6 +446,39 @@ fn a_save_reads_a_retired_generation_only_while_a_process_holds_it_and_once_afte
     assert_eq!(listed(&mut store), 0);
 }
 
+/// Watches that are lost are unknown, so every retired generation is read once more: a stats directory removed while
+/// the area is open, or one emptied of its mark by hand.
+#[cfg(unix)]
+#[test]
+fn a_lost_watch_directory_lists_every_retired_generation_once() {
+    use loom_vcs_core::lanes::backend::CopyBackend as _;
+    use loom_vcs_core::wc::disk::DiskBackend;
+    let mut store = Store::<on_disk::Directory>::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let place = store.lane(copy).place;
+    for text in ["2", "3"] {
+        store.move_change(&[("a.txt", text)]);
+        store.lanes().update(copy).unwrap();
+    }
+    let listed = |store: &mut Store<on_disk::Directory>| {
+        store.backend.look(&place).unwrap();
+        store.backend.looked(&place).unwrap();
+        store.backend.written(&place).unwrap().len()
+    };
+    assert_eq!(listed(&mut store), 0, "each was read once after it retired");
+    let stats = DiskBackend::prune_path(&place).unwrap().with_file_name("stats");
+
+    std::fs::remove_dir_all(&stats).unwrap();
+    assert_eq!(listed(&mut store), 2, "the directory went while the area was open");
+    store.lanes().update(copy).unwrap();
+    assert_eq!(listed(&mut store), 0, "listed once");
+
+    std::fs::remove_file(stats.join("watches.whole")).unwrap();
+    assert_eq!(listed(&mut store), 3, "the mark went");
+    store.lanes().update(copy).unwrap();
+    assert_eq!(listed(&mut store), 0, "listed once");
+}
+
 /// Loom's own descriptors are never a holder, such as a capture's under a retired generation while the look runs: a
 /// retired generation's watch ends at the first update after its last other holder left, and an update with nothing
 /// new saves once and reads nothing, though loom itself has a live file open for writing.

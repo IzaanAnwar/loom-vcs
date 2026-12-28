@@ -7,13 +7,19 @@
 //! Each watch counts the scans that saw a holder, and a listing hands that count to the capture as its epoch, so a
 //! capture listed before a later sighting cannot end the watch. A write by a process that came and went between two
 //! scans is not read by a save; it stays in the generation, and a prune, which reads every generation whole, saves it.
+//!
+//! A mark beside the watches says they are whole. A directory without it was lost and made again, or emptied, so which
+//! generations were watched is unknown, and every retired generation is watched again.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io::{self, Read as _, Write as _};
 
 use super::sys::{self, Dir};
 use crate::lanes::backend::Epoch;
 use crate::lanes::ids::GenId;
+
+/// Present while every watch loom set is still in the directory.
+const WHOLE: &CStr = c"watches.whole";
 
 /// The watches of one copy's generations, one file each in its area's `stats` directory.
 pub struct Watches<'a> {
@@ -36,6 +42,23 @@ impl Watches<'_> {
     /// Watches the generation, with how many scans have seen a holder.
     pub fn set(&self, generation: GenId, sightings: u64) -> io::Result<()> {
         self.dir.truncate_at(&name(generation), 0o600)?.write_all(sightings.to_string().as_bytes())
+    }
+
+    /// Whether every watch loom set is still here.
+    pub fn whole(&self) -> io::Result<bool> {
+        match self.dir.open_file_at(WHOLE) {
+            Ok(_) => Ok(true),
+            Err(e) if sys::is_missing(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Watches each of `generations`, then marks the watches whole, so a crash between the two only watches them again.
+    pub fn rebuild(&self, generations: impl IntoIterator<Item = GenId>) -> io::Result<()> {
+        for generation in generations {
+            self.set(generation, 0)?;
+        }
+        self.dir.truncate_at(WHOLE, 0o600)?.sync_all()
     }
 
     pub fn end(&self, generation: GenId) -> io::Result<()> {
@@ -91,5 +114,20 @@ mod tests {
         watches.end(GenId(3)).unwrap();
         watches.end(GenId(3)).unwrap();
         assert_eq!(watches.of(GenId(3)).unwrap(), None);
+    }
+
+    #[test]
+    fn watches_are_whole_only_once_rebuilt_and_a_rebuild_watches_each_generation_it_names() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = Dir::open(scratch.path()).unwrap();
+        let watches = Watches { dir: &dir };
+        assert!(!watches.whole().unwrap(), "a directory with no mark");
+        watches.set(GenId(2), 5).unwrap();
+        watches.rebuild([GenId(3), GenId(4)]).unwrap();
+        assert!(watches.whole().unwrap());
+        assert_eq!(watches.of(GenId(2)).unwrap(), Some(5), "a watch it does not name stays as it was");
+        assert_eq!((watches.of(GenId(3)).unwrap(), watches.of(GenId(4)).unwrap()), (Some(0), Some(0)));
+        std::fs::remove_file(scratch.path().join("watches.whole")).unwrap();
+        assert!(!watches.whole().unwrap(), "emptied by hand");
     }
 }

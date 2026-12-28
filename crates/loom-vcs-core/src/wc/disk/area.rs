@@ -97,8 +97,14 @@ impl Area {
             Err(e) => return Err(e),
         };
         let id = read_id(&dir).map_err(|e| Error::Refused(format!("{} is not a loom area: {e}", path.display())))?;
-        let sub = |name: &CStr| dir.open_at(name).map_err(Error::io(format!("{}/{name:?}", path.display())));
-        let (slots, prune, stats) = (sub(SLOTS)?, sub(PRUNE)?, sub(STATS)?);
+        let at = |name: &CStr| Error::io(format!("{}/{name:?}", path.display()));
+        let sub = |name: &CStr| dir.open_at(name).map_err(at(name));
+        // A lost stats directory is made again without the mark that says its watches are whole.
+        let stats = match dir.open_at(STATS) {
+            Err(e) if sys::is_missing(&e) => dir.mkdir_at(STATS, 0o700).and_then(|_| dir.open_at(STATS)),
+            opened => opened,
+        };
+        let (slots, prune, stats) = (sub(SLOTS)?, sub(PRUNE)?, stats.map_err(at(STATS))?);
         Ok(Some(Area { id, path: path.to_path_buf(), dir, slots, prune, stats }))
     }
 
@@ -115,6 +121,14 @@ impl Area {
             && owner == unsafe { libc::getuid() }
             && held.mode & 0o777 == 0o700
             && held.mount == slots.mount)
+    }
+
+    /// Whether the stats directory this area was opened with is still the one at its name.
+    pub fn stats_in_place(&self) -> Result<bool> {
+        let io = |e| Error::io(format!("{}/stats", self.path.display()))(e);
+        let held = self.stats.stat().map_err(io)?;
+        let named = self.dir.stat_at(STATS).map_err(io)?;
+        Ok(named.is_some_and(|n| (n.ino, n.mount) == (held.ino, held.mount)))
     }
 
     /// The stat records of the copy's generations.
@@ -316,6 +330,8 @@ fn make_whole(root: &Dir, temp: &CStr) -> Result<()> {
     for sub in [SLOTS, PRUNE, STATS] {
         dir.mkdir_at(sub, 0o700).map_err(io)?;
     }
+    let stats = dir.open_at(STATS).map_err(io)?;
+    Watches { dir: &stats }.rebuild(Vec::<GenId>::new()).map_err(io)?;
     let id = random_hex()?;
     let file = dir.create_file_at(ID_FILE, format!("{id}\n").as_bytes(), 0o600).map_err(io)?;
     file.sync_all().map_err(io)?;

@@ -97,6 +97,14 @@ impl CopyBackend for DiskBackend {
         self.look.end()?;
         self.look = Look::default();
         let wanted = Place::of(place)?;
+        // A stats directory lost while the area was open is made again by opening the area afresh.
+        let lost = self.copies.iter().find(|(_, c)| c.place == wanted).map(|(id, c)| (*id, c.area.stats_in_place()));
+        if let Some((id, in_place)) = lost
+            && !in_place?
+        {
+            self.copies.remove(&id);
+            self.copy(place)?;
+        }
         let Some(copy) = self.copies.values().find(|c| c.place == wanted).cloned() else { return Ok(()) };
         let mut under: Vec<Under> = retired_in(&copy)?
             .into_iter()
@@ -116,13 +124,17 @@ impl CopyBackend for DiskBackend {
     }
 
     /// Lists the watched generations still in the area, each marked held when the last look that ended saw a process
-    /// holding it.
+    /// holding it. Watches that are not whole are unknown, so every retired generation is watched again first.
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>> {
         let wanted = Place::of(place)?;
         let Some(copy) = self.copies.values().find(|c| c.place == wanted) else { return Ok(vec![]) };
         let watches = copy.area.watches();
+        let retired = retired_in(copy)?;
+        if !watches.whole().map_err(Error::io("the watches"))? {
+            watches.rebuild(retired.iter().map(|(generation, _, _)| *generation)).map_err(Error::io("the watches"))?;
+        }
         let mut written = vec![];
-        for (generation, _, _) in retired_in(copy)? {
+        for (generation, _, _) in retired {
             let sightings =
                 watches.of(generation).map_err(Error::io(format!("the watch on generation {generation}")))?;
             if let Some(sightings) = sightings {
