@@ -349,25 +349,17 @@ fn a_file_stamped_in_its_records_tick_is_read_until_the_clock_moves_past_it() {
 #[cfg(all(unix, feature = "test-fault"))]
 #[test]
 fn a_write_through_a_live_mapping_reaches_the_change_while_the_record_holds() {
-    use std::os::fd::AsRawFd as _;
     let mut store = Store::<on_disk::Directory>::with(&[("a.txt", "aaaa"), ("b.txt", "bbbb")]);
     let copy = store.create("main");
     assert_eq!(saved_reads(&mut store, copy), 0, "the record holds");
     let at_name = loom_vcs_core::wc::disk::DiskBackend::path_of(&store.lane(copy).place).unwrap();
-    let file = std::fs::OpenOptions::new().read(true).write(true).open(at_name.join("a.txt")).unwrap();
-    let prot = libc::PROT_READ | libc::PROT_WRITE;
-    // SAFETY: a fresh shared mapping of four bytes of an open file, written and unmapped only here.
-    let mapped = unsafe { libc::mmap(std::ptr::null_mut(), 4, prot, libc::MAP_SHARED, file.as_raw_fd(), 0) };
-    assert_ne!(mapped, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
-    drop(file);
-    unsafe { std::ptr::copy_nonoverlapping(b"mmmm".as_ptr(), mapped.cast::<u8>(), 4) };
+    let _writer = on_disk::Holder::start("write", &at_name.join("a.txt"), &["mmmm"]);
 
     // Linux moves the stamps at the first write to a clean page, so the save reads the file before the look names it,
     // and again once it does: a later write to the dirty page would move nothing.
     let reads = if cfg!(target_os = "linux") { 2 } else { 1 };
     assert_eq!(saved_reads(&mut store, copy), reads, "only the mapped file is read");
     assert_eq!(store.change_file("a.txt").as_deref(), Some("mmmm"));
-    unsafe { libc::munmap(mapped, 4) };
 }
 
 /// The look at the processes runs beside an update's save and build, so a retired generation only it sees held is
@@ -403,18 +395,11 @@ fn a_generation_the_update_s_look_sees_held_is_read_before_the_update_ends() {
 #[cfg(all(unix, feature = "test-fault"))]
 #[test]
 fn a_write_through_a_mapping_during_an_update_is_left_out_of_the_build_and_carried_after_the_exchange() {
-    use std::os::fd::AsRawFd as _;
     let mut store = Store::<on_disk::Directory>::with(&[("a.txt", "aaaa"), ("b.txt", "bbbb")]);
     let copy = store.create("main");
     assert_eq!(saved_reads(&mut store, copy), 0, "the record holds");
     let at_name = loom_vcs_core::wc::disk::DiskBackend::path_of(&store.lane(copy).place).unwrap();
-    let file = std::fs::OpenOptions::new().read(true).write(true).open(at_name.join("a.txt")).unwrap();
-    let prot = libc::PROT_READ | libc::PROT_WRITE;
-    // SAFETY: a fresh shared mapping of four bytes of an open file, written and unmapped only here.
-    let mapped = unsafe { libc::mmap(std::ptr::null_mut(), 4, prot, libc::MAP_SHARED, file.as_raw_fd(), 0) };
-    assert_ne!(mapped, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
-    drop(file);
-    unsafe { std::ptr::copy_nonoverlapping(b"mmmm".as_ptr(), mapped.cast::<u8>(), 4) };
+    let _writer = on_disk::Holder::start("write", &at_name.join("a.txt"), &["mmmm"]);
     store.edit_change("b.txt", "moved");
 
     let mut lanes = store.lanes();
@@ -427,7 +412,6 @@ fn a_write_through_a_mapping_during_an_update_is_left_out_of_the_build_and_carri
     store.lanes().resume(paused).finish().unwrap();
     assert_eq!(store.change_file("a.txt").as_deref(), Some("mmmm"));
     assert_eq!(store.read(copy, "b.txt").as_deref(), Some("moved"));
-    unsafe { libc::munmap(mapped, 4) };
 }
 
 /// A save reads a retired generation while the operation's look sees a process holding it, and once more after the

@@ -30,7 +30,7 @@ pub struct Directory {
     /// Files made unreadable: loom cannot open them, but the test still reads them as their owner would.
     unreadable: Rc<RefCell<Vec<(Binding, String)>>>,
     /// What each holder keeps open, until it lets go or the test ends.
-    held: Rc<RefCell<Vec<(Binding, Held)>>>,
+    held: Rc<RefCell<Vec<(Binding, Holder)>>>,
 }
 
 /// 2100-01-01.
@@ -190,23 +190,23 @@ impl Disk for Directory {
         Ok(())
     }
 
-    /// The test process itself holds the generation: through a shared mapping of one of its files whose descriptor
-    /// is closed, or else through a descriptor, since it cannot change its own directory without moving every other
-    /// test's too.
+    /// Another process holds the generation: works in it, keeps it open, or maps one of its files shared with the
+    /// descriptor closed.
     fn hold(&self, generation: &Binding, how: HeldBy) -> Result<()> {
         let root = self.generation(generation);
-        let held = match how {
+        let holder = match how {
             HeldBy::Mapping => {
                 let file = std::fs::read_dir(&root)
                     .unwrap()
                     .map(|e| e.unwrap().path())
                     .find(|p| p.is_file())
                     .expect("a file to map");
-                Held::Mapping(Mapping::of(&std::fs::File::open(file).unwrap()))
+                Holder::start("map", &file, &[])
             }
-            _ => Held::Descriptor(std::fs::File::open(root.join(".")).unwrap()),
+            HeldBy::CurrentDirectory => Holder::start("cwd", &root, &[]),
+            HeldBy::Descriptor | HeldBy::Mount => Holder::start("descriptor", &root, &[]),
         };
-        self.held.borrow_mut().push((generation.clone(), held));
+        self.held.borrow_mut().push((generation.clone(), holder));
         Ok(())
     }
 
@@ -216,34 +216,36 @@ impl Disk for Directory {
     }
 }
 
-/// What the test process holds a generation by, until the test ends.
-enum Held {
-    Descriptor(#[allow(dead_code, reason = "held open, never read")] std::fs::File),
-    Mapping(#[allow(dead_code, reason = "held mapped, never read")] Mapping),
-}
+/// Another process holding a path, as the lane child's `hold` does, until dropped.
+pub struct Holder(std::process::Child);
 
-/// A shared, read-only mapping of a whole file, unmapped when dropped.
-struct Mapping {
-    at: *mut libc::c_void,
-    len: usize,
-}
-
-impl Mapping {
-    fn of(file: &std::fs::File) -> Self {
-        use std::os::fd::AsRawFd as _;
-        let len = file.metadata().unwrap().len().max(1) as usize;
-        // SAFETY: a fresh mapping of an open file, read only; the descriptor may close once it is made.
-        let at =
-            unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), 0) };
-        assert_ne!(at, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
-        Self { at, len }
+impl Holder {
+    /// Starts the process and waits until it holds `path` by `how`: `cwd`, `descriptor`, `map`, or `write`, which
+    /// writes `bytes` through a writable mapping.
+    pub fn start(how: &str, path: &Path, bytes: &[&str]) -> Holder {
+        use std::io::BufRead as _;
+        let program = option_env!("CARGO_BIN_EXE_loom-vcs-lane-child")
+            .expect("the lane child is built with the test-fault feature");
+        let mut child = std::process::Command::new(program)
+            .arg("hold")
+            .arg(how)
+            .arg(path)
+            .args(bytes)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        std::io::BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut said).unwrap();
+        assert_eq!(said, "held\n", "the child could not hold {path:?} by {how}");
+        Holder(child)
     }
 }
 
-impl Drop for Mapping {
+impl Drop for Holder {
     fn drop(&mut self) {
-        // SAFETY: `at` and `len` are this mapping's, unmapped only here.
-        unsafe { libc::munmap(self.at, self.len) };
+        drop(self.0.stdin.take());
+        self.0.wait().unwrap();
     }
 }
 
