@@ -537,6 +537,11 @@ impl State {
         self.areas.get_mut(&number_of(place)?).ok_or_else(|| Error::NotFound(format!("area of {place:?}")))
     }
 
+    /// Where the copy numbered `number` keeps its save journal, when journals are files.
+    pub(super) fn journal_dir(&self, number: u64) -> Option<PathBuf> {
+        self.journal_files.as_ref().map(|files| files.join(number.to_string()))
+    }
+
     pub(super) fn generation(&self, generation: &Binding) -> Result<&Generation> {
         let identity = number_of(generation)?;
         self.generations.get(&identity).ok_or_else(|| Error::NotFound(format!("generation {identity}")))

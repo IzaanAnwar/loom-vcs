@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::Instant;
 
-use super::journal::MemoryJournal;
+use super::journal::{Entries, MemoryJournal};
 use super::world::{Area, AreaPath, During, Entry, Generation, State, binding, number_of};
 use crate::lanes::backend::{
     AreaItem, Bytes, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, Holders, Measure, Moved, PruneCapture,
@@ -30,28 +30,42 @@ impl CopyBackend for State {
         Ok(binding(copy.0))
     }
 
-    /// One process holds memory, so a held lock is never let go during a wait: a bounded one is busy at once.
+    /// One process holds memory, so a held lock is never let go during a wait: a bounded one is busy at once. The
+    /// holder makes the copy's area if it is gone, and with journal files its directory, but never a journal.
     fn lock_copy(&mut self, place: &Binding, until: Option<Instant>) -> Result<Box<dyn CopyLock>> {
         let number = number_of(place)?;
+        let lock = match (take_lock(&self.locked, number, "copy"), until) {
+            (Err(Error::Unavailable(why)), Some(_)) => return Err(Error::Busy(why)),
+            (lock, _) => lock?,
+        };
         self.areas.entry(number).or_default();
-        let lock = take_lock(&self.locked, number, "copy");
-        match (lock, until) {
-            (Err(Error::Unavailable(why)), Some(_)) => Err(Error::Busy(why)),
-            (lock, _) => lock,
+        if let Some(dir) = self.journal_dir(number) {
+            std::fs::create_dir_all(&dir).map_err(Error::io(dir.display()))?;
+        }
+        Ok(lock)
+    }
+
+    fn make_journal(&mut self, place: &Binding) -> Result<()> {
+        let number = number_of(place)?;
+        match self.journal_dir(number) {
+            Some(dir) => FileJournal::make(&dir).map(drop),
+            None => {
+                self.journals.entry(number).or_default();
+                Ok(())
+            }
         }
     }
 
+    /// Only opens: a journal that was never made, or was lost, reads as `Unknown`.
     fn journal(&mut self, place: &Binding, until: Option<Instant>) -> Result<Box<dyn Journal>> {
         let number = number_of(place)?;
-        if let Some(files) = &self.journal_files {
-            let dir = files.join(number.to_string());
-            if !dir.exists() {
-                std::fs::create_dir_all(&dir).map_err(Error::io(dir.display()))?;
-                FileJournal::make(&dir)?;
-            }
+        if let Some(dir) = self.journal_dir(number) {
             return Ok(Box::new(FileJournal::at(&dir).until(until)));
         }
-        let entries = self.journals.entry(number).or_default().clone();
+        let entries = match self.journals.get(&number) {
+            Some(entries) => entries.clone(),
+            None => Rc::new(RefCell::new(Entries::lost())),
+        };
         Ok(Box::new(MemoryJournal(entries)))
     }
 

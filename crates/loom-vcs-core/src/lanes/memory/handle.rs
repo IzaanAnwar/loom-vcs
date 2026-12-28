@@ -195,6 +195,10 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().lock_copy(place, until)
     }
 
+    fn make_journal(&mut self, place: &Binding) -> Result<()> {
+        self.state.borrow_mut().make_journal(place)
+    }
+
     fn journal(&mut self, place: &Binding, until: Option<Instant>) -> Result<Box<dyn Journal>> {
         self.state.borrow_mut().journal(place, until)
     }

@@ -347,11 +347,14 @@ impl<'a> Run<'a> {
     }
 
     /// A create builds only while nothing is at the copy's name. Its rename never replaces, so a build made while the
-    /// name is taken would only retire again, a whole generation on every retry.
+    /// name is taken would only retire again, a whole generation on every retry. The copy's save journal is made
+    /// here, under the copy lock and before the act puts the copy at its name: once a hook can write, a journal that
+    /// is gone was lost, and reads as `Unknown`.
     fn ready_to_create(&mut self, lane: &Lane) -> Result<Option<Step>> {
         if self.backend.observe_name(&lane.place, None)? != Found::Absent {
             return Ok(self.stop(Obstruction::ForeignAtName));
         }
+        self.backend.make_journal(&lane.place)?;
         Ok(match wanted_tree(self.history.change_tree(&self.history.head()?, &lane.change)?) {
             Ok(tree) => {
                 self.state.target = Some(tree);

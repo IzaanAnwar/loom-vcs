@@ -25,12 +25,15 @@ pub trait CopyBackend {
     /// The place for a new copy named `name`: where its name and private area will be. Nothing is made, so a save that
     /// runs again asks again.
     fn place_for(&mut self, copy: CopyId, name: &str) -> Result<Binding>;
-    /// The per-copy lock: held across every change to the copy, released when dropped or when its process dies. Makes
-    /// the copy's private area if it is not there yet, with its save journal (`FileJournal::make`). Past `until`,
-    /// returns `Error::Busy`; with no `until`, waits as long as it takes.
+    /// The per-copy lock: held across every change to the copy, released when dropped or when its process dies. Its
+    /// holder may make the copy's private area directory if it is gone, but never a journal: a journal that is gone
+    /// reads as `Unknown`. Past `until`, returns `Error::Busy`; with no `until`, waits as long as it takes.
     fn lock_copy(&mut self, place: &Binding, until: Option<Instant>) -> Result<Box<dyn CopyLock>>;
-    /// The copy's save journal, in its private area. Its lock is waited for until `until` at most
-    /// (`FileJournal::until`).
+    /// Makes the copy's save journal (`FileJournal::make`), only adding: a journal already there is left as it is.
+    /// Only a create calls this, under the copy lock and before the copy is at its name, so no hook has appended yet.
+    fn make_journal(&mut self, place: &Binding) -> Result<()>;
+    /// The copy's save journal, in its private area. Only opens: nothing is made or locked here, so a hook appends
+    /// before it waits for the copy. The journal's own lock is waited for until `until` at most (`FileJournal::until`).
     fn journal(&mut self, place: &Binding, until: Option<Instant>) -> Result<Box<dyn Journal>>;
 
     /// Appends `generation` to the area's build log and flushes it, makes the generation's slot, builds `target` in it

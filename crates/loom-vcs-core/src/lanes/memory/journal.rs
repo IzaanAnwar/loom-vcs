@@ -14,6 +14,13 @@ pub(super) struct Entries {
     open: Vec<(u64, Dirty)>,
 }
 
+impl Entries {
+    /// What a journal that was never made reads as: anything may have changed.
+    pub(super) fn lost() -> Self {
+        Self { next: 1, open: vec![(0, Dirty::Unknown)] }
+    }
+}
+
 /// One copy's journal; every handle to it sees the same entries.
 pub(super) struct MemoryJournal(pub(super) Rc<RefCell<Entries>>);
 
