@@ -271,6 +271,11 @@ impl Replay {
             .as_ref()
             .map(|p| (p.kind, p.slot, p.next.as_ref().map(|g| g.id), p.prior.as_ref().map(|g| g.id)));
         self.agree("pending", pending, engine_pending)?;
+        // A generation or slot the model retired that the engine never made: the two parted on what is retired.
+        let unmade = model.lane.retired.iter().flat_map(|(g, r)| [*g, r.slot]).find(|n| !self.numbers.contains_key(n));
+        if let Some(n) = unmade {
+            return self.agree("retired", Some(n), None);
+        }
         let model_retired: BTreeSet<_> = model
             .lane
             .retired
