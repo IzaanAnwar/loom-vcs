@@ -251,6 +251,24 @@ fn a_generation_moved_away_is_reported_missing_and_its_record_removed() {
     assert_eq!(store.read_generation(&old, "late.txt").as_deref(), Some("late"), "loom touched nothing of it");
 }
 
+/// A generation pruned as missing that comes back into the slot it was built in is no longer loom's: the next
+/// operation backs it up and records it as foreign, and nothing records it as a build of loom's.
+#[test]
+fn a_generation_pruned_as_missing_that_comes_back_is_foreign() {
+    let (mut store, copy, old) = retired_one();
+    let place = store.lane(copy).place;
+    let built_in = store.retired(copy)[0].generation.id;
+    assert!(store.outside.move_away(&place, &old).unwrap());
+    assert!(matches!(one(&mut store, copy).disposition, Disposition::Missing { .. }));
+
+    store.outside.put_in_slot(&place, built_in, &old).unwrap();
+    let report = store.lanes().update(copy).unwrap();
+    let found = report.found.iter().find(|f| f.binding == old);
+    assert!(found.is_some_and(|f| f.backup.is_some()), "{report:?}");
+    assert!(report.backups.iter().any(|b| b.why == Why::Foreign), "{report:?}");
+    assert!(store.retired(copy).is_empty(), "never recorded as loom's: {:?}", store.retired(copy));
+}
+
 /// A generation that leaves its slot between the look and the move is looked for again by the next run.
 #[test]
 fn a_generation_that_leaves_its_slot_during_the_run_is_kept_for_the_next_run() {

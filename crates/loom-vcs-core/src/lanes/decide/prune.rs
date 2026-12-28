@@ -43,8 +43,8 @@ pub enum Next {
     RemoveRoot,
     /// The root is gone: fence the prune area, then clear the record.
     Clear,
-    /// It is nowhere loom keeps generations: report it, then clear the record. If it comes back, the area sweep finds
-    /// a foreign entry and backs it up.
+    /// It is nowhere loom keeps generations: report it, forget its build, then clear the record. If it comes back, the
+    /// area sweep finds a foreign entry and backs it up.
     Missing,
 }
 

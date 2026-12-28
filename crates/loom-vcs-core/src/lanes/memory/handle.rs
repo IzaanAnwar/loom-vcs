@@ -99,6 +99,11 @@ impl Outside {
         self.state.borrow_mut().move_away(place, generation)
     }
 
+    /// Another process moves a generation it holds into a slot path, never over anything.
+    pub fn put_in_slot(&self, place: &Binding, slot: GenId, generation: &Binding) -> Result<()> {
+        self.state.borrow_mut().put_in_slot(place, slot, generation)
+    }
+
     /// Another process exchanges what is at the copy's name with what is in a slot, as a second publisher would.
     pub fn exchange(&self, place: &Binding, generation: GenId) -> Result<()> {
         self.state.borrow_mut().exchange(place, generation)
@@ -271,6 +276,10 @@ impl CopyBackend for MemoryBackend {
 
     fn remove_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval> {
         self.state.borrow_mut().remove_root(place, generation)
+    }
+
+    fn forget_build(&mut self, place: &Binding, generation: &Gen) -> Result<()> {
+        self.state.borrow_mut().forget_build(place, generation)
     }
 
     fn size(&mut self, generation: &Gen) -> Result<Size> {

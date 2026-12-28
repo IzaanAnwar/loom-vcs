@@ -441,6 +441,13 @@ impl State {
         Ok(area.slots.len() + area.prune.len() < before)
     }
 
+    /// Another process moves a generation it holds into a slot path. Nothing happens if the path is taken.
+    pub fn put_in_slot(&mut self, place: &Binding, slot: GenId, generation: &Binding) -> Result<()> {
+        let identity = number_of(generation)?;
+        self.area_of_mut(place)?.slots.insert_if_vacant(slot, Entry::Generation(identity));
+        Ok(())
+    }
+
     /// Another process exchanges what is at the copy's name with what is in a slot, as a second publisher of the copy
     /// would. Nothing happens unless both places hold an entry.
     pub fn exchange(&mut self, place: &Binding, generation: GenId) -> Result<()> {

@@ -321,6 +321,9 @@ impl<'a> Pruning<'a> {
             }
             Stage::RemoveRoot => self.remove_root(flight)?,
             Stage::Clear(disposition) => {
+                if let Disposition::Missing { .. } = disposition {
+                    self.backend.forget_build(&self.state.place, &flight.retired.generation)?;
+                }
                 let (copy, generation) = (self.state.copy, flight.retired.generation.id);
                 transact::save(self.history, |c| c.lanes.remove_retired(c.nodes, copy, generation))?;
                 Done::Finished(disposition)

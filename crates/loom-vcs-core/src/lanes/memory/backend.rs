@@ -375,6 +375,15 @@ impl CopyBackend for State {
         Ok(RootRemoval::Removed)
     }
 
+    fn forget_build(&mut self, place: &Binding, generation: &Gen) -> Result<()> {
+        let identity = number_of(&generation.binding)?;
+        let log = &mut self.area_of_mut(place)?.log;
+        if log.get(&generation.id) == Some(&identity) {
+            log.remove(&generation.id);
+        }
+        Ok(())
+    }
+
     /// The bytes written over the base: the base itself is shared with the store. Memory files have one name each.
     fn size(&mut self, generation: &Gen) -> Result<Size> {
         let read = self.generation(&generation.binding)?;

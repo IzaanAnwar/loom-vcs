@@ -117,6 +117,9 @@ pub trait CopyBackend {
     /// Removes the generation's root from the prune area, only while it is the generation and empty, then flushes the
     /// prune area.
     fn remove_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval>;
+    /// Drops the generation from the build log, so that if it comes back a sweep finds an entry loom did not make. Done
+    /// for a generation pruned as missing, before its record is cleared.
+    fn forget_build(&mut self, place: &Binding, generation: &Gen) -> Result<()>;
     /// The generation's size, how it was measured, and how many of its files have other names.
     fn size(&mut self, generation: &Gen) -> Result<Size>;
 }
