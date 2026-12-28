@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use super::journal::Entries;
@@ -264,6 +265,8 @@ pub(super) struct State {
     pub(super) reads: Cell<u64>,
     /// Each copy's save journal, by the copy's number.
     pub(super) journals: BTreeMap<u64, Rc<RefCell<Entries>>>,
+    /// Where each copy's journal is a file of its own instead, in a directory named for the copy's number.
+    pub(super) journal_files: Option<PathBuf>,
     /// The tree an entry another process makes starts from: the empty tree of the history loom runs with.
     pub(super) empty: TreeId,
 }
@@ -284,6 +287,7 @@ impl State {
             visits: Cell::new(0),
             reads: Cell::new(0),
             journals: BTreeMap::new(),
+            journal_files: None,
             empty,
         }
     }

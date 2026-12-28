@@ -42,6 +42,11 @@ impl MemoryBackend {
         self.state.borrow_mut().ignore(prefix);
     }
 
+    /// Keeps each copy's save journal in a file under `dir`, as a backend on disk does, instead of in memory.
+    pub fn journals_in(&mut self, dir: &std::path::Path) {
+        self.state.borrow_mut().journal_files = Some(dir.to_path_buf());
+    }
+
     /// Paths under `prefix` are a declared cache: ignored, and listed but never read by a prune.
     pub fn cache(&mut self, prefix: &str) {
         self.state.borrow_mut().cache(prefix);

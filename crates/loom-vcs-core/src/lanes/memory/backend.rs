@@ -18,7 +18,7 @@ use crate::lanes::decide::prune::{self, Captured, Held, Left, Location, Met, Rea
 use crate::lanes::decide::recovery::Evidence;
 use crate::lanes::history::{File, FileBytes, FileKind, Trees};
 use crate::lanes::ids::{CopyId, GenId, TreeId};
-use crate::lanes::journal::Journal;
+use crate::lanes::journal::{FileJournal, Journal};
 use crate::lanes::lane::{Binding, Gen, Pending, PendingKind, Retired};
 use crate::{Error, Result};
 
@@ -42,7 +42,16 @@ impl CopyBackend for State {
     }
 
     fn journal(&mut self, place: &Binding) -> Result<Box<dyn Journal>> {
-        let entries = self.journals.entry(number_of(place)?).or_default().clone();
+        let number = number_of(place)?;
+        if let Some(files) = &self.journal_files {
+            let dir = files.join(number.to_string());
+            if dir.exists() {
+                return Ok(Box::new(FileJournal::at(&dir)));
+            }
+            std::fs::create_dir_all(&dir).map_err(Error::io(dir.display()))?;
+            return Ok(Box::new(FileJournal::make(&dir)?));
+        }
+        let entries = self.journals.entry(number).or_default().clone();
         Ok(Box::new(MemoryJournal(entries)))
     }
 
