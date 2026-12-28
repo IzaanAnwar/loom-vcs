@@ -230,8 +230,8 @@ impl Disk for Directory {
 pub struct Holder(std::process::Child);
 
 impl Holder {
-    /// Starts the process and waits until it holds `path` by `how`: `cwd`, `descriptor`, `map`, or `write`, which
-    /// writes `bytes` through a writable mapping.
+    /// Starts the process and waits until it holds `path` by `how`: `cwd`, `descriptor`, `map`, `write`, which writes
+    /// `bytes` through a writable mapping, or `hidden`, which does so from a process the kernel shows no other.
     pub fn start(how: &str, path: &Path, bytes: &[&str]) -> Holder {
         use std::io::BufRead as _;
         let Some(program) = option_env!("CARGO_BIN_EXE_loom-vcs-lane-child") else {
@@ -250,6 +250,17 @@ impl Holder {
         std::io::BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut said).unwrap();
         assert_eq!(said, "held\n", "the child could not hold {path:?} by {how}");
         Holder(child)
+    }
+
+    /// Has the process write `bytes` at the start of the file through its writable mapping, and waits until it has.
+    pub fn write(&mut self, bytes: &str) {
+        use std::io::{BufRead as _, Write as _};
+        let input = self.0.stdin.as_mut().unwrap();
+        writeln!(input, "{bytes}").unwrap();
+        input.flush().unwrap();
+        let mut said = String::new();
+        std::io::BufReader::new(self.0.stdout.as_mut().unwrap()).read_line(&mut said).unwrap();
+        assert_eq!(said, "wrote\n", "the child could not write {bytes:?}");
     }
 }
 

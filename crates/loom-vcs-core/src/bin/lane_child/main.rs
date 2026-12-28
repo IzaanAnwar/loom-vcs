@@ -5,7 +5,7 @@
 //! process would, for tests of what loom does while something else uses a generation.
 //!
 //! Usage: loom-vcs-lane-child <scratch> <create|update|archive|prune> <copy>
-//!        loom-vcs-lane-child hold <cwd|descriptor|map|write> <path> [bytes]
+//!        loom-vcs-lane-child hold <cwd|descriptor|map|write|hidden> <path> [bytes]
 //!
 //! `<scratch>` holds the journal `history`, the copies' folder `copies` and their areas' folder `areas`.
 
@@ -26,7 +26,7 @@ fn main() {
         }
         _ => {
             eprintln!("usage: loom-vcs-lane-child <scratch> <create|update|archive|prune> <copy>");
-            eprintln!("       loom-vcs-lane-child hold <cwd|descriptor|map|write> <path> [bytes]");
+            eprintln!("       loom-vcs-lane-child hold <cwd|descriptor|map|write|hidden> <path> [bytes]");
             std::process::exit(2);
         }
     };
@@ -43,17 +43,23 @@ mod holding {
     use std::os::fd::AsRawFd as _;
     use std::path::Path;
 
-    /// `cwd` works in `path`, `descriptor` keeps it open, `map` maps it shared and read only, and `write` maps it
-    /// shared and writable and writes `bytes` at its start through the mapping. Says `held` once it holds.
+    /// `cwd` works in `path`, `descriptor` keeps it open, `map` maps it shared and read only, `write` maps it shared
+    /// and writable and writes `bytes` at its start through the mapping, and `hidden` does as `write` from a process
+    /// that made itself non-dumpable, whose descriptors and mappings the kernel lists to no other process. Says `held`
+    /// once it holds; then writes each line it reads at the start of a writable mapping, and says `wrote`.
     pub fn hold(how: &str, path: &Path, bytes: Option<&String>) -> io::Result<()> {
+        if how == "hidden" {
+            hide()?;
+        }
+        let mut writable = None;
         let _kept = match how {
             "cwd" => {
                 std::env::set_current_dir(path)?;
                 None
             }
             "descriptor" => Some(std::fs::File::open(path)?),
-            "map" | "write" => {
-                map(path, how == "write", bytes.map(String::as_bytes))?;
+            "map" | "write" | "hidden" => {
+                writable = map(path, how != "map", bytes.map(String::as_bytes))?;
                 None
             }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("no way to hold by {how:?}"))),
@@ -61,14 +67,33 @@ mod holding {
         println!("held");
         io::stdout().flush()?;
         for line in io::stdin().lock().lines() {
-            line?;
+            let line = line?;
+            if let Some(writable) = &writable {
+                writable.write(line.as_bytes());
+                println!("wrote");
+                io::stdout().flush()?;
+            }
         }
         Ok(())
     }
 
+    /// A shared writable mapping of a whole file.
+    struct Writable {
+        at: *mut u8,
+        len: usize,
+    }
+
+    impl Writable {
+        /// Writes `bytes` at the start of the file through the mapping.
+        fn write(&self, bytes: &[u8]) {
+            // SAFETY: at most `len` bytes go into the writable mapping of `len` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.at, bytes.len().min(self.len)) };
+        }
+    }
+
     /// Maps the whole file shared, writable if `writes`, and writes `bytes` at its start. The descriptor closes and
     /// the mapping stays until the process exits.
-    fn map(path: &Path, writes: bool, bytes: Option<&[u8]>) -> io::Result<()> {
+    fn map(path: &Path, writes: bool, bytes: Option<&[u8]>) -> io::Result<Option<Writable>> {
         let file = std::fs::OpenOptions::new().read(true).write(writes).open(path)?;
         let len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX).max(1);
         let prot = if writes { libc::PROT_READ | libc::PROT_WRITE } else { libc::PROT_READ };
@@ -77,11 +102,27 @@ mod holding {
         if at == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        if writes && let Some(bytes) = bytes {
-            // SAFETY: at most `len` bytes go into the writable mapping of `len` bytes just made.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at.cast::<u8>(), bytes.len().min(len)) };
+        if !writes {
+            return Ok(None);
+        }
+        let writable = Writable { at: at.cast::<u8>(), len };
+        if let Some(bytes) = bytes {
+            writable.write(bytes);
+        }
+        Ok(Some(writable))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn hide() -> io::Result<()> {
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn hide() -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "only Linux makes a process non-dumpable"))
     }
 }
 

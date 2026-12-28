@@ -375,6 +375,62 @@ fn a_root_moved_during_the_holder_scan_is_kept_and_nothing_is_removed_where_it_w
     }
 }
 
+/// A process the holder scan cannot inspect, here one that made itself non-dumpable, writes through its mapping of a
+/// retired generation's file after the prune's capture, to a page it already dirtied, which moves no stamp. The write
+/// is never lost: once that process has gone and the prunes have run, it is in the change, in a backup or on disk.
+#[cfg(all(target_os = "linux", feature = "test-fault"))]
+#[test]
+fn a_write_after_the_capture_by_a_process_the_scan_cannot_inspect_is_never_lost() {
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::rc::Rc;
+
+    use loom_vcs_core::wc::disk::{DiskBackend, points};
+    fn on_disk(dir: &Path, bytes: &[u8]) -> bool {
+        std::fs::read_dir(dir).unwrap().flatten().any(|entry| {
+            let kind = entry.file_type().unwrap();
+            (kind.is_dir() && on_disk(&entry.path(), bytes))
+                || (kind.is_file() && std::fs::read(entry.path()).unwrap() == bytes)
+        })
+    }
+    let mut store = Store::<crate::on_disk::Directory>::with(&[("a.txt", "1"), ("m.txt", "mmmm")]);
+    let copy = store.create("main");
+    store.move_change(&[("a.txt", "2"), ("m.txt", "mmmm")]);
+    store.lanes().update(copy).unwrap();
+    let place = store.lane(copy).place;
+    let slot = store.retired(copy)[0].slot;
+    let file = DiskBackend::slot_path(&place, slot).unwrap().join("m.txt");
+    let holder = Rc::new(RefCell::new(crate::on_disk::Holder::start("hidden", &file, &["cccc"])));
+
+    let paused = prune_to(&mut store, copy, PruneStep::Remove);
+    assert_eq!(store.change_file("m.txt").as_deref(), Some("cccc"), "the capture read the first write");
+    let writer = holder.clone();
+    let mut pruning = resume(&mut store, paused);
+    points::acting_at(
+        points::PRUNE_SCANNED,
+        move |_: &str| writer.borrow_mut().write("dddd"),
+        || {
+            while pruning.step().unwrap() {}
+        },
+    );
+    drop(pruning);
+    drop(holder);
+    for _ in 0..3 {
+        run(&mut store, copy, false);
+    }
+
+    let trees = store.history.trees();
+    let in_change = store.change_file("m.txt").as_deref() == Some("dddd");
+    let backed_up = store
+        .history
+        .backups()
+        .iter()
+        .any(|t| trees.file(t, "m.txt").unwrap().is_some_and(|f| &f.bytes[..] == b"dddd"));
+    let area = DiskBackend::prune_path(&place).unwrap();
+    let kept = on_disk(area.parent().unwrap(), b"dddd");
+    assert!(in_change || backed_up || kept, "the write after the capture was lost");
+}
+
 /// A generation that leaves its slot between the look and the move is looked for again by the next run.
 #[test]
 fn a_generation_that_leaves_its_slot_during_the_run_is_kept_for_the_next_run() {
