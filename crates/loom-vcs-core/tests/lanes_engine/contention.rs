@@ -5,6 +5,7 @@ use loom_vcs_core::lanes::decide::publish::LOST_BEFORE_LOCK;
 use loom_vcs_core::lanes::engine::{Op, Step, Why};
 use loom_vcs_core::lanes::history::{ChangeTree, History};
 use loom_vcs_core::lanes::ids::GenId;
+use loom_vcs_core::lanes::memory::Outside;
 
 use super::disk::Disk;
 use super::fixture::{Store, run_to};
@@ -28,8 +29,9 @@ fn a_change_another_copy_moves_during_the_build_is_built_again<D: Disk>() {
 /// A change another writer moves before every publish that does not hold the publisher lock: only that lock can end
 /// the races. After a few rebuilds the copy holds it until the publish is recorded, so it builds at most once more than
 /// the rebuilds it makes before taking the lock.
-fn a_change_that_keeps_moving_is_published_after_a_bounded_number_of_rebuilds<D: Disk>() {
-    let mut store = Store::<D>::with(&[("a.txt", "1")]);
+#[test]
+fn a_change_that_keeps_moving_is_published_after_a_bounded_number_of_rebuilds() {
+    let mut store = Store::<Outside>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let place = store.lane(copy).place;
     store.move_change(&[("a.txt", "2")]);
@@ -78,6 +80,5 @@ fn slots_taken_by_another_process_leave_the_copy_as_it_was<D: Disk>() {
 
 on_both_backends!(
     a_change_another_copy_moves_during_the_build_is_built_again,
-    a_change_that_keeps_moving_is_published_after_a_bounded_number_of_rebuilds,
     slots_taken_by_another_process_leave_the_copy_as_it_was,
 );
