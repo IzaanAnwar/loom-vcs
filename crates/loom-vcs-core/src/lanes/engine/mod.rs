@@ -170,9 +170,9 @@ impl<'a> Lanes<'a> {
     /// `Repo::open_within` and the same budget.
     pub fn save(&mut self, copy: CopyId, dirty: &Dirty, budget: Duration) -> Result<Saved> {
         let until = Instant::now() + budget;
-        self.history.bound_waits(Some(until));
-        let saved = self.save_by(copy, dirty, until);
-        self.history.bound_waits(None);
+        let mut bounded = Bounded::new(self, until);
+        let saved = bounded.0.save_by(copy, dirty, until);
+        drop(bounded);
         match saved {
             Err(Error::Busy(why)) => Ok(Saved::Deferred { why }),
             saved => saved.map(Saved::Done),
@@ -246,6 +246,22 @@ impl<'a> Lanes<'a> {
             Ok(copy)
         })?;
         Ok(copy)
+    }
+}
+
+/// Bounds the history's waits until it is dropped, however the save ends.
+struct Bounded<'l, 'a>(&'l mut Lanes<'a>);
+
+impl<'l, 'a> Bounded<'l, 'a> {
+    fn new(lanes: &'l mut Lanes<'a>, until: Instant) -> Self {
+        lanes.history.bound_waits(Some(until));
+        Self(lanes)
+    }
+}
+
+impl Drop for Bounded<'_, '_> {
+    fn drop(&mut self) {
+        self.0.history.bound_waits(None);
     }
 }
 
