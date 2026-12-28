@@ -23,13 +23,13 @@ impl Run<'_> {
         let written = self.backend.written(&lane.place)?;
         let captured = self.backend.capture(self.history.trees_mut(), &live, &live.seen, Capture::Whole)?;
         let copy = self.state.copy;
-        let (backups, _) = transact::save_following(self.history, Some(&lane.change), |c| {
+        let ((), _, backups) = transact::save_keeping(self.history, Some(&lane.change), |c| {
             if c.keep(&live.seen, &captured)?.advances_base() && captured != live.seen {
                 let mut lane = c.lane(copy)?;
                 lane.live = Some(Gen { seen: captured.clone(), ..live.clone() });
                 c.put(&lane)?;
             }
-            Ok(c.backups.clone())
+            Ok(())
         })?;
         self.state.report.backups.extend(backups);
         let (_, backups) = retired::capture_written(self.history, self.backend, copy, &written)?;

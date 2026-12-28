@@ -171,6 +171,11 @@ impl History for MemoryHistory {
         self.head().map(|head| Published::Done(Box::new(head)))
     }
 
+    /// A scan of every backup: the reference history keeps them in a list, where a real one would index them.
+    fn holds_backup(&self, tree: &TreeId) -> Result<bool> {
+        Ok(self.backups().contains(tree))
+    }
+
     fn lock_publisher(&mut self) -> Result<Box<dyn PublisherLock>> {
         if self.publisher_locked.replace(true) {
             return Err(Error::Unavailable("the publisher lock is held".into()));

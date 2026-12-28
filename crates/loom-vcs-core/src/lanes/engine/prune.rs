@@ -386,23 +386,22 @@ impl<'a> Pruning<'a> {
         self.state.copy_lock = Some(self.backend.lock_copy(&self.state.place)?);
         let PruneCapture { tree, ignored, .. } = &capture;
         let (copy, read_from) = (self.state.copy, &flight.retired);
-        let ((outcome, backups), _) = transact::save_following(self.history, read_from.change.as_ref(), |c| {
+        let (outcome, _, backups) = transact::save_keeping(self.history, read_from.change.as_ref(), |c| {
             let now = c
                 .lanes
                 .retired_generation(c.nodes, copy, read_from.generation.id)?
                 .ok_or_else(|| vanished(read_from))?;
             if now.prune != read_from.prune || now.last_capture != read_from.last_capture {
-                return Ok((Committed::CapturedMeanwhile, vec![]));
+                return Ok(Committed::CapturedMeanwhile);
             }
             let saved = c.keep(&read_from.last_capture, tree)?;
             c.backups.extend(ignored.clone().map(|tree| Backup { tree, why: Why::Ignored }));
-            let backups = c.backups.clone();
             if saved == Saved::Frozen {
-                return Ok((Committed::Divergent, backups));
+                return Ok(Committed::Divergent);
             }
             let removing = Retired { prune: PruneState::Removing, last_capture: tree.clone(), ..now };
             c.lanes.put_retired(c.nodes, copy, &removing)?;
-            Ok((Committed::Removing(removing), backups))
+            Ok(Committed::Removing(removing))
         })?;
         flight.report.backups.extend(backups);
         Ok(match outcome {
