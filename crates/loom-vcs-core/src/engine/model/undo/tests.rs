@@ -454,21 +454,25 @@ impl Steps {
 /// so no two writes touch one file: after every step no change's own diff touches a trunk file or a file another
 /// change's own diff touches, and nothing is conflicted. Sequences are 40 steps long: an undo that puts a version's
 /// whole tree on parents that moved since needs a move, a trunk move and the undo in that order, which 14 steps
-/// rarely make.
+/// rarely make; the test fails if no sequence made it.
 #[test]
 fn no_own_diff_holds_trunk_or_parent_content_over_random_sequences() {
+    let mut undone_after_trunk = 0;
     for seed in 1..=24u64 {
         let mut f = Fixture::new();
         let mut steps = Steps(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut owned: Vec<(ChangeId, String)> = vec![];
         let mut ops: Vec<String> = vec![];
         let mut done = vec![];
+        // Moves since trunk last moved, and moves trunk moved after.
+        let (mut moved, mut moved_before_trunk): (Vec<String>, Vec<String>) = (vec![], vec![]);
         for step in 0..40 {
             let live: Vec<(ChangeId, String)> = owned.iter().filter(|(c, _)| !f.gone(c)).cloned().collect();
             let pick = |steps: &mut Steps| live[steps.next(live.len())].clone();
             match if live.is_empty() { 5 } else { steps.next(8) } {
                 0 => {
                     f.advance_trunk();
+                    moved_before_trunk.append(&mut moved);
                     done.push("trunk");
                 }
                 1 => {
@@ -483,7 +487,9 @@ fn no_own_diff_holds_trunk_or_parent_content_over_random_sequences() {
                         live.iter().map(|(c, _)| f.id(c)).filter(|id| !is_ancestor(&f, &at, id)).collect();
                     targets.push(f.trunk());
                     let onto = targets[steps.next(targets.len())].clone();
-                    ops.push(f.move_onto(&change, &onto));
+                    let op = f.move_onto(&change, &onto);
+                    moved.push(op.clone());
+                    ops.push(op);
                     done.push("move");
                 }
                 3 => {
@@ -510,6 +516,7 @@ fn no_own_diff_holds_trunk_or_parent_content_over_random_sequences() {
                 }
                 6 => {
                     let op = ops[steps.next(ops.len())].clone();
+                    undone_after_trunk += usize::from(moved_before_trunk.contains(&op));
                     ops.push(f.undo(&op).op);
                     done.push("undo");
                 }
@@ -526,6 +533,7 @@ fn no_own_diff_holds_trunk_or_parent_content_over_random_sequences() {
             check_owned(&f, &owned, &format!("seed {seed}, after {done:?}"));
         }
     }
+    assert!(undone_after_trunk > 0, "no sequence undid a move after trunk moved on since it");
 }
 
 /// The change at the bottom of `change`'s stack of ours.
