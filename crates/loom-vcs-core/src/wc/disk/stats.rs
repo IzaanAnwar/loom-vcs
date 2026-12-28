@@ -18,14 +18,18 @@
 //! The residue is a write that moves no stamp: through a shared mapping (APFS moves neither time until the mapping
 //! goes; Linux only at the first write to a page since it was last written back) or through a descriptor opened with
 //! `O_NOCMTIME`. While the record holds, a save misses it, and the next update would build from a tree without it. So
-//! the scan of this user's processes an update or an archive starts with also names each file one of them can write
-//! that way, and the generation's next capture reads those whatever the record says. The scan runs beside the save and
-//! the build, so in an update that publishes, that capture is the one of the generation it retires, right after the
-//! exchange; the build never keeps a clone of such a file, and one more update publishes what the capture carried. In
-//! an operation that publishes nothing, the save reads them once the scan ends. What remains is a process the scan
-//! cannot see (another user's), or one that maps or opens a file after the scan, writes and lets go before the next:
-//! the update's new generation lacks that write, the one it retires keeps it, and a prune, which never trusts a
-//! record, saves it into the change.
+//! the scan of this user's other processes that an update or an archive starts with also names each file one of them
+//! can write that way, and the generation's next capture reads those whatever the record says. The scan runs beside
+//! the live generation's capture and ends before the build, which never keeps a clone of a file it named. In an update
+//! that publishes, the capture of the generation the exchange retires reads that file, and one more update publishes
+//! what it carried; in an operation that publishes nothing, the save runs again and reads it.
+//!
+//! What remains is a process the scan cannot see (another user's), or one that starts writing that way after the scan.
+//! A write it makes into the live generation before the build clones the file can land in the clone, whose source
+//! still matches its record, so the clone is kept and the build's record vouches for those bytes as the target's: the
+//! new generation holds bytes no save has, and its record hides them from saves and later clones until the file's stat
+//! moves. A write after the clone stays in the generation the update retires. Either way a prune, which never trusts a
+//! record and reads every generation whole, saves it into the change.
 
 use std::collections::HashMap;
 use std::ffi::CString;

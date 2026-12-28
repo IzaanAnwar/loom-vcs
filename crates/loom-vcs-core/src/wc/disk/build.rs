@@ -6,8 +6,9 @@
 //! the copy's name.
 //!
 //! A cloned tracked file is kept only while the previous generation's stat record still holds for its source, so its
-//! bytes are the recorded ones, and the operation's look saw no process able to write it without moving its stamps.
-//! The look runs beside the save and the clone, and ends before the check. A cloned untracked or ignored file is kept
+//! bytes are the recorded ones, and the operation's look saw no other process able to write it without moving its
+//! stamps. The look ends before the clone; a process that starts writing a source that way after it can leave bytes in
+//! the clone that the build's record vouches for, as the stat record's residue states. A cloned untracked or ignored file is kept
 //! only while its source's stamps are older than the volume's stamp taken before the clone: one written meanwhile stays
 //! where it was, and that generation's captures save it. The build writes the generation's stat record from what it
 //! wrote and what it kept, stamped after the last write, so the first save reads none of it back. Carried untracked
@@ -53,7 +54,6 @@ impl DiskBackend {
             let seen = Tracked::of(trees, &from.seen)?;
             let rules = Rules { ignores: self.settings.ignores.clone(), caches: &self.settings.caches, tracked: &seen };
             replicate(&from_root, &mut writer, &rules)?;
-            self.look.end()?;
             let writable = self.look.writable.get(&super::binding::identity_of(&from.binding)?);
             let unchanged = match &last {
                 Some(_) => unchanged(trees, &from.seen, target, &seen)?,
