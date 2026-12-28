@@ -5,6 +5,10 @@
 //! The methods are the protocol's steps, so lane code can put a durable record between any two of them. A backend
 //! never decides: it reports evidence, and lane code decides with the functions in `decide`, the same ones the model
 //! checker runs.
+//!
+//! A record that is missing or cannot be read is evidence of a loss, never of "nothing to do": only the operation
+//! that makes a record writes its clean state. The rules every backend keeps are in the repository's CONTRACT.md,
+//! under "Copy backends".
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -80,8 +84,9 @@ pub trait CopyBackend {
     ) -> Result<TreeId>;
     /// The copy's generations written since their last recorded capture, each with its write epoch, read before any
     /// capture so a write during the reads leaves a later epoch. An operation captures only these retired generations.
-    /// A backend that cannot tell lists every generation it holds. Directory generations map the epoch to file system
-    /// events or modification times.
+    /// A backend that cannot tell lists every generation it holds, and a generation whose epoch or captured record is
+    /// missing or cannot be read is one it cannot tell of. Directory generations map the epoch to file system events
+    /// or modification times.
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>>;
     /// Records that a saved capture holds the generation's writes up to `epoch`. Called only after the save, so a
     /// process that stops before it leaves the generation listed, and its next capture saves nothing twice.
