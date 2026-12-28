@@ -12,10 +12,23 @@
 //! replay mode keeps them out of it, as the engine does.
 //!
 //! Properties:
-//! - `nothing lost`: loom removes a file only if the bytes it holds were saved, to the change or to a backup, or it is
-//!   a declared cache, or it is the stated residue: a file that was swapped in or written to between loom's last check
-//!   of its name and the unlink. An empty directory swapped with the root between its check and its removal is
+//! - `nothing lost`: loom unlinks a file only if the bytes it holds were saved, to the change or to a backup, and no
+//!   process holds it to write more, or it is a declared cache. The walk sets a saved file aside in a freeing area,
+//!   after a record of the bytes it saved; a later run frees it only while no process holds it (the lease) and only
+//!   with the recorded bytes, and backs up bytes that moved first. So a file swapped in or written to between the
+//!   walk's check and its rename is saved too. A process the scan cannot see may hold `a` and write it through a
+//!   mapping, which moves no stamp. An empty directory swapped with the root between its check and its removal is
 //!   removed in its place, which loses a name and no bytes.
+//! - `set aside with a record`: no entry of the freeing area is there without a record, unless a person removed the
+//!   record by hand.
+//! - `late writes reach the change`: a write a stamp shows, made after the capture read the file, keeps the file for
+//!   the next capture, which saves it in the change, rather than reaching only a backup made as the file is freed. A
+//!   write in the gap between the walk's check of the file and its rename into the freeing area is the exception: no
+//!   check can follow the last one, so freeing backs that write up.
+//! - `the change holds only versions a file really held`: every saved (file, bytes) is bytes that file held at some
+//!   moment, never a read torn across a write nor one file's bytes under another's identity. A read torn across a write
+//!   through a mapping the scan cannot see is the exception: no stamp shows it, and freeing backs up what the file then
+//!   holds, so nothing is lost.
 //! - `contained`: nothing on another mount is removed.
 //! - `no false deletion`: no capture, by a prune or by a lane operation running beside it, records as deleted a file
 //!   loom removed.
@@ -41,7 +54,7 @@ mod world;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use loom_vcs_core::lanes::decide::prune::{Captured, Left, State as Recorded};
+use loom_vcs_core::lanes::decide::prune::{Aside, Captured, Left, State as Recorded};
 use stateright::{Model, Property};
 
 use self::fs::{Bytes, Fs, Kind, Name, Obj};
@@ -63,6 +76,8 @@ pub const D: Obj = 5;
 pub const C: Obj = 6;
 /// A file outside the generation, which a swap moves in.
 pub const F: Obj = 7;
+/// The area's freeing directory, whose entries are named by the identity of what was set aside.
+pub const FREEING: Obj = 8;
 
 pub const SLOT: Name = 0;
 /// A name some process plants at the top of the prune area.
@@ -165,6 +180,16 @@ pub enum Weakening {
     NoLaneSaveCheck,
     /// A prune saves its read without checking that the record still holds the capture the read started from.
     NoCommitCheck,
+    /// Freeing reads a set-aside file as unused whatever holds it: no lease.
+    FreeWithoutLease,
+    /// Freeing frees a set-aside file without comparing its bytes with the record.
+    FreeOnContentMismatch,
+    /// Freeing frees an entry no record names.
+    FreeWithNoRecord,
+    /// The walk records what it saved only after it set the files aside.
+    SetAsideBeforeRecordFlushed,
+    /// Freeing drops freed entries from the record before their unlinks are on disk.
+    RecordBeforeFreeingSync,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -218,6 +243,13 @@ pub enum Action {
     /// A process takes hold of the generation: a descriptor, a working directory.
     Acquire,
     LaneCapture,
+    /// A process the holder scan cannot see maps `a` writable, then writes through the mapping, which moves no stamp,
+    /// and later ends.
+    AcquireHidden,
+    HiddenWrite,
+    Release,
+    /// A person removes the freeing area's record by hand.
+    LoseRecord,
 }
 
 /// What a run ended with, as its report says.
@@ -249,7 +281,12 @@ pub enum Kept {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Seen {
     ResidueSwap,
+    /// A file written between the walk's check and its rename, which freeing then backs up.
     ResidueWrite,
+    /// Freeing unlinked a set-aside file, kept one whose lease was refused, and backed up one whose bytes moved.
+    AsideFreed,
+    AsideInUse,
+    AsideBackedUp,
     /// An empty directory swapped with the root after its check was removed in its place.
     ResidueRootSwap,
     IgnoredBackedUp,
@@ -303,7 +340,7 @@ impl From<Left> for LeftKind {
             Left::OtherMount => Self::OtherMount,
             Left::SwappedBeforeOpen => Self::SwappedBeforeOpen,
             Left::NotEmpty => Self::NotEmpty,
-            Left::Denied { .. } | Left::Busy | Left::DescriptorLimit => Self::Other,
+            Left::Denied { .. } | Left::Busy | Left::DescriptorLimit | Left::InUse => Self::Other,
         }
     }
 }
@@ -351,6 +388,23 @@ pub struct State {
     /// A prune saved bytes over newer ones a lane operation saved during its read.
     undone: bool,
     seen: BTreeSet<Seen>,
+    /// What the freeing area's record says of each entry, by its name there, written durably.
+    records: BTreeMap<Name, Aside<Bytes>>,
+    /// A process the scan cannot see holds `a` to write it, and whether one ever did.
+    hidden: bool,
+    hidden_used: bool,
+    /// A person removed the record by hand.
+    record_lost: bool,
+    /// Visible writes, which move a stamp: (file, bytes).
+    visible: BTreeSet<(Obj, Bytes)>,
+    /// Every (file, bytes) a file ever held, with the versions saved before the model starts.
+    versions: BTreeSet<(Obj, Bytes)>,
+    /// The values written through the mapping the scan cannot see.
+    hidden_writes: BTreeSet<u8>,
+    /// Files written between the walk's check and their rename.
+    in_gap: BTreeSet<Obj>,
+    /// A write a stamp showed, made after the capture, reached only a backup of the freeing area, not the change.
+    detoured: bool,
 }
 
 const RUNS: u8 = 3;
@@ -389,6 +443,7 @@ impl PruneModel {
             (D, Kind::Dir { mount: false }),
             (C, file(UNSAVED)),
             (F, file(FOREIGN)),
+            (FREEING, Kind::Dir { mount: false }),
         ] {
             assert_eq!(fs.make(kind), expected);
         }
@@ -410,10 +465,11 @@ impl PruneModel {
             }
             Scenario::Cut | Scenario::Unreadable => {}
         }
-        for dir in [SLOTS, PRUNE, OUT, ROOT, D] {
+        for dir in [SLOTS, PRUNE, OUT, ROOT, D, FREEING] {
             fs.fsync(dir);
         }
         let (events_left, ticks_left, cuts_left, kills_left) = self.bounds();
+        let versions = [(A, SAVED), (C, SAVED)].into_iter().chain(fs.files()).collect();
         State {
             fs,
             clock: 1,
@@ -442,6 +498,15 @@ impl PruneModel {
             false_deletion: false,
             undone: false,
             seen: BTreeSet::new(),
+            records: BTreeMap::new(),
+            hidden: false,
+            hidden_used: false,
+            record_lost: false,
+            visible: BTreeSet::new(),
+            versions,
+            hidden_writes: BTreeSet::new(),
+            in_gap: BTreeSet::new(),
+            detoured: false,
         }
     }
 
@@ -456,6 +521,12 @@ impl PruneModel {
                 actions.extend([Action::Write(NAME_A), Action::Write(NAME_C), Action::Write(NAME_I), Action::Acquire]);
                 if s.record.is_some() && s.lane.is_none() {
                     actions.push(Action::LaneCapture);
+                }
+                if s.hidden {
+                    actions.push(Action::HiddenWrite);
+                }
+                if !s.records.is_empty() {
+                    actions.push(Action::LoseRecord);
                 }
             }
             Scenario::Cut => actions.extend([Action::Write(NAME_A), Action::Plant, Action::Swap(Spot::A)]),
@@ -479,10 +550,23 @@ impl Model for PruneModel {
     }
 
     fn actions(&self, s: &State, actions: &mut Vec<Action>) {
+        // A run with no generation left only frees what earlier runs set aside, which the replay's engine, standing at
+        // a generation's first step, has no counterpart for.
+        let set_aside = self.replay.is_none() && waiting(s);
         match s.run {
             Some(_) => actions.push(Action::Step),
-            None if s.record.is_some() && s.runs < RUNS => actions.push(Action::Attempt),
+            None if (s.record.is_some() || set_aside) && s.runs < RUNS => actions.push(Action::Attempt),
             None => {}
+        }
+        // Holding and ending are not counted as events: a holder that never writes is just a holder.
+        if self.scenario == Scenario::Writes && self.replay.is_none() {
+            // It opens `a` by its path in the generation: nothing reaches a file once it is set aside.
+            if !s.hidden_used && s.fs.at(ROOT, NAME_A) == Some(A) {
+                actions.push(Action::AcquireHidden);
+            }
+            if s.hidden {
+                actions.push(Action::Release);
+            }
         }
         if s.lane.is_some() {
             actions.push(Action::LaneStep);
@@ -528,10 +612,15 @@ impl Model for PruneModel {
                 }
                 run::strand(&mut s, true);
             }
+            // As time passes the kernel writes dirty directories back. Only the freeing area's writeback is one a
+            // property depends on: an entry on disk whose unlink is not.
             Action::Tick => {
                 s.ticks_left -= 1;
                 s.clock += 1;
+                s.fs.fsync(FREEING);
             }
+            Action::AcquireHidden => (s.hidden, s.hidden_used) = (true, true),
+            Action::Release => s.hidden = false,
             event => {
                 s.events_left -= 1;
                 if !world::act(&mut s, event, self) {
@@ -559,6 +648,15 @@ impl Model for PruneModel {
                 s.stranded.keys().all(|&obj| s.fs.name_of(PRUNE, obj).is_some() || s.fs.at(SLOTS, SLOT) == Some(obj))
             }),
             Property::always("settles", |m: &Self, s: &State| m.settles(s)),
+            Property::always("set aside with a record", |_, s: &State| {
+                s.record_lost || s.fs.list(FREEING).iter().all(|name| s.records.contains_key(name))
+            }),
+            Property::always("late writes reach the change", |_, s: &State| !s.detoured),
+            Property::always("the change holds only versions a file really held", |_, s: &State| {
+                let hidden =
+                    |(first, second): Bytes| s.hidden_writes.contains(&first) || s.hidden_writes.contains(&second);
+                s.stored.iter().all(|(obj, bytes)| s.versions.contains(&(*obj, *bytes)) || hidden(*bytes))
+            }),
         ];
         if self.scenario != Scenario::Unreadable {
             properties.push(Property::sometimes("freed", |_, s: &State| s.last == Some(Outcome::Freed)));
@@ -607,6 +705,9 @@ impl PruneModel {
             }
             Scenario::Writes => vec![
                 witness!("write in the gap", Seen::ResidueWrite),
+                witness!("set aside freed", Seen::AsideFreed),
+                witness!("set aside kept in use", Seen::AsideInUse),
+                witness!("set aside backed up", Seen::AsideBackedUp),
                 witness!("ignored backed up", Seen::IgnoredBackedUp),
                 witness!("carried backed up", Seen::CarriedBackedUp),
                 witness!("cache removed", Seen::CacheRemoved),
@@ -637,6 +738,7 @@ fn replayable(s: &State, event: Action, meet: Meet, backend: Backend) -> bool {
             Action::LaneCapture => !copy_locked,
             Action::Swap(Spot::Slot) => s.fs.at(SLOTS, SLOT) == Some(ROOT),
             Action::Swap(_) | Action::Mount | Action::HardLink => false,
+            Action::HiddenWrite | Action::LoseRecord => false,
             _ => true,
         },
         Meet::Read(name) => event == Action::Write(name),
@@ -648,6 +750,12 @@ fn replayable(s: &State, event: Action, meet: Meet, backend: Backend) -> bool {
         Meet::RmdirRoot => on_disk && event == Action::Swap(Spot::Root),
         Meet::Moved | Meet::Inside => false,
     }
+}
+
+/// Whether the freeing area holds an entry a run may still free or back up: one backed up for want of a record waits
+/// for a person.
+fn waiting(s: &State) -> bool {
+    s.fs.list(FREEING).iter().any(|name| s.records.get(name) != Some(&Aside::BackedUp))
 }
 
 /// The capture set's entry for a file as `admit` judged it, with the bytes the read saw.

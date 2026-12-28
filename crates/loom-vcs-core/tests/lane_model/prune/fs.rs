@@ -53,6 +53,14 @@ impl Fs {
         self.nodes[usize::from(obj)].kind
     }
 
+    /// Every file and the bytes it holds.
+    pub fn files(&self) -> impl Iterator<Item = (Obj, Bytes)> + '_ {
+        self.nodes.iter().enumerate().filter_map(|(i, node)| match node.kind {
+            Kind::File { bytes, .. } => Some((Obj::try_from(i).expect("few objects"), bytes)),
+            Kind::Dir { .. } => None,
+        })
+    }
+
     pub fn kind_mut(&mut self, obj: Obj) -> &mut Kind {
         &mut self.nodes[usize::from(obj)].kind
     }

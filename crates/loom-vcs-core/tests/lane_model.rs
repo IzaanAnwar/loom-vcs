@@ -286,12 +286,12 @@ fn a_prune_saves_before_it_removes_and_resumes_from_any_cut() {
 
 #[test]
 fn each_prune_guard_removed_gives_a_counterexample() {
-    use PruneScenario::{Names, Writes};
+    use PruneScenario::{Cut, Names, Writes};
     let cases = [
-        (PruneWeakening::IdentityFromStat, Names, "nothing lost"),
-        (PruneWeakening::NoReadCheck, Writes, "nothing lost"),
-        (PruneWeakening::NoRacyRule, Writes, "nothing lost"),
-        (PruneWeakening::NoCtimeCheck, Writes, "nothing lost"),
+        (PruneWeakening::IdentityFromStat, Names, "the change holds only versions a file really held"),
+        (PruneWeakening::NoReadCheck, Writes, "the change holds only versions a file really held"),
+        (PruneWeakening::NoRacyRule, Writes, "late writes reach the change"),
+        (PruneWeakening::NoCtimeCheck, Writes, "late writes reach the change"),
         (PruneWeakening::NoCaptureSet, Names, "nothing lost"),
         (PruneWeakening::NoContainment, Names, "contained"),
         (PruneWeakening::NoMoveCheck, Names, "foreign put back"),
@@ -303,6 +303,11 @@ fn each_prune_guard_removed_gives_a_counterexample() {
         (PruneWeakening::LaneCaptureIgnoresState, Writes, "no false deletion"),
         (PruneWeakening::NoLaneSaveCheck, Writes, "no false deletion"),
         (PruneWeakening::NoCommitCheck, Writes, "no capture undone"),
+        (PruneWeakening::FreeWithoutLease, Writes, "nothing lost"),
+        (PruneWeakening::FreeOnContentMismatch, Writes, "nothing lost"),
+        (PruneWeakening::FreeWithNoRecord, Writes, "nothing lost"),
+        (PruneWeakening::SetAsideBeforeRecordFlushed, Names, "set aside with a record"),
+        (PruneWeakening::RecordBeforeFreeingSync, Cut, "set aside with a record"),
     ];
     for (weakening, scenario, property) in cases {
         let checker = prune_until(scenario, weakening, property);
@@ -423,8 +428,8 @@ fn the_engine_parts_from_a_prune_counterexample_where_the_guard_acts() {
     use PruneScenario::{Names, Writes};
     the_engine_parts::<InMemory>(&[
         (PruneWeakening::NoCommitCheck, Writes, "no capture undone", PruneStep::Commit, "step"),
-        (PruneWeakening::NoReadCheck, Writes, "nothing lost", PruneStep::Commit, "backups"),
-        (PruneWeakening::NoCtimeCheck, Writes, "nothing lost", PruneStep::Remove, "step"),
+        (PruneWeakening::NoReadCheck, Writes, "late writes reach the change", PruneStep::Commit, "backups"),
+        (PruneWeakening::NoCtimeCheck, Writes, "late writes reach the change", PruneStep::Remove, "step"),
         (PruneWeakening::NoCaptureSet, Names, "nothing lost", PruneStep::Remove, "step"),
         (PruneWeakening::NoMoveCheck, Names, "foreign put back", PruneStep::Move, "step"),
         (PruneWeakening::NoMoveBack, Names, "foreign put back", PruneStep::Move, "foreign"),
@@ -442,8 +447,8 @@ fn the_engine_parts_from_a_prune_counterexample_where_the_guard_acts() {
 fn the_engine_on_real_directories_parts_from_a_prune_counterexample_where_the_guard_acts() {
     use PruneScenario::{Names, Writes};
     the_engine_parts::<prune::replay::OnDisk>(&[
-        (PruneWeakening::NoRacyRule, Writes, "nothing lost", PruneStep::Commit, "backups"),
-        (PruneWeakening::NoCtimeCheck, Writes, "nothing lost", PruneStep::Remove, "step"),
+        (PruneWeakening::NoRacyRule, Writes, "late writes reach the change", PruneStep::Commit, "backups"),
+        (PruneWeakening::NoCtimeCheck, Writes, "late writes reach the change", PruneStep::Remove, "step"),
         (PruneWeakening::NoCaptureSet, Names, "nothing lost", PruneStep::Remove, "step"),
         (PruneWeakening::ClearsPruneArea, Names, "stranded kept", PruneStep::Look, "foreign"),
     ]);

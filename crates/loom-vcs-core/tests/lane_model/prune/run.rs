@@ -3,14 +3,14 @@
 use std::collections::BTreeSet;
 
 use loom_vcs_core::lanes::decide::prune::{
-    self, Capture, Captured, Held, Left, Location, Met, Next, Read, Stat, State as Recorded,
+    self, Aside, AsideFound, Capture, Captured, Free, Held, Left, Location, Met, Next, Read, Stat, State as Recorded,
 };
 use loom_vcs_core::lanes::engine::PruneStep;
 
 use super::fs::{Bytes, Kind, Name, Obj};
 use super::{
-    CaptureSet, Class, FRESH, Kept, LeftKind, Outcome, PRUNE, PruneModel, ROOT, SLOT, SLOTS, Saved, Seen, State,
-    Weakening, class,
+    A, CaptureSet, Class, FREEING, FRESH, Kept, LeftKind, Outcome, PRUNE, PruneModel, ROOT, SLOT, SLOTS, Saved, Seen,
+    State, Weakening, class,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -32,6 +32,8 @@ pub struct Run {
     left: Option<bool>,
     /// What the walk left, by name (`None` for the root) and why, for the report.
     left_by: BTreeSet<(Option<Name>, LeftKind)>,
+    /// The freeing area's entries this run has still to look at.
+    freeing: Vec<Name>,
 }
 
 /// A directory the walk is in: the names its full listing read that are still to be handled, and where it is named.
@@ -44,6 +46,12 @@ struct Frame {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Step {
+    FreeList,
+    FreeNext,
+    Lease { name: Name },
+    ReadAside { name: Name, obj: Obj, unused: bool },
+    FreeAside { name: Name, obj: Obj },
+    RewriteRecord,
     Locate,
     Move,
     CheckMove { name: Name },
@@ -59,7 +67,9 @@ enum Step {
     StatAfter { name: Name, before: Stat<Obj>, fd: Obj, opened: Stat<Obj>, started: u8, bytes: Bytes },
     CommitRemoving,
     DeleteNext,
+    RecordAside,
     DeleteOpenDir { dir: Obj, name: Name, seen: Obj },
+    SetAside { dir: Obj, name: Name, seen: Obj, ctime: u8 },
     Unlink { dir: Obj, name: Name, seen: Obj, ctime: u8 },
     Rmdir { dir: Obj, name: Name },
     CommitRootRemoving,
@@ -93,7 +103,14 @@ impl Run {
     /// The engine's step this step is part of.
     pub fn engine_step(&self) -> PruneStep {
         match self.step {
-            Step::Locate => PruneStep::Look,
+            // The engine frees what earlier runs set aside as it starts, before the generation's first step.
+            Step::FreeList
+            | Step::FreeNext
+            | Step::Lease { .. }
+            | Step::ReadAside { .. }
+            | Step::FreeAside { .. }
+            | Step::RewriteRecord
+            | Step::Locate => PruneStep::Look,
             Step::Move | Step::CheckMove { .. } | Step::MoveBack { .. } => PruneStep::Move,
             Step::FenceSlots | Step::FencePrune | Step::FenceBeforeClear { slots: true, .. } => PruneStep::Fence,
             Step::List { delete: false }
@@ -105,8 +122,10 @@ impl Run {
             | Step::StatAfter { .. } => PruneStep::Capture,
             Step::CommitRemoving => PruneStep::Commit,
             Step::List { delete: true }
+            | Step::RecordAside
             | Step::DeleteNext
             | Step::DeleteOpenDir { .. }
+            | Step::SetAside { .. }
             | Step::Unlink { .. }
             | Step::Rmdir { .. } => PruneStep::Remove,
             Step::CommitRootRemoving | Step::CheckRoot | Step::RemoveRoot { .. } => PruneStep::RemoveRoot,
@@ -131,7 +150,7 @@ impl Run {
             Step::StatAfter { name, .. } => Meet::Read(name),
             Step::CheckRoot => Meet::FindRoot,
             Step::CheckMove { .. } => Meet::Moved,
-            Step::Unlink { name, .. } => Meet::Unlink(name),
+            Step::Unlink { name, .. } | Step::SetAside { name, .. } => Meet::Unlink(name),
             Step::RemoveRoot { .. } => Meet::RmdirRoot,
             _ => Meet::Inside,
         }
@@ -139,7 +158,7 @@ impl Run {
 
     pub fn start() -> Self {
         Self {
-            step: Step::Locate,
+            step: Step::FreeList,
             at: None,
             mode: Capture::Whole,
             since: 0,
@@ -149,6 +168,7 @@ impl Run {
             stack: vec![],
             left: None,
             left_by: BTreeSet::new(),
+            freeing: vec![],
         }
     }
 }
@@ -194,6 +214,43 @@ impl PruneModel {
     fn at(&self, s: &mut State, run: &mut Run) -> Option<Step> {
         let weak = self.weakening;
         match run.step {
+            Step::FreeList => {
+                run.freeing = s.fs.list(FREEING);
+                Some(Step::FreeNext)
+            }
+            Step::FreeNext => match run.freeing.pop() {
+                Some(name) => Some(Step::Lease { name }),
+                None => Some(Step::RewriteRecord),
+            },
+            // The record keeps only the entries still there, once their unlinks are on disk: an unlink a power cut
+            // undid would bring back an entry no record names.
+            Step::RewriteRecord => {
+                if weak != Weakening::RecordBeforeFreeingSync {
+                    s.fs.fsync(FREEING);
+                }
+                let listed = s.fs.list(FREEING);
+                s.records.retain(|name, _| listed.contains(name));
+                // A run with no generation left only frees.
+                if s.record.is_none() { None } else { Some(Step::Locate) }
+            }
+            Step::Lease { name } => {
+                let Some(obj) = s.fs.at(FREEING, name) else { return Some(Step::FreeNext) };
+                // The kernel refuses the lease while a process holds the file open or mapped.
+                let unused = weak == Weakening::FreeWithoutLease || !(s.hidden && obj == A);
+                Some(Step::ReadAside { name, obj, unused })
+            }
+            Step::ReadAside { name, obj, unused } => Some(self.read_aside(s, name, obj, unused)),
+            Step::FreeAside { name, obj } => {
+                if s.fs.at(FREEING, name) == Some(obj) {
+                    s.fs.unlink(FREEING, name);
+                    s.seen.insert(Seen::AsideFreed);
+                    // Freeing compares content, so a file swapped in with bytes some saved file held loses nothing.
+                    let held_to_write = s.hidden && obj == A;
+                    let unsaved = bytes(s, obj).is_some_and(|b| !s.stored.iter().any(|(_, saved)| *saved == b));
+                    s.lost |= held_to_write || unsaved;
+                }
+                Some(Step::FreeNext)
+            }
             Step::Locate => self.locate(s, run),
             Step::Move => {
                 let name = FRESH + s.runs;
@@ -245,7 +302,7 @@ impl PruneModel {
                     return moved_out(s);
                 }
                 run.stack = vec![Frame { dir: ROOT, names: s.fs.list(ROOT), parent: None }];
-                Some(if delete { Step::DeleteNext } else { Step::CaptureNext })
+                Some(if delete { Step::RecordAside } else { Step::CaptureNext })
             }
             Step::CaptureNext => Some(self.capture_next(s, run)),
             Step::CaptureOpenDir { dir, name, seen } => {
@@ -291,7 +348,17 @@ impl PruneModel {
                 commit_capture(s, run, weak);
                 Some(Step::List { delete: true })
             }
+            Step::RecordAside => {
+                if weak != Weakening::SetAsideBeforeRecordFlushed {
+                    record_aside(s, run);
+                }
+                Some(Step::DeleteNext)
+            }
             Step::DeleteNext => self.delete_next(s, run),
+            Step::SetAside { dir, name, seen, ctime } => {
+                set_aside(s, run, dir, name, seen, ctime);
+                Some(Step::DeleteNext)
+            }
             Step::DeleteOpenDir { dir, name, seen } => {
                 match s.fs.at(dir, name) {
                     Some(now) if now != seen => leave(s, run, name, Left::SwappedBeforeOpen),
@@ -485,6 +552,9 @@ impl PruneModel {
         let Some(frame) = run.stack.last_mut() else { unreachable!("the root frame ends the walk") };
         let Some(name) = frame.names.pop() else {
             let done = run.stack.pop().expect("a frame");
+            if done.parent.is_none() && self.weakening == Weakening::SetAsideBeforeRecordFlushed {
+                record_aside(s, run);
+            }
             return match done.parent {
                 Some((dir, name)) => Some(Step::Rmdir { dir, name }),
                 None if run.left.is_some() => end(s, Outcome::Partial { lasting: run.left == Some(true) }),
@@ -523,8 +593,88 @@ impl PruneModel {
                 Step::DeleteNext
             }
             Ok(()) if directory => Step::DeleteOpenDir { dir, name, seen: obj },
+            // A saved file is set aside for a later run to free; a cache's file, or one a guard removed lets through,
+            // is unlinked.
+            Ok(()) if held == Held::Saved && class(name) != Class::Cache => {
+                Step::SetAside { dir, name, seen: obj, ctime: u8::try_from(ctime).expect("a tick") }
+            }
             Ok(()) => Step::Unlink { dir, name, seen: obj, ctime: u8::try_from(ctime).expect("a tick") },
         })
+    }
+}
+
+impl PruneModel {
+    /// Judges a set-aside entry with the engine's rule, or with a guard removed, and backs up bytes that moved.
+    fn read_aside(&self, s: &mut State, name: Name, obj: Obj, unused: bool) -> Step {
+        let content = bytes(s, obj);
+        let recorded = s.records.get(&name).copied();
+        let verdict = match (self.weakening, recorded) {
+            (Weakening::FreeOnContentMismatch, Some(Aside::Saved(_))) if unused => Free::Free,
+            (Weakening::FreeWithNoRecord, None) => Free::Free,
+            _ => prune::may_free(&AsideFound { recorded, unused, content }),
+        };
+        match verdict {
+            Free::Free => return Step::FreeAside { name, obj },
+            Free::BackUp => {
+                if let Some(b) = content {
+                    s.stored.insert((obj, b));
+                    s.records.insert(name, if recorded.is_some() { Aside::Saved(b) } else { Aside::BackedUp });
+                    s.seen.insert(Seen::AsideBackedUp);
+                }
+            }
+            Free::Keep(Left::InUse) => {
+                s.seen.insert(Seen::AsideInUse);
+            }
+            Free::Keep(_) => {}
+        }
+        Step::FreeNext
+    }
+}
+
+/// Records, durably, the bytes the capture saved of each file it read, by the name its identity takes in the freeing
+/// area.
+fn record_aside(s: &mut State, run: &Run) {
+    for (obj, saved) in &run.capture {
+        // A name already taken keeps its own record: another file may have been swapped in at an earlier rename.
+        if let (Captured::Saved { .. }, Some(b)) = (saved.captured, saved.bytes)
+            && class(saved.name) != Class::Cache
+            && s.fs.at(FREEING, *obj).is_none()
+        {
+            s.records.insert(*obj, Aside::Saved(b));
+        }
+    }
+}
+
+/// Renames whatever holds the name now into the freeing area, under the identity the walk checked. A name already
+/// taken there by that same file leaves only this name to go.
+fn set_aside(s: &mut State, run: &mut Run, dir: Obj, name: Name, seen: Obj, ctime: u8) {
+    let Some(now) = s.fs.at(dir, name) else { return };
+    if matches!(s.fs.kind(now), Kind::Dir { .. }) {
+        leave(s, run, name, Left::Denied { errno: 1 });
+        return;
+    }
+    let Kind::File { ctime: now_ctime, .. } = s.fs.kind(now) else { unreachable!("checked") };
+    if now != seen {
+        s.seen.insert(Seen::ResidueSwap);
+    } else if now_ctime != ctime {
+        s.seen.insert(Seen::ResidueWrite);
+        s.in_gap.insert(now);
+    }
+    s.uncontained |= is_mount(s, dir);
+    // A write a stamp showed after the capture, outside this gap, should have kept the file for the next capture.
+    if let Kind::File { bytes: now_bytes, .. } = s.fs.kind(now)
+        && run.capture.get(&seen).and_then(|saved| saved.bytes) != Some(now_bytes)
+    {
+        let late = s.visible.contains(&(now, now_bytes)) && !s.stored.contains(&(now, now_bytes));
+        s.detoured |= late && now == seen && !s.in_gap.contains(&now);
+    }
+    if s.fs.rename_exclusive((dir, name), (FREEING, seen)) {
+        s.removed_by_loom.insert(name);
+    } else if s.fs.at(FREEING, seen) == Some(now) {
+        s.fs.unlink(dir, name);
+        s.removed_by_loom.insert(name);
+    } else {
+        leave(s, run, name, Left::NotEmpty);
     }
 }
 

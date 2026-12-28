@@ -3,8 +3,8 @@
 
 use super::fs::{Bytes, Kind, Name, Obj};
 use super::{
-    Action, Class, NAME_A, NAME_C, NAME_D, NAME_E, NAME_G, NAME_H, NAME_I, NAME_M, NAME_MF, NAME_P, NAME_X, OUT, PLANT,
-    PLANTED, PRUNE, PruneModel, ROOT, SLOT, SLOTS, Seen, Spot, State, WRITTEN, Weakening, class,
+    A, Action, Class, NAME_A, NAME_C, NAME_D, NAME_E, NAME_G, NAME_H, NAME_I, NAME_M, NAME_MF, NAME_P, NAME_X, OUT,
+    PLANT, PLANTED, PRUNE, PruneModel, ROOT, SLOT, SLOTS, Seen, Spot, State, WRITTEN, Weakening, class,
 };
 use loom_vcs_core::lanes::decide::prune::State as Recorded;
 
@@ -24,15 +24,18 @@ pub fn act(s: &mut State, event: Action, model: &PruneModel) -> bool {
         Action::Plant | Action::Mount if root_removed(s) => false,
         Action::Plant => {
             let plant = s.fs.make(Kind::File { bytes: (PLANT, PLANT), ctime: s.clock, readable: true });
+            s.versions.insert((plant, (PLANT, PLANT)));
             s.fs.link(ROOT, NAME_P, plant)
         }
         Action::PlantInPrune => {
             let plant = s.fs.make(Kind::File { bytes: (PLANT, PLANT), ctime: s.clock, readable: true });
+            s.versions.insert((plant, (PLANT, PLANT)));
             s.fs.link(PRUNE, PLANTED, plant)
         }
         Action::Mount => {
             let mount = s.fs.make(Kind::Dir { mount: true });
             let file = s.fs.make(Kind::File { bytes: (PLANT, PLANT), ctime: s.clock, readable: true });
+            s.versions.insert((file, (PLANT, PLANT)));
             s.fs.link(mount, NAME_MF, file);
             s.fs.fsync(mount);
             s.fs.link(ROOT, NAME_M, mount)
@@ -55,6 +58,23 @@ pub fn act(s: &mut State, event: Action, model: &PruneModel) -> bool {
             let Kind::File { bytes, ctime, .. } = s.fs.kind_mut(file) else { return false };
             (*bytes, *ctime) = ((value, value), clock);
             s.writes += 1;
+            s.visible.insert((file, (value, value)));
+            s.versions.insert((file, (value, value)));
+            true
+        }
+        // Through the mapping, wherever `a` is now, and with no stamp moved.
+        Action::HiddenWrite => {
+            let value = WRITTEN + s.writes;
+            let Kind::File { bytes, .. } = s.fs.kind_mut(A) else { return false };
+            *bytes = (value, value);
+            s.writes += 1;
+            s.versions.insert((A, (value, value)));
+            s.hidden_writes.insert(value);
+            true
+        }
+        Action::LoseRecord => {
+            s.records.clear();
+            s.record_lost = true;
             true
         }
         Action::LaneCapture if model.replay.is_some() => {
@@ -66,9 +86,14 @@ pub fn act(s: &mut State, event: Action, model: &PruneModel) -> bool {
             true
         }
         Action::LaneCapture => lane_begin(s, model.weakening),
-        Action::Attempt | Action::Step | Action::LaneStep | Action::Kill | Action::Cut { .. } | Action::Tick => {
-            unreachable!("not an event")
-        }
+        Action::Attempt
+        | Action::Step
+        | Action::LaneStep
+        | Action::Kill
+        | Action::Cut { .. }
+        | Action::Tick
+        | Action::AcquireHidden
+        | Action::Release => unreachable!("not an event"),
     }
 }
 
