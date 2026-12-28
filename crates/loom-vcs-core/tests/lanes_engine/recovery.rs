@@ -194,6 +194,29 @@ fn entries_planted_in_the_area_are_kept_backed_up_and_never_reused_as_a_slot() {
     assert_eq!(held.count(), report.found.len(), "each planted entry is backed up");
 }
 
+/// Another process plants an entry in the slot a create's rename just left: the create finishes and reports it. Nothing
+/// stores that obstruction, so the next update observes the copy again and publishes, and the entry stays in its slot.
+#[test]
+fn an_update_after_a_create_that_met_a_planted_slot_publishes() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let change = store.change.clone();
+    let copy = store.lanes().reserve("main", &change).unwrap();
+    let place = store.lane(copy).place;
+    run_to(&mut store.lanes().start(copy, Op::Create).unwrap(), Step::Check);
+    let slot = store.lane(copy).pending.expect("killed after the act").slot;
+    store.outside.plant_slot(&place, slot, &[("theirs.txt", b"theirs")]).unwrap();
+    let report = store.lanes().start(copy, Op::Create).unwrap().finish().unwrap();
+    assert_eq!(report.obstruction, Some(Obstruction::ForeignInSlot), "{report:?}");
+
+    store.move_change(&[("a.txt", "2")]);
+    let report = store.lanes().update(copy).unwrap();
+    assert!(report.published && report.obstruction.is_none(), "{report:?}");
+    assert_eq!(store.read(copy, "a.txt").as_deref(), Some("2"));
+    let theirs = store.outside.area_view(&place).unwrap().slots[&slot].clone();
+    assert_eq!(store.read_generation(&theirs, "theirs.txt").as_deref(), Some("theirs"), "kept in its slot");
+    store.assert_no_leak(copy);
+}
+
 /// Another process takes the fresh slot an archive recorded, before the archive's rename: the copy stays at its
 /// name, and the entry is kept, backed up once and reported by every run until a person clears the slot.
 #[test]
