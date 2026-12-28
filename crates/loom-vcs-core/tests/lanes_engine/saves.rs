@@ -260,6 +260,7 @@ fn a_save_after_its_journal_is_lost_walks_the_copy<H: TestHistory>() {
         let mut store = Store::<H>::with(&[("a.txt", "1"), ("b.txt", "1")]);
         let files = with_journal_files(&mut store);
         let copy = store.create("main");
+        saved(&mut store, copy, &Dirty::nothing());
         store.write(copy, "a.txt", "2");
         store.write(copy, "b.txt", "2");
         loss.apply(&journal_dir(files.path()));
@@ -280,6 +281,7 @@ fn a_save_behind_a_held_copy_lock_leaves_its_hint_for_the_next_save<H: TestHisto
         let mut store = Store::<H>::with(&[("a.txt", "1")]);
         let files = with_journal_files(&mut store);
         let copy = store.create("main");
+        saved(&mut store, copy, &Dirty::nothing());
         store.write(copy, "a.txt", "2");
         let busy = store.lanes().start(copy, Op::Update).unwrap().pause();
         if area_lost {
