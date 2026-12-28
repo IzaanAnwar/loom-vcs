@@ -1,4 +1,4 @@
-//! Saves: what a hook's save reads, what it publishes, and what its journal keeps (tests 14, 21 to 24).
+//! Saves: what a hook's save reads, what it publishes, and what its journal keeps.
 
 use std::time::{Duration, Instant};
 

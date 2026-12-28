@@ -29,7 +29,7 @@ pub(super) enum Stored {
     /// The change is gone or immutable, so the capture is kept whole in a backup.
     BackedUp,
     /// The change is divergent: the capture is kept whole in a backup, and its base stays at the last tree that was
-    /// not divergent, so the edits are carried once a person picks a commit (3.2). Until then the generation is kept.
+    /// not divergent, so the edits are carried once a person picks a commit. Until then the generation is kept.
     Frozen,
 }
 
