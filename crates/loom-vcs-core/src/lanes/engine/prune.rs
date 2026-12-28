@@ -7,10 +7,10 @@
 //! the guards, the move and the commits. The prune lock is held for the whole run, so lane operations on the copy go
 //! on during the long reads and removals.
 //!
-//! The prune model (`tests/lane_model/prune`) proves the protocol one system call at a time, and the paths of its
-//! replay mode run again through this engine over the memory backend. Paths that need a power cut, a swapped identity,
-//! a mount, a second name or a racy timestamp are not replayed, since the memory backend cannot make them: the model
-//! proves those, and the directory backend's tests meet them on a real file system.
+//! The prune model (`tests/lane_model/prune`) is its own copy of these steps. It checks the shared decisions one
+//! system call at a time, and the paths of its replay mode run again on this engine over the memory backend. Paths the
+//! memory backend cannot make (power cuts, swapped identities, mounts, second names, racy timestamps) are covered only
+//! by that model, until a backend for real directories brings tests of its own.
 
 use super::area::{self, Found};
 use super::transact::{self, Saved};
