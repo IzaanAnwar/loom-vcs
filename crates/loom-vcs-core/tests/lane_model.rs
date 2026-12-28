@@ -388,16 +388,18 @@ crate::on_both_histories!(
     the_engine_parts_from_a_prune_counterexample_where_the_guard_acts,
 );
 
-/// Writes, appends whole, torn and past the lock, losses, a power cut and a killed save, in every order.
+/// Writes, appends whole, torn and past the lock, a loss, a power cut, two saves that may overlap and a killed save,
+/// in every order.
 const JOURNAL: JournalModel = JournalModel {
     weakening: JournalWeakening::None,
     left: Left { writes: 3, tears: 1, marks: 1, losses: 1, cuts: 1, kills: 1, saves: 2 },
 };
-const JOURNAL_EXAMPLES: [&str; 4] = [
+const JOURNAL_EXAMPLES: [&str; 5] = [
     "an append between a save's read and its clear",
     "a tear after a save's read",
     "a loss during a save",
     "a mark after a save's read",
+    "a save reads while another is left to clear",
 ];
 
 /// The path the checker finds first to `property` in the journal model, on one thread so it is the same every run.

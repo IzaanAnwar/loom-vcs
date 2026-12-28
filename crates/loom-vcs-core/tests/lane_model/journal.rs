@@ -2,8 +2,9 @@
 //!
 //! Two files of one copy are written, each write followed by its hook's append: a whole entry, an entry torn by a
 //! crash part way, or, when the lock stays busy past the hook's budget, a mark. A save reads the journal under its
-//! lock, captures the files it names (every file when it reads `Unknown`), publishes, and clears what it read. Any
-//! save may be killed between its steps; the journal file may be lost, and a power cut starts a new boot.
+//! lock, captures the files it names (every file when it reads `Unknown`), publishes, and clears what it read. Two
+//! saves run at once as the copy's lock lets them: one reads only once the other has published and is left to
+//! clear. Any save may be killed between its steps; the journal file may be lost, and a power cut starts a new boot.
 //!
 //! Property `nothing hooked is lost`: whenever no save is running, a save that ran now, reading only the journal,
 //! would leave every file in the history at least at the version its hook appended. Each weakening removes one
@@ -107,6 +108,9 @@ pub struct Save {
     captured: [Option<u8>; FILES],
 }
 
+/// How many saves may run at once.
+const AT_ONCE: usize = 2;
+
 /// How many of each thing the outside world may still do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Left {
@@ -134,7 +138,8 @@ pub struct World {
     marked: u8,
     /// The file written whose hook has not appended yet.
     hook: Option<usize>,
-    save: Option<Save>,
+    /// The saves running, in the order they read the journal.
+    saves: Vec<Save>,
     left: Left,
 }
 
@@ -146,9 +151,9 @@ pub enum Action {
     MarkAppend,
     Loss,
     PowerCut,
-    Kill,
+    Kill(usize),
     StartSave,
-    SaveStep,
+    SaveStep(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -200,10 +205,7 @@ impl World {
         let parsed = self.parse();
         let number = parsed.next;
         if !parsed.trusted() {
-            let id = match parsed.id {
-                Some(id) => id,
-                None => self.fresh_id(),
-            };
+            let id = parsed.id.unwrap_or_else(|| self.fresh_id());
             let mut entries = parsed.entries;
             entries.push((number, Entry::Unknown));
             entries.push((number + 1, Entry::File(file)));
@@ -228,10 +230,7 @@ impl World {
         if kept.len() == count && parsed.this_boot && !parsed.torn {
             return;
         }
-        let id = match parsed.id {
-            Some(id) => id,
-            None => self.fresh_id(),
-        };
+        let id = parsed.id.unwrap_or_else(|| self.fresh_id());
         if parsed.torn && weak != Weakening::ClearDropsTear {
             kept.push((parsed.next, Entry::Unknown));
             self.write_whole(id, parsed.next + 1, kept);
@@ -275,7 +274,7 @@ impl Model for JournalModel {
             made: 1,
             marked: 0,
             hook: None,
-            save: None,
+            saves: vec![],
             left: self.left,
         }]
     }
@@ -301,15 +300,16 @@ impl Model for JournalModel {
         if left.cuts > 0 {
             actions.push(Action::PowerCut);
         }
-        match w.save {
-            Some(_) => {
-                actions.push(Action::SaveStep);
-                if left.kills > 0 {
-                    actions.push(Action::Kill);
-                }
+        for running in 0..w.saves.len() {
+            actions.push(Action::SaveStep(running));
+            if left.kills > 0 {
+                actions.push(Action::Kill(running));
             }
-            None if left.saves > 0 => actions.push(Action::StartSave),
-            None => {}
+        }
+        // The copy's lock is held from a save's read through its publish.
+        let locked = w.saves.iter().any(|save| save.at != SaveAt::Clear);
+        if left.saves > 0 && w.saves.len() < AT_ONCE && !locked {
+            actions.push(Action::StartSave);
         }
     }
 
@@ -345,34 +345,34 @@ impl Model for JournalModel {
                 w.left.cuts -= 1;
                 w.boot += 1;
                 w.hook = None;
-                w.save = None;
+                w.saves.clear();
             }
-            Action::Kill => {
+            Action::Kill(running) => {
                 w.left.kills -= 1;
-                w.save = None;
+                w.saves.remove(running);
             }
             Action::StartSave => {
                 w.left.saves -= 1;
                 let parsed = w.parse();
                 let through = Through { id: parsed.id, below: parsed.next, marks: w.marks.clone() };
-                w.save = Some(Save { at: SaveAt::Capture, reads: w.read(), through, captured: [None; FILES] });
+                w.saves.push(Save { at: SaveAt::Capture, reads: w.read(), through, captured: [None; FILES] });
             }
-            Action::SaveStep => {
-                let mut save = w.save.take()?;
+            Action::SaveStep(running) => {
+                let mut save = w.saves.remove(running);
                 match save.at {
                     SaveAt::Capture => {
                         for (file, captured) in save.captured.iter_mut().enumerate() {
                             *captured = save.reads.covers(file).then_some(w.disk[file]);
                         }
                         save.at = SaveAt::Publish;
-                        w.save = Some(save);
+                        w.saves.insert(running, save);
                     }
                     SaveAt::Publish => {
                         for (version, captured) in w.history.iter_mut().zip(save.captured) {
                             *version = (*version).max(captured.unwrap_or(0));
                         }
                         save.at = SaveAt::Clear;
-                        w.save = Some(save);
+                        w.saves.insert(running, save);
                     }
                     SaveAt::Clear => w.clear(&save.through, weak),
                 }
@@ -384,22 +384,23 @@ impl Model for JournalModel {
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
             Property::always("nothing hooked is lost", |_, w: &World| {
-                w.save.is_some() || w.saved_now().iter().zip(w.hooked).all(|(saved, hooked)| *saved >= hooked)
+                !w.saves.is_empty() || w.saved_now().iter().zip(w.hooked).all(|(saved, hooked)| *saved >= hooked)
             }),
             Property::sometimes("an append between a save's read and its clear", |_, w: &World| {
-                w.save.as_ref().is_some_and(|save| {
+                w.saves.iter().any(|save| {
                     save.at != SaveAt::Capture
                         && w.file.header.map(|header| header.id) == save.through.id
                         && w.file.entries.iter().any(|(number, _)| *number >= save.through.below)
                 })
             }),
-            Property::sometimes("a tear after a save's read", |_, w: &World| w.save.is_some() && w.file.torn),
+            Property::sometimes("a tear after a save's read", |_, w: &World| !w.saves.is_empty() && w.file.torn),
             Property::sometimes("a loss during a save", |_, w: &World| {
-                w.save.as_ref().is_some_and(|save| w.file.header.map(|header| header.id) != save.through.id)
+                w.saves.iter().any(|save| w.file.header.map(|header| header.id) != save.through.id)
             }),
             Property::sometimes("a mark after a save's read", |_, w: &World| {
-                w.save.as_ref().is_some_and(|save| w.marks.iter().any(|mark| !save.through.marks.contains(mark)))
+                w.saves.iter().any(|save| w.marks.iter().any(|mark| !save.through.marks.contains(mark)))
             }),
+            Property::sometimes("a save reads while another is left to clear", |_, w: &World| w.saves.len() == AT_ONCE),
         ]
     }
 }
@@ -430,7 +431,8 @@ pub fn replay(path: &[(World, Option<Action>)]) -> Result<(), String> {
     let journal_at = |boot: u8| FileJournal::in_boot(dir.path(), format!("boot{boot}").as_bytes());
     journal_at(0).made().unwrap();
     let journal_file = dir.path().join("journal");
-    let mut through: Option<RealThrough> = None;
+    // Where each running save's read ended, in the model's order.
+    let mut throughs: Vec<RealThrough> = vec![];
     for (step, pair) in path.windows(2).enumerate() {
         let [(before, Some(action)), (after, _)] = pair else { unreachable!("each state but the last has its action") };
         let mut journal = journal_at(before.boot);
@@ -452,11 +454,14 @@ pub fn replay(path: &[(World, Option<Action>)]) -> Result<(), String> {
             Action::Loss => {
                 let _ = std::fs::remove_file(&journal_file);
             }
-            Action::PowerCut | Action::Kill => through = None,
-            Action::StartSave => through = Some(journal.open().unwrap().through),
-            Action::SaveStep => {
-                if before.save.as_ref().is_some_and(|save| save.at == SaveAt::Clear) {
-                    journal.clear_through(&through.take().expect("a save read")).unwrap();
+            Action::PowerCut => throughs.clear(),
+            Action::Kill(running) => {
+                throughs.remove(running);
+            }
+            Action::StartSave => throughs.push(journal.open().unwrap().through),
+            Action::SaveStep(running) => {
+                if before.saves[running].at == SaveAt::Clear {
+                    journal.clear_through(&throughs.remove(running)).unwrap();
                 }
             }
         }
