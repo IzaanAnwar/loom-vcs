@@ -41,10 +41,9 @@ pub enum Next {
     Move(Capture),
     Capture(Capture),
     RemoveRoot,
-    /// The root is gone: fence the prune area, then clear the record.
-    Clear,
     /// It is nowhere loom keeps generations: report it, forget its build, then clear the record. If it comes back, the
-    /// area sweep finds a foreign entry and backs it up.
+    /// area sweep finds a foreign entry and backs it up. A root gone while its removal is recorded was removed by a run
+    /// or moved out by another process, and nothing tells which, so it is never reported freed.
     Missing,
 }
 
@@ -55,7 +54,6 @@ pub fn next(state: State, at: Location) -> Next {
         (_, Location::Slot) => Next::Move(capture),
         (State::RootRemoving, Location::Prune { empty: true }) => Next::RemoveRoot,
         (_, Location::Prune { .. }) => Next::Capture(capture),
-        (State::RootRemoving, Location::Nowhere) => Next::Clear,
         (_, Location::Nowhere) => Next::Missing,
     }
 }
@@ -206,11 +204,11 @@ mod tests {
         }
     }
 
-    /// Only a walk that finished goes on to the root, or clears the record of a root that is gone.
+    /// Only a walk that finished goes on to the root.
     #[test]
-    fn only_a_finished_walk_removes_the_root_or_clears_the_record() {
+    fn only_a_finished_walk_removes_the_root() {
         for (state, at) in STATES.into_iter().flat_map(|s| LOCATIONS.map(|at| (s, at))) {
-            if matches!(next(state, at), Next::RemoveRoot | Next::Clear) {
+            if next(state, at) == Next::RemoveRoot {
                 assert_eq!(state, State::RootRemoving, "{at:?}");
             }
         }
@@ -225,10 +223,9 @@ mod tests {
         for state in [State::Retired, State::Removing] {
             assert!(matches!(next(state, Location::Prune { empty: true }), Next::Capture(_)), "{state:?}");
         }
-        // The root is gone after the walk finished: its removal happened before a stop, so the record is cleared.
-        assert_eq!(next(State::RootRemoving, Location::Nowhere), Next::Clear);
-        // Gone before the walk finished: another process moved it, and the run reports it missing.
-        for state in [State::Retired, State::Removing] {
+        // Gone, whether a run removed the root or another process moved it out: nothing tells which, so it is reported
+        // missing, never freed.
+        for state in STATES {
             assert_eq!(next(state, Location::Nowhere), Next::Missing, "{state:?}");
         }
     }

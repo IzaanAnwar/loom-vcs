@@ -66,7 +66,8 @@ pub enum Disposition {
         left: Vec<(String, Left)>,
     },
     Kept(Kept),
-    /// It was nowhere loom keeps generations. The record is removed; if it comes back, the area sweep backs it up.
+    /// It was nowhere loom keeps generations. The record is removed; if it comes back, the area sweep backs it up. With
+    /// `RootRemoving`, a run removed its root or another process moved it out.
     Missing {
         state: PruneState,
     },
@@ -85,10 +86,15 @@ pub enum Kept {
     },
     /// It left its slot between the look and the move: the next run looks for it again.
     Moved,
+    /// Another process moved it out of the prune area during the run, so nothing more is removed from it: what the
+    /// run saved stays saved, and the next run looks for it again.
+    MovedOut,
     RenameUnsupported,
     RenameDenied {
         errno: i32,
     },
+    /// The prune area is not the one loom made, so nothing is moved into it.
+    PruneAreaUnsafe,
     /// The change is divergent: its capture is in a backup, and the generation stays until a person picks a commit.
     ChangeDivergent,
     /// A lane operation captured it during this run's read: nothing was saved or removed, and the next run reads it
@@ -315,6 +321,16 @@ impl<'a> Pruning<'a> {
             }
             Stage::Commit(capture) => self.commit(flight, capture)?,
             Stage::Remove(committed) => {
+                if !self.backend.root_in_place(&self.state.place, &flight.retired.generation)? {
+                    return Ok(Done::Finished(Disposition::Kept(Kept::MovedOut)));
+                }
+                // Writes through a dirty shared mapping or an `O_NOCMTIME` descriptor leave ctime as it was, so the
+                // walk's ctime check cannot see them: a process that started using the generation since Look must
+                // keep it.
+                flight.report.holders = self.backend.holders(&flight.retired.generation)?;
+                if !flight.report.holders.seen.is_empty() && !self.state.options.held {
+                    return Ok(Done::Finished(Disposition::Kept(Kept::HeldBy)));
+                }
                 let trees = self.history.trees();
                 let left = self.backend.remove_captured(trees, &flight.retired.generation, &committed)?;
                 if left.is_empty() {
@@ -365,7 +381,6 @@ impl<'a> Pruning<'a> {
             Next::Move(mode) => Stage::Move(mode),
             Next::Capture(mode) => Stage::Fence(AfterFence::Capture(mode)),
             Next::RemoveRoot => Stage::RemoveRoot,
-            Next::Clear => Stage::Fence(AfterFence::Clear(Disposition::Freed)),
             Next::Missing => Stage::Fence(AfterFence::Clear(Disposition::Missing { state: flight.retired.prune })),
         }))
     }
@@ -391,6 +406,7 @@ impl<'a> Pruning<'a> {
             Moved::Gone => Done::Finished(Disposition::Kept(Kept::Moved)),
             Moved::Unsupported => Done::Finished(Disposition::Kept(Kept::RenameUnsupported)),
             Moved::Denied { errno } => Done::Finished(Disposition::Kept(Kept::RenameDenied { errno })),
+            Moved::PruneAreaUnsafe => Done::Finished(Disposition::Kept(Kept::PruneAreaUnsafe)),
         })
     }
 
@@ -441,10 +457,13 @@ impl<'a> Pruning<'a> {
             transact::save(self.history, |c| c.lanes.put_retired(c.nodes, copy, &root_removing))?;
             flight.retired = root_removing;
         }
-        if self.backend.remove_root(&self.state.place, &flight.retired.generation)? == RootRemoval::NotEmpty {
-            return Ok(Done::Finished(Disposition::Partial { left: vec![(String::new(), Left::NotEmpty)] }));
-        }
-        Ok(Done::Next(Stage::Clear(Disposition::Freed)))
+        Ok(match self.backend.remove_root(&self.state.place, &flight.retired.generation)? {
+            RootRemoval::Removed => Done::Next(Stage::Clear(Disposition::Freed)),
+            RootRemoval::NotEmpty => {
+                Done::Finished(Disposition::Partial { left: vec![(String::new(), Left::NotEmpty)] })
+            }
+            RootRemoval::MovedOut => Done::Finished(Disposition::Kept(Kept::MovedOut)),
+        })
     }
 
     /// The record as it is now, read under the copy lock.

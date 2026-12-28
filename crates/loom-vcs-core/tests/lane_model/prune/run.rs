@@ -69,17 +69,23 @@ enum Step {
     Clear(Outcome),
 }
 
-/// Where the engine over the memory backend meets the model's run: between two of the engine's steps, where another
-/// process acts directly, or inside one, at a hook of the backend, or nowhere.
+/// Where the engine over a backend meets the model's run: between two of the engine's steps, where another process
+/// acts directly, or inside one, at a hook of the backend, or nowhere.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Meet {
     Between {
         copy_locked: bool,
     },
-    /// The capture's read is done and the file's stat after it is not yet taken: the backend's read hook.
-    ReadHook(Name),
-    /// The record says `RootRemoving` and the root is not yet removed: the backend's root hook.
-    RootHook,
+    /// The capture's read of the file at the name is done and its stat after the read is not yet taken.
+    Read(Name),
+    /// The record says `RootRemoving` and the root is not yet looked for.
+    FindRoot,
+    /// Something was moved from the slot into the prune area and is not yet checked.
+    Moved,
+    /// The walk checked the file at the name and has not yet unlinked it.
+    Unlink(Name),
+    /// The root was found at its name in the prune area and is not yet removed.
+    RmdirRoot,
     Inside,
 }
 
@@ -122,8 +128,11 @@ impl Run {
             Step::Move | Step::FenceSlots | Step::FencePrune | Step::FenceBeforeClear { .. } | Step::Clear(_) => {
                 Meet::Between { copy_locked: true }
             }
-            Step::StatAfter { name, .. } => Meet::ReadHook(name),
-            Step::CheckRoot => Meet::RootHook,
+            Step::StatAfter { name, .. } => Meet::Read(name),
+            Step::CheckRoot => Meet::FindRoot,
+            Step::CheckMove { .. } => Meet::Moved,
+            Step::Unlink { name, .. } => Meet::Unlink(name),
+            Step::RemoveRoot { .. } => Meet::RmdirRoot,
             _ => Meet::Inside,
         }
     }
@@ -176,7 +185,7 @@ impl PruneModel {
                 run.step = step;
                 s.run = Some(run);
             }
-            None if self.replay => s.last_left = run.left_by,
+            None if self.replay.is_some() => s.last_left = run.left_by,
             None => {}
         }
     }
@@ -225,6 +234,15 @@ impl PruneModel {
                 Some(Step::List { delete: false })
             }
             Step::List { delete } => {
+                if delete && run.at.and_then(|name| s.fs.at(PRUNE, name)) != Some(ROOT) {
+                    return moved_out(s);
+                }
+                // A write through a mapping or a descriptor that moves no stamp shows only as a holder, so one that came
+                // since the run looked keeps the generation before anything is removed.
+                if delete && s.held {
+                    s.seen.insert(Seen::HeldKept);
+                    return end(s, Outcome::Kept(Kept::Held));
+                }
                 run.stack = vec![Frame { dir: ROOT, names: s.fs.list(ROOT), parent: None }];
                 Some(if delete { Step::DeleteNext } else { Step::CaptureNext })
             }
@@ -308,7 +326,7 @@ impl PruneModel {
             }
             Step::CheckRoot => match run.at {
                 Some(name) if s.fs.at(PRUNE, name) == Some(ROOT) => Some(Step::RemoveRoot { name }),
-                _ => end(s, Outcome::Partial { lasting: false }),
+                _ => moved_out(s),
             },
             Step::RemoveRoot { name } => {
                 match s.fs.at(PRUNE, name) {
@@ -323,7 +341,7 @@ impl PruneModel {
                         run.left_by.insert((None, Left::NotEmpty.into()));
                         return end(s, Outcome::Partial { lasting: false });
                     }
-                    None => {}
+                    None => return moved_out(s),
                 }
                 let outcome = Outcome::Freed;
                 Some(if weak == Weakening::NoRootFence {
@@ -354,6 +372,9 @@ impl PruneModel {
             s.seen.insert(Seen::Resumed);
         }
         let in_prune = s.fs.name_of(PRUNE, ROOT);
+        if recorded == Recorded::Retired && in_prune.is_some() {
+            s.seen.insert(Seen::FoundMoved);
+        }
         let listed: Vec<Obj> =
             s.fs.list(PRUNE)
                 .into_iter()
@@ -408,7 +429,6 @@ impl PruneModel {
                 })
             }
             Next::RemoveRoot => Some(Step::CheckRoot),
-            Next::Clear => Some(Step::FenceBeforeClear { slots: false, outcome: Outcome::Freed }),
             Next::Missing => {
                 s.seen.insert(Seen::Missing);
                 Some(Step::FenceBeforeClear { slots: true, outcome: Outcome::Missing })
@@ -456,7 +476,7 @@ impl PruneModel {
             }
             Weakening::NoReadCheck => (opened.identity, Captured::Saved { ctime: after.ctime }),
             Weakening::NoRacyRule => (opened.identity, prune::admit(&read(0))),
-            _ => (opened.identity, prune::admit(&read(if self.replay { 0 } else { 1 }))),
+            _ => (opened.identity, prune::admit(&read(if self.stamps_count_writes() { 0 } else { 1 }))),
         }
     }
 
@@ -520,6 +540,12 @@ pub(super) fn strand(s: &mut State, by_kill: bool) {
 fn end(s: &mut State, outcome: Outcome) -> Option<Step> {
     s.last = Some(outcome);
     None
+}
+
+/// Another process moved the root out of the prune area, so nothing more is removed from it.
+fn moved_out(s: &mut State) -> Option<Step> {
+    s.seen.insert(Seen::MovedOutKept);
+    end(s, Outcome::Kept(Kept::MovedOut))
 }
 
 fn left_out(s: &mut State, run: &mut Run, key: Obj, name: Name, why: Left) {

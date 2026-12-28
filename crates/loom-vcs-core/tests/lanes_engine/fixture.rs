@@ -1,4 +1,4 @@
-//! A store with one change, in memory, and the reads the tests make of it.
+//! A store with one change, its generations kept by one backend, and the reads the tests make of it.
 
 use loom_vcs_core::lanes::backend::CopyBackend;
 use loom_vcs_core::lanes::decide::Found;
@@ -8,23 +8,34 @@ use loom_vcs_core::lanes::engine::{Lanes, Run, Step};
 use loom_vcs_core::lanes::history::{ChangeTree, File, History};
 use loom_vcs_core::lanes::ids::{ChangeId, CopyId, TreeId};
 use loom_vcs_core::lanes::lane::{Binding, Lane, Retired};
-use loom_vcs_core::lanes::memory::{MemoryBackend, MemoryHistory, Outside};
+use loom_vcs_core::lanes::memory::{MemoryHistory, Outside};
 
-pub struct Store {
+use super::disk::Disk;
+
+pub struct Store<D: Disk = Outside> {
     pub history: MemoryHistory,
-    pub backend: MemoryBackend,
-    pub outside: Outside,
+    pub backend: D::Backend,
+    pub outside: D,
     pub change: ChangeId,
 }
 
-impl Store {
+impl<D: Disk> Store<D> {
     /// A store whose change holds `files`.
     pub fn with(files: &[(&str, &str)]) -> Self {
-        let backend = MemoryBackend::new();
-        let outside = backend.outside();
+        let (backend, outside) = D::make();
         let mut store = Self { history: MemoryHistory::new(), backend, outside, change: ChangeId::new(b"c1").unwrap() };
         store.move_change(files);
         store
+    }
+
+    /// Paths under `prefix` are ignored from now on.
+    pub fn ignore(&mut self, prefix: &str) {
+        self.outside.ignore(&mut self.backend, prefix);
+    }
+
+    /// Paths under `prefix` are a declared cache from now on.
+    pub fn cache(&mut self, prefix: &str) {
+        self.outside.cache(&mut self.backend, prefix);
     }
 
     pub fn lanes(&mut self) -> Lanes<'_> {

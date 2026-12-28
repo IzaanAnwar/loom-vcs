@@ -520,6 +520,12 @@ impl State {
         self.areas.get(&number_of(place)?).ok_or_else(|| Error::NotFound(format!("area of {place:?}")))
     }
 
+    /// The name the generation has in the prune area of `place`, while it is there.
+    pub(super) fn prune_name(&self, place: &Binding, generation: &Binding) -> Result<Option<u64>> {
+        let it = Entry::Generation(number_of(generation)?);
+        Ok(self.area_of(place)?.prune.iter().find(|(_, entry)| **entry == it).map(|(name, _)| *name))
+    }
+
     pub(super) fn area_of_mut(&mut self, place: &Binding) -> Result<&mut Area> {
         self.areas.get_mut(&number_of(place)?).ok_or_else(|| Error::NotFound(format!("area of {place:?}")))
     }

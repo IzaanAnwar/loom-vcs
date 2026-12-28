@@ -217,6 +217,14 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().area(place)
     }
 
+    fn look(&mut self, place: &Binding) -> Result<()> {
+        self.state.borrow_mut().look(place)
+    }
+
+    fn looked(&mut self, place: &Binding) -> Result<bool> {
+        self.state.borrow_mut().looked(place)
+    }
+
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>> {
         self.state.borrow().written(place)
     }
@@ -278,6 +286,10 @@ impl CopyBackend for MemoryBackend {
         committed: &PruneCapture,
     ) -> Result<Vec<(String, Left)>> {
         self.state.borrow_mut().remove_captured(trees, generation, committed)
+    }
+
+    fn root_in_place(&mut self, place: &Binding, generation: &Gen) -> Result<bool> {
+        self.state.borrow_mut().root_in_place(place, generation)
     }
 
     fn remove_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval> {

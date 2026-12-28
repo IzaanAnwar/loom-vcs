@@ -5,7 +5,7 @@
 //! ignored file `i`, which a prune saves to a backup, and a declared cache entry `k`, which it removes unread. A file
 //! outside it can be swapped in, and an empty directory outside can be swapped with the root in the prune area. Each
 //! file is read in two chunks, and timestamps tick coarsely: many events share one tick. A process can take hold of
-//! the generation, which keeps it from a run that has not yet moved or read it.
+//! the generation, which keeps it from a run that has not yet moved or read it, or not yet begun its walk.
 //!
 //! One run goes at a time: that is the prune lock, which the backend's lock gives. Lane operations act at every step,
 //! even where the engine holds the copy lock and they would wait, so the properties hold without that lock; the
@@ -21,9 +21,10 @@
 //!   loom removed.
 //! - `no capture undone`: a prune's read is saved only onto the capture it started from, so it never replaces bytes a
 //!   lane operation saved after that.
-//! - `record outlives generation`: a run reports the generation freed only once neither the slots nor the prune area
-//!   names its root, in memory or on disk. A generation reported missing may be moved back by whoever moved it; the
-//!   area sweep then finds an entry no record names and backs it up.
+//! - `record outlives generation`: a run reports the generation freed only once neither the slots, the prune area, nor
+//!   a process that moved it out names its root, in memory or on disk; the one exception is the root swapped out in
+//!   the stated residue. A generation reported missing may be moved back by whoever moved it; the area sweep then
+//!   finds an entry no record names and backs it up.
 //! - `foreign put back`: something a run moved out of the slot by mistake is moved back before the run ends, unless
 //!   the slot was taken again meanwhile; then it stays in the prune area, reported.
 //! - `stranded kept`: something foreign left in the prune area, by a move back the slot refused or by a run killed or
@@ -170,11 +171,20 @@ pub enum Weakening {
 pub struct PruneModel {
     pub scenario: Scenario,
     pub weakening: Weakening,
-    /// Only what the memory backend can do, where it can do it, so a path can be replayed through the engine: events
-    /// between two of the engine's steps or at one of the backend's hooks, a clock that every write moves on, as the
-    /// backend's stamps do, no granule, a lane capture whole and only where the engine does not hold the copy lock,
-    /// and kills but no power cuts.
-    pub replay: bool,
+    /// Only what this backend can do, where it can do it, so a path can be replayed through the engine over it:
+    /// events between two of the engine's steps or at one of the backend's hooks, a lane capture whole and only where
+    /// the engine does not hold the copy lock, and kills but no power cuts.
+    pub replay: Option<Backend>,
+}
+
+/// The backend a path is replayed through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// A clock that every write moves on, as the backend's stamps do, and no granule.
+    Memory,
+    /// The machine's clock, which a read compares stamps with to a granule, and which the replay moves only between
+    /// two of the engine's steps.
+    Directory,
 }
 
 /// Places a swap exchanges with the file outside.
@@ -228,6 +238,8 @@ pub enum Kept {
     Held,
     /// It was not in its slot when the run moved it.
     Moved,
+    /// Another process moved it out of the prune area during the run.
+    MovedOut,
     /// Something else was in its slot.
     IdentityMismatch,
     CapturedMeanwhile,
@@ -244,7 +256,7 @@ pub enum Seen {
     /// An ignored file no write stamped since the build carried it in was backed up.
     CarriedBackedUp,
     CacheRemoved,
-    /// A run found the generation held before moving or reading it, and kept it.
+    /// A run found the generation held before moving or reading it, or before its walk, and kept it.
     HeldKept,
     Left(LeftKind),
     MovedBack,
@@ -258,6 +270,10 @@ pub enum Seen {
     CapturedMeanwhile,
     /// A run found removal already begun.
     Resumed,
+    /// A run found the generation in the prune area with nothing recorded since a run stopped after moving it there.
+    FoundMoved,
+    /// Another process moved the generation out of the prune area during a run, which kept it.
+    MovedOutKept,
 }
 
 /// `Left` without its payloads, for witnesses.
@@ -348,7 +364,17 @@ impl PruneModel {
             Scenario::Cut => (1, 1, 1, 1),
             Scenario::Unreadable => (1, 1, 0, 0),
         };
-        if self.replay { (events, 0, 0, kills) } else { (events, ticks, cuts, kills) }
+        match self.replay {
+            None => (events, ticks, cuts, kills),
+            Some(Backend::Memory) => (events, 0, 0, kills),
+            Some(Backend::Directory) => (events, ticks, 0, kills),
+        }
+    }
+
+    /// Whether every write moves the clock on and a read sees a write by its stamp alone, as the memory backend's
+    /// stamps are.
+    pub(super) fn stamps_count_writes(&self) -> bool {
+        self.replay == Some(Backend::Memory)
     }
 
     fn initial(&self) -> State {
@@ -435,9 +461,10 @@ impl PruneModel {
             Scenario::Cut => actions.extend([Action::Write(NAME_A), Action::Plant, Action::Swap(Spot::A)]),
             Scenario::Unreadable => actions.extend([Action::Write(NAME_C), Action::Plant]),
         }
-        if self.replay {
+        if let Some(backend) = self.replay {
             let meet = s.run.as_ref().map_or(Meet::Between { copy_locked: false }, Run::meet);
-            let events: Vec<Action> = actions.drain(from..).filter(|event| replayable(s, *event, meet)).collect();
+            let events: Vec<Action> =
+                actions.drain(from..).filter(|event| replayable(s, *event, meet, backend)).collect();
             actions.extend(events);
         }
     }
@@ -463,11 +490,14 @@ impl Model for PruneModel {
         if s.events_left > 0 {
             self.events(s, actions);
         }
-        if s.ticks_left > 0 {
+        let meet = s.run.as_ref().map(Run::meet);
+        let between = meet.is_none_or(|meet| matches!(meet, Meet::Between { .. }));
+        if s.ticks_left > 0 && (self.replay.is_none() || between) {
             actions.push(Action::Tick);
         }
-        let killable = !self.replay || s.run.as_ref().is_some_and(|run| matches!(run.meet(), Meet::Between { .. }));
-        if s.kills_left > 0 && s.run.is_some() && killable {
+        // Real directories stop a run at a named point inside its move, as a kill there does.
+        let inside_move = self.replay == Some(Backend::Directory) && meet == Some(Meet::Moved);
+        if s.kills_left > 0 && s.run.is_some() && (self.replay.is_none() || between || inside_move) {
             actions.push(Action::Kill);
         }
         if s.cuts_left > 0 {
@@ -519,8 +549,9 @@ impl Model for PruneModel {
             Property::always("no false deletion", |_, s: &State| !s.false_deletion),
             Property::always("no capture undone", |_, s: &State| !s.undone),
             Property::always("record outlives generation", |_, s: &State| {
+                let moved_out = s.fs.named_anywhere_in(OUT, ROOT) && s.fs.at(OUT, NAME_E) != Some(ROOT);
                 s.last != Some(Outcome::Freed)
-                    || !(s.fs.named_anywhere_in(SLOTS, ROOT) || s.fs.named_anywhere_in(PRUNE, ROOT))
+                    || !(s.fs.named_anywhere_in(SLOTS, ROOT) || s.fs.named_anywhere_in(PRUNE, ROOT) || moved_out)
             }),
             Property::always("foreign put back", |_, s: &State| s.run.is_some() || s.misplaced.is_none()),
             // Checked on the names as they are now, so an unlink that is not yet flushed breaks it too.
@@ -538,6 +569,20 @@ impl Model for PruneModel {
 }
 
 impl PruneModel {
+    /// Takes the run's own steps from the path's last state until it stands between two of the engine's steps: a path
+    /// ends where a property first holds, which may be inside one, where a replay compares nothing.
+    pub fn run_to_a_step_boundary(&self, path: &mut Vec<(State, Option<Action>)>) {
+        loop {
+            let (last, _) = path.last().expect("a path has a first state");
+            if last.run.as_ref().is_none_or(|run| matches!(run.meet(), Meet::Between { .. })) {
+                return;
+            }
+            let next = self.next_state(last, Action::Step).expect("a run can always take its next step");
+            path.last_mut().expect("the last state").1 = Some(Action::Step);
+            path.push((next, None));
+        }
+    }
+
     /// The cases each scenario must reach, so its properties are not met by never reaching them.
     fn witnesses(&self) -> Vec<Property<Self>> {
         use LeftKind as L;
@@ -554,6 +599,8 @@ impl PruneModel {
                 witness!("moved back", Seen::MovedBack),
                 witness!("plant saved", Seen::PlantSaved),
                 witness!("missing", Seen::Missing),
+                witness!("generation stranded by a kill", Seen::FoundMoved),
+                witness!("moved out kept", Seen::MovedOutKept),
             ],
             Scenario::Writes if self.weakening == Weakening::CarriedNotBackedUp => {
                 vec![witness!("not saved left", Seen::Left(L::NotSaved))]
@@ -576,11 +623,15 @@ impl PruneModel {
     }
 }
 
-/// Whether the memory backend can do `event` where the replayed engine is: between two steps, directly, except a lane
-/// operation while the engine holds the copy lock; at the read hook, a write to the file being read; at the root's
-/// hook, a write or a plant. It names a file by its path and a slot's entry by the slot, so only a swap of the
-/// generation itself out of its slot, and no mount or second name, has a counterpart.
-fn replayable(s: &State, event: Action, meet: Meet) -> bool {
+/// Whether `backend` can do `event` where the replayed engine is: between two steps, directly, except a lane operation
+/// while the engine holds the copy lock; at a file's read, a write to that file; before the root is looked for, a write
+/// or a plant. Both name a slot's entry by the slot, so of the swaps at the slot only the generation's own has a
+/// counterpart, and neither makes a mount or a second name. Real directories also swap a file outside with one in the
+/// generation between the walk's check of that file and its unlink, and an empty directory with the root between the
+/// root's check and its removal; the memory backend names files by path alone, so it swaps none. A rename there moves
+/// the moved file's ctime, which the model's swap keeps, so only a file that is unlinked right after is swapped.
+fn replayable(s: &State, event: Action, meet: Meet, backend: Backend) -> bool {
+    let on_disk = backend == Backend::Directory;
     match meet {
         Meet::Between { copy_locked } => match event {
             Action::LaneCapture => !copy_locked,
@@ -588,9 +639,14 @@ fn replayable(s: &State, event: Action, meet: Meet) -> bool {
             Action::Swap(_) | Action::Mount | Action::HardLink => false,
             _ => true,
         },
-        Meet::ReadHook(name) => event == Action::Write(name),
-        Meet::RootHook => matches!(event, Action::Write(_) | Action::Plant),
-        Meet::Inside => false,
+        Meet::Read(name) => event == Action::Write(name),
+        Meet::FindRoot => matches!(event, Action::Write(_) | Action::Plant),
+        Meet::Unlink(name) => {
+            let swap = matches!((name, event), (NAME_A, Action::Swap(Spot::A)) | (NAME_C, Action::Swap(Spot::C)));
+            on_disk && (event == Action::Write(name) || swap)
+        }
+        Meet::RmdirRoot => on_disk && event == Action::Swap(Spot::Root),
+        Meet::Moved | Meet::Inside => false,
     }
 }
 
