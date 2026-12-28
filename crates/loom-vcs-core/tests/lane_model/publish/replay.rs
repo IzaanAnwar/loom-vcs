@@ -95,6 +95,7 @@ impl<H: TestHistory> Replay<H> {
             Scenario::Create => store.lanes().reserve("copy", &change).unwrap(),
             Scenario::Update | Scenario::Archive | Scenario::Save => store.create("copy"),
             Scenario::SaveOverPending => panic!("a replay starts from a copy no killed run left a publish pending in"),
+            Scenario::ArchiveReserved => unreachable!("no public operation leaves a create half done; engine tests do"),
         };
         // The model's Archive starts after an update that left the tracked file as it was; the others start from a
         // change that moved it.
@@ -186,6 +187,15 @@ impl<H: TestHistory> Replay<H> {
                 None => self.store.move_change(&[(FILE, &after.lane.tree.to_string())]),
                 Some(_) => self.moves.push(after.lane.tree),
             },
+            Action::Swap => {
+                assert!(inside.is_none(), "nothing is pending while a build is made");
+                let slot = before.lane.pending.as_ref().expect("a pending publish").slot;
+                outside.exchange(&self.place, self.numbers[&slot]).unwrap();
+            }
+            Action::Abandon => {
+                assert!(self.run.is_none(), "a person abandons a copy no run holds");
+                self.store.lanes().abandon(self.copy).unwrap();
+            }
         }
         Ok(())
     }

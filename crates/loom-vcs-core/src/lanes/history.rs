@@ -103,6 +103,8 @@ pub trait History {
     fn change_tree(&self, at: &Head, change: &ChangeId) -> Result<ChangeTree>;
     /// Publishes `edit` on `base` only if `base` is still the head (compare and swap), durably.
     fn publish(&mut self, base: &Head, edit: Edit) -> Result<Published>;
+    /// Whether a backup of exactly this tree is kept already.
+    fn holds_backup(&self, tree: &TreeId) -> Result<bool>;
     /// Held across a rebuild after lost compares: no other publish moves the head while it is held.
     fn lock_publisher(&mut self) -> Result<Box<dyn PublisherLock>>;
     /// Ends this history's waits for the publisher lock at `until`: a publish, or `lock_publisher`, still waiting then

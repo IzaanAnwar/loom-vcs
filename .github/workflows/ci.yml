@@ -19,6 +19,7 @@ jobs:
         env:
           NEUTRAL_PATTERNS: ${{ secrets.NEUTRAL_PATTERNS }}
       - run: scripts/check-no-skips.sh
+      - run: scripts/check-no-ids.sh
 
   test:
     name: Test (${{ matrix.os }})

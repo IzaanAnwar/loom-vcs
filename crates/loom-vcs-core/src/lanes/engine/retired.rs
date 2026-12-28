@@ -29,7 +29,7 @@ pub(super) fn capture(
 ) -> Result<Option<Captured>> {
     let mode = if retired.prune == PruneState::Retired { Capture::Whole } else { Capture::AfterRemovalBegan };
     let captured = backend.capture(history.trees_mut(), &retired.generation, &retired.last_capture, mode)?;
-    let (saved, _) = transact::save_following(history, retired.change.as_ref(), |c| {
+    let (saved, _, backups) = transact::save_keeping(history, retired.change.as_ref(), |c| {
         let generation = retired.generation.id;
         let Some(now) = c.lanes.retired_generation(c.nodes, copy, generation)? else { return Ok(None) };
         if mode == Capture::Whole && now.prune != PruneState::Retired {
@@ -40,9 +40,9 @@ pub(super) fn capture(
         if saved.advances_base() && captured != retired.last_capture {
             c.lanes.put_retired(c.nodes, copy, &next)?;
         }
-        Ok(Some((next, saved, c.backups.clone())))
+        Ok(Some((next, saved)))
     })?;
-    Ok(saved.map(|(next, saved, backups)| Captured {
+    Ok(saved.map(|(next, saved)| Captured {
         after: if saved.advances_base() { next } else { retired.clone() },
         saved,
         backups,

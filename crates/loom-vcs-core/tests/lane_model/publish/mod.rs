@@ -16,7 +16,8 @@
 //! - `cleared`: once a person moves aside what obstructs the copy, a fresh run of the same operation completes it.
 //! - examples the checker must find, so the properties are not met by never reaching the cases: a fault the copy
 //!   recovers from, an obstruction, and, each in a model bounded for it, three rebuilds, three collisions, a write in
-//!   both windows of a chained update, and a build replaced in its slot before the act.
+//!   both windows of a chained update, a build replaced in its slot before the act, an act another process undoes
+//!   twice, a reserved copy archived, and a copy a person abandons.
 //! - `settles`: once the process is done, the copy is live at its name with the change's tree, or archived, or
 //!   obstructed only by what the outside world did; every foreign entry is where its maker put it; and every byte
 //!   written into a generation is captured or in a generation the lane names, where a later capture finds it.
@@ -35,7 +36,7 @@ use stateright::{Model, Property};
 
 pub use self::replay::{describe, replay};
 pub use self::world::World;
-use self::world::{Content, Lane, LaneState, Op, Process, RetiredAt, Step, TORN};
+use self::world::{Content, Lane, LaneState, Op, Pending, Process, RetiredAt, Step, TORN};
 use crate::ns::{Entry, Names, Num, Place};
 
 /// A guard removed from the protocol, to show the guard is needed: the model must then find a counterexample.
@@ -71,6 +72,9 @@ pub enum Scenario {
     /// A save meets the publish a killed update or create left pending, at each step where one is pending, and the
     /// operation runs again after it.
     SaveOverPending,
+    /// An archive of a copy whose create never published: from a fresh reservation, from a build the create left in
+    /// its slot before recording it, and from a create pending before and after its act.
+    ArchiveReserved,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -83,6 +87,10 @@ pub struct PublishModel {
     pub replaces: u8,
     pub moves: u8,
     pub writes: u8,
+    /// Exchanges of the name with the pending record's slot, undoing or redoing loom's act.
+    pub swaps: u8,
+    /// Whether a person may abandon what stops the copy.
+    pub abandon: bool,
     /// Whether a fault may be a power cut as well as a kill.
     pub cuts: bool,
 }
@@ -104,6 +112,10 @@ pub enum Action {
     Replace(Num),
     /// Another copy of the change saves an edit into it.
     MoveChange,
+    /// Another process exchanges the copy's name with the pending record's slot, as a second publisher would.
+    Swap,
+    /// A person abandons what no operation can finish.
+    Abandon,
 }
 
 /// The first number of what the outside world makes; each thing it makes takes the next.
@@ -123,9 +135,13 @@ impl Model for PublishModel {
                 .flat_map(|scenario| left_pending(PublishModel { scenario, ..*self }))
                 .collect();
         }
+        if self.scenario == Scenario::ArchiveReserved {
+            return self.reserved_states();
+        }
         let original = Content { value: 0, flushed: true, written: false };
         let (names, state, live, tree, op) = match self.scenario {
             Scenario::Create => (Names::default(), LaneState::Reserved, None, 1, Op::Create),
+            Scenario::ArchiveReserved => unreachable!("its states are the reserved ones"),
             Scenario::Update => {
                 (Names::with(&[(Place::Name, Entry::Gen(1))]), LaneState::Active, Some((1, 0)), 1, Op::Update)
             }
@@ -145,6 +161,7 @@ impl Model for PublishModel {
         let retired: BTreeMap<Num, RetiredAt> = match self.scenario {
             Scenario::Archive => [(1, RetiredAt { seen: 0, slot: 2, carry: true })].into(),
             Scenario::Create | Scenario::Update | Scenario::Save | Scenario::SaveOverPending => BTreeMap::new(),
+            Scenario::ArchiveReserved => unreachable!("its states are the reserved ones"),
         };
         let content = live.iter().map(|(g, _)| *g).chain(retired.keys().copied()).map(|g| (g, original)).collect();
         let next_number = live.map_or(1, |(g, _)| g) + 1;
@@ -158,30 +175,7 @@ impl Model for PublishModel {
             build_log: Default::default(),
             foreign_found: Default::default(),
         };
-        vec![World {
-            names,
-            lane,
-            content,
-            process: None,
-            queue: match op {
-                Op::Save => vec![Op::Save, Op::Update],
-                op => vec![op],
-            },
-            next_number,
-            writes_left: self.writes,
-            faults_left: self.faults,
-            takes_left: self.takes,
-            plants_left: self.plants,
-            replaces_left: self.replaces,
-            moves_left: self.moves,
-            made: MADE,
-            window_writes: [false; 2],
-            asked: None,
-            foreign_home: BTreeMap::new(),
-            replaced: Default::default(),
-            foreign_removed: false,
-            took_name: false,
-        }]
+        vec![self.world(names, lane, content, op, next_number)]
     }
 
     fn actions(&self, w: &World, actions: &mut Vec<Action>) {
@@ -207,7 +201,9 @@ impl Model for PublishModel {
                     .map(Action::Write),
             );
         }
-        if w.takes_left > 0 && matches!(w.names.at(Place::Name), Some(Entry::Gen(_) | Entry::Foreign(_))) {
+        // An empty name is taken only before a create, which must not build over it.
+        let name_free = w.lane.state == LaneState::Reserved && w.lane.pending.is_none();
+        if w.takes_left > 0 && (w.names.at(Place::Name).is_some() || name_free) {
             actions.push(Action::TakeName);
         }
         if w.plants_left > 0 {
@@ -222,6 +218,20 @@ impl Model for PublishModel {
         let locked = w.process.as_ref().is_some_and(|p| p.rebuilds >= LOST_BEFORE_LOCK);
         if w.moves_left > 0 && w.lane.state != LaneState::Archived && !locked {
             actions.push(Action::MoveChange);
+        }
+        // Only generations of loom's are exchanged, so no foreign entry is moved and no retired one leaves its slot. A
+        // swap lands before loom looks: between a look and the record it leads to, no check of loom's can see one.
+        let slot = w.lane.pending.as_ref().map(|p| Place::Slot(p.slot));
+        let both_ours = slot.is_some_and(|slot| {
+            [Place::Name, slot].into_iter().all(|place| matches!(w.names.at(place), Some(Entry::Gen(_))))
+        });
+        let before_a_look =
+            w.process.as_ref().is_none_or(|p| matches!(p.at, Step::Cleanup | Step::Recover | Step::Act | Step::Check));
+        if w.swaps_left > 0 && both_ours && before_a_look {
+            actions.push(Action::Swap);
+        }
+        if self.abandon && is_done(w) && w.lane.obstruction.is_some() && steps::may_abandon(w) {
+            actions.push(Action::Abandon);
         }
     }
 
@@ -253,6 +263,14 @@ impl Model for PublishModel {
                 let moved = w.make();
                 w.lane.tree = steps::carry(w.lane.tree, w.lane.tree, moved);
             }
+            Action::Swap => {
+                w.swaps_left -= 1;
+                let slot = w.lane.pending.as_ref().expect("a pending publish").slot;
+                w.names.exchange(Place::Name, Place::Slot(slot));
+                w.names.commit();
+                w.undone = true;
+            }
+            Action::Abandon => steps::abandon_copy(&mut w, self.weakening),
         }
         Some(w)
     }
@@ -307,7 +325,69 @@ impl PublishModel {
                     pending.is_some_and(|p| matches!(w.names.at(Place::Slot(p.slot)), Some(Entry::Foreign(_))));
                 replaced && w.process.as_ref().is_some_and(|p| p.at == Step::Act)
             }),
+            Property::sometimes("contended", |_, w: &World| w.lane.obstruction == Some(Obstruction::Contended)),
+            Property::sometimes("a reserved copy archived", |_, w: &World| {
+                is_done(w) && w.closed_reserved && w.lane.state == LaneState::Archived
+            }),
+            Property::sometimes("abandoned", |_, w: &World| is_done(w) && w.abandoned),
         ]
+    }
+
+    /// The copy before an archive, when its create never published: reserved with nothing built, with a build logged
+    /// and made in its slot but not recorded, and with the create pending before and after its act.
+    fn reserved_states(&self) -> Vec<World> {
+        let built = Content { value: 1, flushed: true, written: false };
+        let lane = |pending: Option<Pending>, logged: bool| Lane {
+            state: LaneState::Reserved,
+            live: None,
+            pending,
+            retired: BTreeMap::new(),
+            tree: 1,
+            obstruction: None,
+            build_log: if logged { [1].into() } else { Default::default() },
+            foreign_found: Default::default(),
+        };
+        let pending = Pending { kind: PendingKind::Create, slot: 1, next: Some((1, 1)), prior: None };
+        let in_slot = Names::with(&[(Place::Slot(1), Entry::Gen(1))]);
+        let at_name = Names::with(&[(Place::Name, Entry::Gen(1))]);
+        let content = || BTreeMap::from([(1, built)]);
+        vec![
+            self.world(Names::default(), lane(None, false), BTreeMap::new(), Op::Archive, 1),
+            self.world(in_slot.clone(), lane(None, true), content(), Op::Archive, 2),
+            self.world(in_slot, lane(Some(pending.clone()), true), content(), Op::Archive, 2),
+            self.world(at_name, lane(Some(pending), true), content(), Op::Archive, 2),
+        ]
+    }
+
+    fn world(&self, names: Names, lane: Lane, content: BTreeMap<Num, Content>, op: Op, next_number: Num) -> World {
+        World {
+            names,
+            lane,
+            content,
+            process: None,
+            queue: match op {
+                Op::Save => vec![Op::Save, Op::Update],
+                op => vec![op],
+            },
+            next_number,
+            writes_left: self.writes,
+            faults_left: self.faults,
+            takes_left: self.takes,
+            plants_left: self.plants,
+            replaces_left: self.replaces,
+            moves_left: self.moves,
+            swaps_left: self.swaps,
+            made: MADE,
+            window_writes: [false; 2],
+            asked: None,
+            foreign_home: BTreeMap::new(),
+            replaced: Default::default(),
+            foreign_removed: false,
+            took_name: false,
+            undone: false,
+            closed_reserved: false,
+            abandoned: false,
+        }
     }
 
     /// Once the copy is obstructed by what the outside world did, a person moves that aside and puts the copy's
@@ -401,6 +481,7 @@ fn start(w: &mut World) {
         finish_with: None,
         recovering: false,
         chained: false,
+        reacted: vec![],
     });
 }
 
@@ -431,18 +512,21 @@ fn write(w: &mut World, g: u8) {
 /// Another process moves whatever is at the copy's name away, to a place of its own, and puts its own entry there.
 fn take_name(w: &mut World) {
     w.takes_left -= 1;
-    let away = Place::Away(w.make());
-    let moved = w.names.at(Place::Name);
-    if w.names.rename(Place::Name, away) {
-        if let Some(Entry::Foreign(n)) = moved {
+    if let Some(moved) = w.names.at(Place::Name) {
+        let away = Place::Away(w.make());
+        if !w.names.rename(Place::Name, away) {
+            return;
+        }
+        if let Entry::Foreign(n) = moved {
             w.foreign_home.insert(n, away);
         }
-        let foreign = w.make();
-        w.names.make(Place::Name, Entry::Foreign(foreign));
-        w.names.commit();
-        w.foreign_home.insert(foreign, Place::Name);
-        w.took_name = true;
     }
+    let foreign = w.make();
+    w.names.make(Place::Name, Entry::Foreign(foreign));
+    w.names.commit();
+    w.foreign_home.insert(foreign, Place::Name);
+    w.took_name = true;
+    w.undone |= w.lane.pending.is_some();
 }
 
 fn honest(w: &World) -> bool {
@@ -509,9 +593,11 @@ fn settled(w: &World) -> bool {
     if w.lane.pending.is_some() {
         return false;
     }
+    // A copy a person abandoned may be behind its change: the operation that would have caught it up was given up.
+    let caught_up = |seen: u8| w.abandoned || seen == w.asked.unwrap_or(w.lane.tree);
     match (w.lane.state, w.lane.live) {
         (LaneState::Active, Some((g, seen))) => {
-            seen == w.asked.unwrap_or(w.lane.tree) && (w.took_name || w.names.at(Place::Name) == Some(Entry::Gen(g)))
+            caught_up(seen) && (w.took_name || w.names.at(Place::Name) == Some(Entry::Gen(g)))
         }
         (LaneState::Archived, None) => w.took_name || !matches!(w.names.at(Place::Name), Some(Entry::Gen(_))),
         _ => false,
@@ -524,6 +610,8 @@ fn excused(w: &World, obstruction: Obstruction) -> bool {
         Obstruction::ForeignAtName => w.took_name || w.replaced.iter().any(|n| w.replaced_at_name(*n)),
         Obstruction::RootMissing => w.took_name,
         Obstruction::ForeignInSlot | Obstruction::SlotTaken => planted,
+        // Only an act undone at the name or in the pending record's slot since the record was written.
+        Obstruction::Contended => w.undone,
         _ => false,
     }
 }

@@ -14,7 +14,8 @@ use crate::{Error, Result};
 
 impl Run<'_> {
     /// Carries the copy's edits, and what was written into its retired generations, into its change; then, unless
-    /// this run only saves, decides whether there is anything to publish.
+    /// this run only saves, decides whether there is anything to publish. Nothing to publish ends this publish, not
+    /// the operation: after a recovered one, the operation itself still runs.
     pub(super) fn save(&mut self) -> Result<Option<Step>> {
         let lane = self.lane()?;
         let saving = self.state.kind.is_none();
@@ -44,7 +45,7 @@ impl Run<'_> {
             Err(obstruction) => return Ok(self.stop(obstruction)),
         };
         if Some(&target) == captured.as_ref() {
-            return Ok(None);
+            return self.done();
         }
         self.state.target = Some(target);
         Ok(Some(Step::Build))
@@ -63,14 +64,14 @@ impl Run<'_> {
             Some(paths) => self.backend.capture_paths(trees, live, &live.seen, &paths)?,
         };
         let copy = self.state.copy;
-        let ((backups, advanced), _) = transact::save_following(self.history, Some(&lane.change), |c| {
+        let (advanced, _, backups) = transact::save_keeping(self.history, Some(&lane.change), |c| {
             let advanced = c.keep(&live.seen, &captured)?.advances_base();
             if advanced && captured != live.seen {
                 let mut lane = c.lane(copy)?;
                 lane.live = Some(Gen { seen: captured.clone(), ..live.clone() });
                 c.put(&lane)?;
             }
-            Ok((c.backups.clone(), advanced))
+            Ok(advanced)
         })?;
         self.state.report.backups.extend(backups);
         Ok((captured, advanced))
@@ -121,6 +122,7 @@ impl Run<'_> {
         })?;
         if written {
             self.state.publisher = None;
+            self.state.reacted.clear();
             return Ok(Some(Step::Act));
         }
         self.rebuild(&lane)
@@ -180,6 +182,7 @@ impl Run<'_> {
             c.put(&lane)?;
             Ok(pending.kind)
         })?;
+        self.state.reacted.clear();
         self.state.report.published |= kind != PendingKind::Archive;
         self.state.report.obstruction = self.state.finish_with.take();
         if kind == PendingKind::Update {
@@ -217,6 +220,7 @@ impl Run<'_> {
             }
             c.put(&lane)
         })?;
+        self.state.reacted.clear();
         self.state.report.obstruction = self.state.finish_with.take();
         self.done()
     }
@@ -234,6 +238,7 @@ impl Run<'_> {
             return self.done();
         }
         self.state.recovering = false;
+        self.state.reacted.clear();
         self.state.kind = kind_of(self.state.op);
         Ok(Some(Step::Cleanup))
     }
@@ -251,7 +256,7 @@ pub(in crate::lanes::engine) fn abandoned(build: &Gen) -> Retired {
 }
 
 /// A generation leaving the name, or never reaching it, as a retired entry. `slot` is where it now is.
-fn retire(generation: &Gen, slot: GenId, lane: &Lane) -> Retired {
+pub(in crate::lanes::engine) fn retire(generation: &Gen, slot: GenId, lane: &Lane) -> Retired {
     Retired {
         generation: generation.clone(),
         slot,

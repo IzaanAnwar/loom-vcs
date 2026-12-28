@@ -1,5 +1,5 @@
-//! The memory backend's protocol steps. Every step is atomic and durable at once, so crash cases are covered by the
-//! model checker; these steps are what the engine's tests run.
+//! The memory backend's protocol steps. Every step is atomic and durable at once, so a crash can fall only between two
+//! steps, where the engine's tests stop a run; power cuts that undo part of a step are the model's to explore.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -124,6 +124,10 @@ impl CopyBackend for State {
         found(self.area_of(place)?.name, None, live)
     }
 
+    fn entry_at_name(&self, place: &Binding) -> Result<Option<Binding>> {
+        Ok(self.area_of(place)?.name.map(Entry::binding))
+    }
+
     fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, mode: Capture) -> Result<TreeId> {
         self.read_into(trees, &generation.binding, since, mode)
     }
@@ -181,9 +185,14 @@ impl CopyBackend for State {
         Ok(())
     }
 
-    /// A backup keeps every file the entry holds, ignored ones too.
+    /// A backup keeps every file the entry holds, ignored ones too. Only an entry gone since it was listed backs up
+    /// empty; any other failure is returned, never hidden behind an empty backup.
     fn capture_entry(&mut self, trees: &mut dyn Trees, entry: &Binding) -> Result<TreeId> {
-        let Ok(read) = self.generation(entry) else { return trees.empty_tree() };
+        let read = match self.generation(entry) {
+            Ok(read) => read,
+            Err(Error::NotFound(_)) => return trees.empty_tree(),
+            Err(other) => return Err(other),
+        };
         let mut edits = vec![];
         for (path, bytes) in &read.files {
             edits.push((path.clone(), as_written(trees, &read.base, path, bytes)?));

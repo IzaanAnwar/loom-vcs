@@ -90,8 +90,19 @@ pub(super) fn save<T>(history: &mut dyn History, edit: impl FnMut(&mut Change) -
 pub(super) fn save_following<T>(
     history: &mut dyn History,
     change: Option<&ChangeId>,
-    mut edit: impl FnMut(&mut Change) -> Result<T>,
+    edit: impl FnMut(&mut Change) -> Result<T>,
 ) -> Result<(T, Head)> {
+    save_keeping(history, change, edit).map(|(value, head, _)| (value, head))
+}
+
+/// `save_following`, also returning the backups the operation kept. A capture made while the change is divergent is
+/// kept only if the history holds no backup of that tree yet: its base stays where it was, so each operation until a
+/// person picks a commit captures it again, and only a new edit is worth a new backup.
+pub(super) fn save_keeping<T>(
+    history: &mut dyn History,
+    change: Option<&ChangeId>,
+    mut edit: impl FnMut(&mut Change) -> Result<T>,
+) -> Result<(T, Head, Vec<Backup>)> {
     let mut lost = 0;
     let mut lock = None;
     loop {
@@ -99,10 +110,10 @@ pub(super) fn save_following<T>(
         match build(history, &head, change, &mut edit) {
             Err(Error::Stale(_)) if moved_on(history, &head.op)? => {}
             built => {
-                let (value, built) = built?;
-                let Some(built) = built else { return Ok((value, head)) };
+                let (value, backups, built) = built?;
+                let Some(built) = built else { return Ok((value, head, backups)) };
                 match history.publish(&head, built)? {
-                    Published::Done(head) => return Ok((value, *head)),
+                    Published::Done(head) => return Ok((value, *head, backups)),
                     Published::Moved if lock.is_some() => {
                         return Err(Error::Unavailable("the head moved while the publisher lock was held".into()));
                     }
@@ -117,13 +128,14 @@ pub(super) fn save_following<T>(
     }
 }
 
-/// Runs `edit` on `head`: what it returned and the edit to publish, `None` when it changed nothing.
+/// Runs `edit` on `head`: what it returned, the backups worth keeping, and the edit to publish, `None` when it
+/// changed nothing.
 fn build<T>(
     history: &mut dyn History,
     head: &Head,
     change: Option<&ChangeId>,
     edit: &mut impl FnMut(&mut Change) -> Result<T>,
-) -> Result<(T, Option<Edit>)> {
+) -> Result<(T, Vec<Backup>, Option<Edit>)> {
     let followed = match change {
         Some(change) => Some((change.clone(), history.change_tree(head, change)?)),
         None => None,
@@ -133,11 +145,25 @@ fn build<T>(
     let mut change = Change { lanes: &mut lanes, nodes, carries: vec![], backups: vec![], followed };
     let value = edit(&mut change)?;
     let Change { carries, backups, .. } = change;
+    let backups = new_backups(history, backups)?;
     if lanes == head.lanes && carries.is_empty() && backups.is_empty() {
-        return Ok((value, None));
+        return Ok((value, backups, None));
     }
-    let backups = backups.into_iter().map(|backup| backup.tree).collect();
-    Ok((value, Some(Edit { lanes, carries, backups })))
+    let trees = backups.iter().map(|backup| backup.tree.clone()).collect();
+    Ok((value, backups, Some(Edit { lanes, carries, backups: trees })))
+}
+
+/// The backups worth keeping: all but a divergent capture whose tree a backup already holds.
+fn new_backups(history: &dyn History, backups: Vec<Backup>) -> Result<Vec<Backup>> {
+    let mut kept: Vec<Backup> = vec![];
+    for backup in backups {
+        let repeat = backup.why == Why::ChangeDivergent
+            && (kept.iter().any(|k| k.tree == backup.tree) || history.holds_backup(&backup.tree)?);
+        if !repeat {
+            kept.push(backup);
+        }
+    }
+    Ok(kept)
 }
 
 /// Whether the head moved on from `since`. A sweep removes only record nodes the current head does not name, so a read

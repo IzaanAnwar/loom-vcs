@@ -68,6 +68,14 @@ fn a_record_from_a_newer_format_is_refused_by_name() {
 }
 
 #[test]
+fn a_record_from_an_older_format_is_refused_by_name() {
+    let mut bytes = encode_lane(&lane(None)).unwrap();
+    bytes[0] = LANE_FORMAT - 1;
+    let err = decode_lane(&bytes).unwrap_err().to_string();
+    assert!(err.contains("lane format 0, older") && err.contains("left unchanged"), "{err}");
+}
+
+#[test]
 fn a_cut_or_padded_record_is_corrupt() {
     let bytes = encode_lane(&lane(None)).unwrap();
     for cut in 1..bytes.len() {

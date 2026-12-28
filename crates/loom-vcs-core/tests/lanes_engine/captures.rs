@@ -2,13 +2,13 @@
 
 use loom_vcs_core::lanes::backend::CopyBackend;
 use loom_vcs_core::lanes::decide::Obstruction;
-use loom_vcs_core::lanes::engine::{self, Disposition, Kept, Op, PruneOptions, Step, Why};
+use loom_vcs_core::lanes::engine::{self, Disposition, Kept, Op, PruneOptions, Report, Step, Why};
 use loom_vcs_core::lanes::history::ChangeTree;
-use loom_vcs_core::lanes::ids::CopyId;
+use loom_vcs_core::lanes::ids::{CopyId, TreeId};
 use loom_vcs_core::lanes::lane::Binding;
 use loom_vcs_core::lanes::memory::{Act, During};
 
-use super::fixture::{Store, TestHistory, run_to};
+use super::fixture::{Store, TestHistory, run_to, text};
 
 fn change_tree<H: TestHistory>(store: &Store<H>) -> ChangeTree {
     let head = store.history.head().unwrap();
@@ -32,6 +32,38 @@ fn an_edit_made_during_divergence_reaches_the_change_once_it_is_resolved<H: Test
     assert_eq!(report.obstruction, None);
     assert_eq!(store.change_file("a.txt").as_deref(), Some("mine"));
     assert_eq!(store.read(copy, "a.txt").as_deref(), Some("mine"));
+}
+
+fn divergent_backups(report: &Report) -> Vec<TreeId> {
+    report.backups.iter().filter(|b| b.why == Why::ChangeDivergent).map(|b| b.tree.clone()).collect()
+}
+
+/// While the change is divergent every operation captures the copy again from the same base. A capture is backed up
+/// when it holds what no backup holds yet: two edits in one divergence give two backups, and an operation with no new
+/// edit gives none.
+fn each_new_edit_during_divergence_is_backed_up_once<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let change = store.change.clone();
+    store.history.set_change(&change, ChangeTree::Divergent);
+
+    store.write(copy, "b.txt", "first");
+    let first = store.lanes().update(copy).unwrap();
+    store.write(copy, "b.txt", "second");
+    let second = store.lanes().update(copy).unwrap();
+    let again = store.lanes().update(copy).unwrap();
+
+    assert_eq!(divergent_backups(&first).len(), 1, "{first:?}");
+    assert_eq!(divergent_backups(&second).len(), 1, "{second:?}");
+    assert_ne!(divergent_backups(&first), divergent_backups(&second));
+    assert!(divergent_backups(&again).is_empty(), "nothing new to back up: {again:?}");
+    let trees = store.history.trees();
+    let held = |bytes: &str| {
+        let holds =
+            |tree: &&TreeId| trees.file(tree, "b.txt").unwrap().map(|f| text(f.bytes)).as_deref() == Some(bytes);
+        store.history.backups().iter().filter(holds).count()
+    };
+    assert_eq!((held("first"), held("second")), (1, 1), "each edit is in one backup");
 }
 
 /// A write into a retired generation after the update that retired it reaches the change at the next operation,
@@ -178,6 +210,7 @@ crate::on_both_histories!(
 
 crate::on_memory_history!(
     an_edit_made_during_divergence_reaches_the_change_once_it_is_resolved,
+    each_new_edit_during_divergence_is_backed_up_once,
     a_generation_is_kept_while_its_change_is_divergent_and_freed_once_it_resolves,
     a_late_write_a_divergent_change_could_not_take_is_captured_again_once_it_resolves,
 );

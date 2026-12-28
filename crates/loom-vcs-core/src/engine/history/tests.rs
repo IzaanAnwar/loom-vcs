@@ -279,6 +279,9 @@ impl History for Lagging {
     fn publish(&mut self, base: &Head, edit: Edit) -> Result<Published> {
         self.history.publish(base, edit)
     }
+    fn holds_backup(&self, tree: &TreeId) -> Result<bool> {
+        self.history.holds_backup(tree)
+    }
     fn sweep_if_due(&mut self) -> Result<()> {
         Ok(())
     }

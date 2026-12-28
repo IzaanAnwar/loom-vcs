@@ -229,6 +229,10 @@ impl History for JjTestHistory {
         }
     }
 
+    fn holds_backup(&self, tree: &TreeId) -> loom_vcs_core::Result<bool> {
+        self.history.holds_backup(tree)
+    }
+
     fn sweep_if_due(&mut self) -> loom_vcs_core::Result<()> {
         self.history.sweep_if_due()
     }

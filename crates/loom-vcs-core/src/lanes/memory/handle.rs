@@ -120,6 +120,11 @@ impl Outside {
         self.state.borrow_mut().move_away(place, generation)
     }
 
+    /// Another process exchanges what is at the copy's name with what is in a slot, as a second publisher would.
+    pub fn exchange(&self, place: &Binding, generation: GenId) -> Result<()> {
+        self.state.borrow_mut().exchange(place, generation)
+    }
+
     /// No read of `path` in `generation` can open it from now on.
     pub fn make_unreadable(&self, generation: &Binding, path: &str) -> Result<()> {
         self.state.borrow_mut().make_unreadable(generation, path)
@@ -222,6 +227,10 @@ impl CopyBackend for MemoryBackend {
         paths: &BTreeSet<String>,
     ) -> Result<TreeId> {
         self.state.borrow_mut().capture_paths(trees, generation, since, paths)
+    }
+
+    fn entry_at_name(&self, place: &Binding) -> Result<Option<Binding>> {
+        self.state.borrow().entry_at_name(place)
     }
 
     fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, mode: Capture) -> Result<TreeId> {

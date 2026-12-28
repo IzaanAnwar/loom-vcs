@@ -1,11 +1,12 @@
 //! Publishing while other writers move the change and other processes take slots.
 
 use loom_vcs_core::lanes::decide::Obstruction;
+use loom_vcs_core::lanes::decide::publish::LOST_BEFORE_LOCK;
 use loom_vcs_core::lanes::engine::{Op, Step, Why};
 use loom_vcs_core::lanes::history::ChangeTree;
 use loom_vcs_core::lanes::ids::GenId;
 
-use super::fixture::{Store, TestHistory, run_to};
+use super::fixture::{MemoryStore, Store, TestHistory, run_to};
 
 /// Another copy of the same change saves an edit after this copy chose the tree to build, before it recorded the
 /// publish: this copy builds again, so it never publishes a tree the change already moved past.
@@ -23,22 +24,27 @@ fn a_change_another_copy_moves_during_the_build_is_built_again<H: TestHistory>()
     store.assert_no_leak(copy);
 }
 
-/// A change that keeps moving cannot starve the copy: after a few rebuilds the publisher lock holds it still.
-fn a_change_that_keeps_moving_is_published_after_a_bounded_number_of_rebuilds<H: TestHistory>() {
-    let mut store = Store::<H>::with(&[("a.txt", "1")]);
+/// A change another writer moves before every publish that does not hold the publisher lock: only that lock can end
+/// the races. After a few rebuilds the copy holds it until the publish is recorded, so it builds at most once more than
+/// the rebuilds it makes before taking the lock.
+#[test]
+fn a_change_that_keeps_moving_is_published_after_a_bounded_number_of_rebuilds() {
+    let mut store = MemoryStore::with(&[("a.txt", "1")]);
     let copy = store.create("main");
+    let place = store.lane(copy).place;
     store.move_change(&[("a.txt", "2")]);
     let change = store.change.clone();
-    for n in 0..10 {
-        let tree = store.tree(&[("a.txt", &format!("moved {n}"))]);
-        store.history.race(&change, ChangeTree::One(tree));
-    }
+    let before = store.outside.area_view(&place).unwrap().built.len();
+    store.history.keep_moving(&change, 64);
 
     let report = store.lanes().update(copy).unwrap();
     assert!(report.published && report.obstruction.is_none(), "{report:?}");
-    assert!(store.read(copy, "a.txt").unwrap().starts_with("moved"), "a tree the change moved to is published");
+    let builds = store.outside.area_view(&place).unwrap().built.len() - before;
+    assert!(builds <= LOST_BEFORE_LOCK as usize + 1, "{builds} builds for one update");
+
+    store.history.keep_moving(&change, 0);
     store.lanes().update(copy).unwrap();
-    assert_eq!(store.read(copy, "a.txt"), store.change_file("a.txt"), "once the races end, the copy catches up");
+    assert_eq!(store.read(copy, "moving"), store.change_file("moving"), "once the races end, the copy catches up");
     store.assert_no_leak(copy);
 }
 
@@ -72,6 +78,5 @@ fn slots_taken_by_another_process_leave_the_copy_as_it_was<H: TestHistory>() {
 
 crate::on_both_histories!(
     a_change_another_copy_moves_during_the_build_is_built_again,
-    a_change_that_keeps_moving_is_published_after_a_bounded_number_of_rebuilds,
     slots_taken_by_another_process_leave_the_copy_as_it_was,
 );

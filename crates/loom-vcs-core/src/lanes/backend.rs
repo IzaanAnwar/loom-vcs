@@ -57,6 +57,8 @@ pub trait CopyBackend {
     fn observe(&mut self, place: &Binding, pending: &Pending) -> Result<Evidence>;
     /// Flushes, then matches what is at the name against the live generation, which counts as `Prior`.
     fn observe_name(&mut self, place: &Binding, live: Option<&Gen>) -> Result<Found>;
+    /// The entry at the copy's name, whoever made it, so lane code can back up and record one loom did not make.
+    fn entry_at_name(&self, place: &Binding) -> Result<Option<Binding>>;
 
     /// Reads a generation's tracked files, and its untracked files that are not ignored, into a tree: an ignore rule or
     /// a declared cache never hides a tracked file. A file absent now but present in `since` is a deletion only while

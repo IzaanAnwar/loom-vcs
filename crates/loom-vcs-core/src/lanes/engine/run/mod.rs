@@ -1,10 +1,10 @@
-//! One operation on a copy as a run of steps, in the order the model checker proved. Each step is one durable save or
-//! one backend act; a run stopped between any two leaves what recovery expects. This module starts a run and
+//! One operation on a copy as a run of steps. Each step is one durable save or one backend act, or an observation; a
+//! run stopped between any two leaves what recovery expects. This module starts a run and
 //! observes; `publishing` builds, acts and records.
 
 mod publishing;
 
-pub(super) use self::publishing::abandoned;
+pub(super) use self::publishing::{abandoned, retire};
 
 use std::time::Instant;
 
@@ -13,7 +13,7 @@ use super::transact::{self, Change};
 use super::{Backup, Behind, Chain, Op, Report, Why, lane_at, wanted_tree};
 use crate::lanes::backend::{CopyBackend, CopyLock};
 use crate::lanes::decide::recovery::{self, Recovery};
-use crate::lanes::decide::{Obstruction, publish};
+use crate::lanes::decide::{Found, Obstruction, publish};
 use crate::lanes::dirty::Dirty;
 use crate::lanes::history::{ChangeTree, History, PublisherLock};
 use crate::lanes::ids::{CopyId, GenId, TreeId};
@@ -63,6 +63,8 @@ pub struct Paused {
     finish_with: Option<Obstruction>,
     /// A publish an earlier run left pending is being recovered; the op itself runs after it.
     recovering: bool,
+    /// The acts done again for the pending record, each at most once.
+    reacted: Vec<Step>,
     report: Report,
     /// Builds made again because the change moved before the publish was recorded.
     rebuilds: u32,
@@ -103,6 +105,7 @@ impl<'a> Run<'a> {
             archive_slot: None,
             finish_with: None,
             recovering: false,
+            reacted: vec![],
             report: Report::default(),
             rebuilds: 0,
             publisher: None,
@@ -280,16 +283,26 @@ impl<'a> Run<'a> {
                 self.state.finish_with = obstruction;
                 Some(Step::Finish)
             }
-            Recovery::PublishAgain | Recovery::RenameAgain => Some(Step::Act),
+            Recovery::PublishAgain | Recovery::RenameAgain => self.act_again(Step::Act),
             Recovery::RetireNext(obstruction) => {
                 self.state.finish_with = Some(obstruction);
                 Some(Step::RetireNext)
             }
             Recovery::DropNext => Some(Step::DropNext),
-            Recovery::SwapBackThenRetireNext(_) => Some(Step::SwapBack),
-            Recovery::RenameForeignBack => Some(Step::RenameBack),
+            Recovery::SwapBackThenRetireNext(_) => self.act_again(Step::SwapBack),
+            Recovery::RenameForeignBack => self.act_again(Step::RenameBack),
             Recovery::Refuse(obstruction) => self.stop(obstruction),
         })
+    }
+
+    /// Does an act again for the pending record, once per kind of act. Another process that undoes it again could
+    /// hold the run forever, so the publish is left pending, and reported, for the next operation.
+    fn act_again(&mut self, step: Step) -> Option<Step> {
+        if self.state.reacted.contains(&step) {
+            return self.stop(Obstruction::Contended);
+        }
+        self.state.reacted.push(step);
+        Some(step)
     }
 
     fn ready(&mut self) -> Result<Option<Step>> {
@@ -299,28 +312,51 @@ impl<'a> Run<'a> {
         }
         let lane = self.lane()?;
         if self.state.op == Op::Create {
-            return Ok(match lane.state {
-                LaneState::Reserved => {
-                    match wanted_tree(self.history.change_tree(&self.history.head()?, &lane.change)?) {
-                        Ok(tree) => {
-                            self.state.target = Some(tree);
-                            Some(Step::Build)
-                        }
-                        Err(obstruction) => self.stop(obstruction),
-                    }
-                }
-                LaneState::Active => None,
-                LaneState::Archived => self.stop(Obstruction::NotActive),
-            });
+            return match lane.state {
+                LaneState::Reserved => self.ready_to_create(&lane),
+                LaneState::Active => self.done(),
+                LaneState::Archived => Ok(self.stop(Obstruction::NotActive)),
+            };
         }
-        if self.state.op == Op::Archive && lane.state == LaneState::Archived {
-            return Ok(None);
+        match (self.state.op, lane.state) {
+            (Op::Archive, LaneState::Archived) => return self.done(),
+            (Op::Archive, LaneState::Reserved) => return self.close_reserved(),
+            _ => {}
         }
         let at_name = self.backend.observe_name(&lane.place, lane.live.as_ref())?;
         Ok(match publish::check_ready(&lane, at_name) {
             Ok(()) => Some(Step::Save),
             Err(obstruction) => self.stop(obstruction),
         })
+    }
+
+    /// A create builds only while nothing is at the copy's name. Its rename never replaces, so a build made while the
+    /// name is taken would only retire again, a whole generation on every retry.
+    fn ready_to_create(&mut self, lane: &Lane) -> Result<Option<Step>> {
+        if self.backend.observe_name(&lane.place, None)? != Found::Absent {
+            return Ok(self.stop(Obstruction::ForeignAtName));
+        }
+        Ok(match wanted_tree(self.history.change_tree(&self.history.head()?, &lane.change)?) {
+            Ok(tree) => {
+                self.state.target = Some(tree);
+                Some(Step::Build)
+            }
+            Err(obstruction) => self.stop(obstruction),
+        })
+    }
+
+    /// Archives a copy whose create never published. Recovery ran first, so nothing is pending, and no generation of
+    /// loom's was ever live at the name: what the create built is retired in its slot or recorded as abandoned, for a
+    /// prune. Whatever another process put at the name stays there, and the name is free for another copy.
+    fn close_reserved(&mut self) -> Result<Option<Step>> {
+        self.save_lane(|c, mut lane| {
+            if lane.pending.is_some() {
+                return Err(Error::Refused("a publish is pending".into()));
+            }
+            lane.state = LaneState::Archived;
+            c.put(&lane)
+        })?;
+        self.done()
     }
 }
 

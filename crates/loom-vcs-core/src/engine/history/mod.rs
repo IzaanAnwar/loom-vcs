@@ -191,6 +191,12 @@ impl History for JjHistory {
         }
     }
 
+    /// A scan of the head's backups. Only a capture made while its change is divergent asks, once per operation
+    /// until a person picks a commit.
+    fn holds_backup(&self, tree: &TreeId) -> Result<bool> {
+        Ok(self.backups()?.contains(tree))
+    }
+
     fn publish(&mut self, base: &Head, edit: Edit) -> Result<Published> {
         let version = version_of(base)?;
         let held = self.publisher.clone();

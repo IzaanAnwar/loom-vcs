@@ -9,7 +9,7 @@
 //! - `trie`, `lane_store`: every lane of a store as one persistent value an operation names; `records`: that value
 //!   with the rest a store's head names besides its history.
 //! - `decide`: the protocol's decisions as pure functions, shared by the engine and the model checker.
-//! - `engine`: create, update, archive, save, recover and prune, as runs of the model's steps.
+//! - `engine`: create, update, archive, save, recover, abandon and prune, as runs of steps.
 //! - `dirty`, `journal`: what a save must read, mapped from the paths a hook reports, and kept until a save publishes
 //!   it.
 //! - `history`, `backend`: what lane code needs from the operation log and from where generations live; `memory`:

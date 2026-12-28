@@ -1,6 +1,8 @@
-//! The model checker's proof of the lane protocol. Each model explores every interleaving of the protocol's steps with
-//! kills, power cuts and the outside world. The full protocol must hold every property; each weakened protocol, with
-//! one guard removed, must break one, which shows the guard is needed.
+//! Model checks of the lane protocol. Each model is its own copy of the protocol's steps, deciding with the library's
+//! `decide` functions, and explores every interleaving of those steps with kills, power cuts and the outside world. The
+//! full protocol must hold every property; each weakened protocol, with one guard removed, must break one, which shows
+//! the guard is needed. Example paths are replayed on the engine, so the copy is held to the code at those paths; run
+//! control the replays do not reach is covered by the engine's own tests.
 
 #[path = "lane_model/divergence.rs"]
 mod divergence;
@@ -40,6 +42,8 @@ const FULL: PublishModel = PublishModel {
     replaces: 0,
     moves: 1,
     writes: 1,
+    swaps: 0,
+    abandon: false,
     cuts: true,
 };
 
@@ -91,6 +95,23 @@ fn the_publish_protocol_holds_through_kills_power_cuts_and_foreign_entries() {
     }
 }
 
+/// An archive of a copy whose create never published ends archived from each state the create can leave, with the
+/// name free of loom's generations and every foreign entry where its maker put it.
+#[test]
+fn an_archive_closes_a_copy_whose_create_never_published() {
+    let model = PublishModel { scenario: Scenario::ArchiveReserved, ..FULL };
+    holds(model, &["recovers from a fault", "a reserved copy archived"]);
+}
+
+/// What stops a copy, a person may abandon: nothing loom did not make is moved or freed, no generation of loom's is
+/// left where no prune frees it, and every byte written stays where a capture finds it.
+#[test]
+fn a_copy_a_person_abandons_keeps_every_foreign_entry_and_every_write() {
+    for scenario in SCENARIOS {
+        holds(PublishModel { scenario, abandon: true, faults: 1, ..FULL }, &["abandoned"]);
+    }
+}
+
 /// Bounds the full model cannot afford, each in a model of its own with the outside world cut to what reaches it.
 #[test]
 fn the_publish_protocol_holds_at_the_bounds_of_each_case() {
@@ -103,6 +124,8 @@ fn the_publish_protocol_holds_at_the_bounds_of_each_case() {
         replaces: 0,
         moves: 0,
         writes: 0,
+        swaps: 0,
+        abandon: false,
         cuts: true,
     };
     let cases = [
@@ -115,6 +138,7 @@ fn the_publish_protocol_holds_at_the_bounds_of_each_case() {
             PublishModel { scenario: Scenario::SaveOverPending, writes: 1, moves: 1, faults: 1, ..quiet },
             "a save meets a pending publish",
         ),
+        (PublishModel { swaps: 2, writes: 1, faults: 1, ..quiet }, "contended"),
     ];
     // One act of the outside world, which a person can clear; three plants, cleared too, are the collisions above.
     let cleared = SCENARIOS.into_iter().flat_map(|scenario| {
@@ -171,6 +195,9 @@ fn the_engine_follows_the_model_on_each_example<H: TestHistory>() {
         (PublishModel { scenario: Scenario::Create, faults: 1, plants: 1, ..quiet }, "recovers from a fault"),
         (PublishModel { scenario: Scenario::Save, faults: 1, writes: 1, moves: 1, ..quiet }, "recovers from a fault"),
         (PublishModel { scenario: Scenario::Save, takes: 1, ..quiet }, "obstructed by a taken name"),
+        (PublishModel { swaps: 2, ..quiet }, "contended"),
+        (PublishModel { takes: 1, abandon: true, ..quiet }, "abandoned"),
+        (PublishModel { scenario: Scenario::Create, takes: 1, abandon: true, ..quiet }, "abandoned"),
     ];
     for (model, example) in cases {
         let path = path_to(model, example).into_vec();
