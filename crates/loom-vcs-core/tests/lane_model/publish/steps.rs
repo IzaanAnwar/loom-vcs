@@ -212,7 +212,7 @@ fn ready(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
             w.closed_reserved = true;
             return finished(w);
         }
-        (Op::Update, state) if state != LaneState::Active => return None,
+        (Op::Update, state) if state != LaneState::Active => return obstruct(w, Obstruction::NotActive),
         _ => {}
     }
     let live = w.lane.live.map(|(g, _)| g);
