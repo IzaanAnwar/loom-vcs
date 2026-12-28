@@ -221,7 +221,8 @@ impl CopyBackend for State {
 
     /// Memory sees every holder.
     fn holders(&mut self, generation: &Gen) -> Result<Holders> {
-        Ok(Holders { seen: self.generation(&generation.binding)?.holders.clone(), complete: true })
+        let read = self.generation(&generation.binding)?;
+        Ok(Holders { seen: read.holders.clone(), complete: !read.holders_hidden })
     }
 
     fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<(Location, String)> {

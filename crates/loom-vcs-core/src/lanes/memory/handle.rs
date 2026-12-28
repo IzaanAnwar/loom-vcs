@@ -148,6 +148,12 @@ impl Outside {
         self.state.borrow_mut().hold(generation, how)
     }
 
+    /// From now on a look at the generation's holders cannot inspect every process, as for a user who may not read
+    /// other users' processes.
+    pub fn hide_holders(&self, generation: &Binding) -> Result<()> {
+        self.state.borrow_mut().hide_holders(generation)
+    }
+
     pub fn release(&self, generation: &Binding) -> Result<()> {
         self.state.borrow_mut().release(generation)
     }

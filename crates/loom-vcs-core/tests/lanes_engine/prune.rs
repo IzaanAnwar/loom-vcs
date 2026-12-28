@@ -71,6 +71,22 @@ fn a_deletion_made_before_the_prune_is_recorded() {
     assert_eq!(store.change_file("b.txt"), None);
 }
 
+/// A look that could not inspect every process is never taken as "nobody holds it": the generation is kept and its
+/// holders reported as unknown, unless held is given.
+#[test]
+fn a_generation_whose_holders_could_not_all_be_seen_is_kept_unless_held_is_given() {
+    let (mut store, copy, old) = retired_one();
+    store.outside.hide_holders(&old).unwrap();
+    let report = one(&mut store, copy);
+    assert_eq!(report.disposition, Disposition::Kept(Kept::HoldersUnknown));
+    assert!(report.holders.seen.is_empty() && !report.holders.complete, "{report:?}");
+    assert_eq!(store.retired(copy).len(), 1);
+
+    let report = run(&mut store, copy, true);
+    assert_eq!(report.generations[0].disposition, Disposition::Freed, "{report:?}");
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
+}
+
 #[test]
 fn a_generation_a_process_uses_is_skipped_unless_held_is_given() {
     let (mut store, copy, old) = retired_one();

@@ -74,6 +74,8 @@ pub enum Disposition {
 pub enum Kept {
     /// A process was seen using it; `--held` frees it anyway.
     HeldBy,
+    /// Some processes could not be inspected, so one of them may be using it; `--held` frees it anyway.
+    HoldersUnknown,
     /// Something else was in its slot, and was put back.
     IdentityMismatch {
         found: Binding,
@@ -97,7 +99,7 @@ pub enum Kept {
 /// What a prune may override.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PruneOptions {
-    /// Frees generations a process was seen using.
+    /// Frees generations a process was seen using, or that a process loom could not inspect may be using.
     pub held: bool,
 }
 
@@ -342,8 +344,16 @@ impl<'a> Pruning<'a> {
         let next = prune::next(flight.retired.prune, location);
         if let Next::Move(_) | Next::Capture(_) = next {
             flight.report.holders = self.backend.holders(&flight.retired.generation)?;
-            if !flight.report.holders.seen.is_empty() && !self.state.options.held {
-                return Ok(Done::Finished(Disposition::Kept(Kept::HeldBy)));
+            // A view that missed some processes is never taken as "nobody holds it".
+            let holders = &flight.report.holders;
+            let kept = match (holders.seen.is_empty(), holders.complete) {
+                _ if self.state.options.held => None,
+                (false, _) => Some(Kept::HeldBy),
+                (true, false) => Some(Kept::HoldersUnknown),
+                (true, true) => None,
+            };
+            if let Some(kept) = kept {
+                return Ok(Done::Finished(Disposition::Kept(kept)));
             }
             flight.report.size_before = Some(self.backend.size(&flight.retired.generation)?);
         }

@@ -145,6 +145,8 @@ pub(super) struct Generation {
     /// Whether a prune removed the files of the base. Their bytes are in the store, so a capture saved them.
     pub base_removed: bool,
     pub holders: Vec<Holder>,
+    /// Some processes using it cannot be inspected, so a view of its holders is incomplete.
+    pub holders_hidden: bool,
     /// The area of the copy that built it; `None` for an entry loom did not make.
     pub area: Option<u64>,
     /// Counts writes; `captured` is the count a saved capture held.
@@ -161,6 +163,7 @@ impl Generation {
             unreadable: BTreeSet::new(),
             base_removed: false,
             holders: vec![],
+            holders_hidden: false,
             area: None,
             epoch: Epoch(0),
             captured: Epoch(0),
@@ -493,6 +496,12 @@ impl State {
     pub fn hold(&mut self, generation: &Binding, how: HeldBy) -> Result<()> {
         let holder = Holder { pid: 1, command: "writer".into(), how };
         self.generation_mut(generation)?.holders.push(holder);
+        Ok(())
+    }
+
+    /// From now on a look at the generation's holders cannot inspect every process.
+    pub fn hide_holders(&mut self, generation: &Binding) -> Result<()> {
+        self.generation_mut(generation)?.holders_hidden = true;
         Ok(())
     }
 

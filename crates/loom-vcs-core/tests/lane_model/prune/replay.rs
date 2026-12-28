@@ -395,6 +395,7 @@ fn engine_ended(disposition: &Disposition) -> Ended {
         }
         Disposition::Kept(why) => Ended::Kept(match why {
             EngineKept::HeldBy => "held",
+            EngineKept::HoldersUnknown => "holders unknown",
             EngineKept::Moved => "moved",
             EngineKept::IdentityMismatch { .. } => "identity mismatch",
             EngineKept::CapturedMeanwhile => "captured meanwhile",
