@@ -200,6 +200,39 @@ fn kill_everywhere(
     killed
 }
 
+/// The leases and the processes holding each entry of `dir`, for a failure to show why a lease was refused.
+fn who_holds(dir: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let entries: Vec<(PathBuf, u64)> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| (e.path(), e.metadata().map(|m| m.ino()).unwrap_or(0)))
+        .collect();
+    let mut out = format!("entries: {entries:?}\n");
+    let locks = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+    for line in locks.lines() {
+        if entries.iter().any(|(_, ino)| line.contains(&format!(":{ino} "))) {
+            out.push_str(&format!("lock: {line}\n"));
+        }
+    }
+    for proc in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let comm = std::fs::read_to_string(proc.path().join("comm")).unwrap_or_default();
+        for fd in std::fs::read_dir(proc.path().join("fd")).into_iter().flatten().flatten() {
+            if let Ok(target) = std::fs::read_link(fd.path())
+                && target.starts_with(dir)
+            {
+                out.push_str(&format!("open: {:?} {} {target:?}\n", proc.file_name(), comm.trim()));
+            }
+        }
+        if let Ok(maps) = std::fs::read_to_string(proc.path().join("maps")) {
+            for line in maps.lines().filter(|line| line.contains(dir.to_str().unwrap_or("\0"))) {
+                out.push_str(&format!("mapped: {:?} {} {line}\n", proc.file_name(), comm.trim()));
+            }
+        }
+    }
+    out
+}
+
 fn assert_passed(killed: &BTreeSet<String>, expected: &[&str]) {
     let missing: Vec<_> = expected.iter().filter(|p| !killed.contains(**p)).collect();
     assert!(missing.is_empty(), "never killed at {missing:?}; killed at {killed:?}");
@@ -282,11 +315,17 @@ fn a_prune_killed_anywhere_is_finished_by_the_next_and_frees_only_what_was_saved
     };
     let finish = |s: &mut Scratch, copy: CopyId, at: &str| {
         let place = s.lane(copy).place;
-        prune(&mut s.history, &mut s.backend, copy, PruneOptions::default()).unwrap();
+        // The second run frees what the first set aside.
+        let reports: Vec<_> =
+            (0..2).map(|_| prune(&mut s.history, &mut s.backend, copy, PruneOptions::default()).unwrap()).collect();
         let lanes = s.history.head().unwrap().lanes;
         assert_eq!(lanes.retired(s.history.nodes(), copy).unwrap(), vec![], "killed at {at}: every generation freed");
         let prune_area = DiskBackend::prune_path(&place).unwrap();
         assert_eq!(std::fs::read_dir(&prune_area).unwrap().count(), 0, "killed at {at}: the prune area is empty");
+        let freeing = DiskBackend::freeing_path(&place).unwrap();
+        let left = std::fs::read_dir(&freeing).unwrap().count();
+        // The message, and the look at who holds the entries, are made only when the assertion fails.
+        assert_eq!(left, 0, "killed at {at}: everything set aside is freed: {reports:?}\n{}", who_holds(&freeing));
         assert_eq!(s.read(copy, "mine.txt").as_deref(), Some("edit"), "killed at {at}");
         assert_eq!(s.change_file("mine.txt").as_deref(), Some("edit"), "killed at {at}");
         s.assert_no_leak(copy);
@@ -303,10 +342,37 @@ fn a_prune_killed_anywhere_is_finished_by_the_next_and_frees_only_what_was_saved
         "prune.Clear",
         points::PRUNE_SCANNED,
         points::PRUNE_MOVED,
-        points::PRUNE_UNLINK,
+        points::PRUNE_ASIDE_RECORDED,
+        points::PRUNE_SET_ASIDE,
         points::PRUNE_RMDIR,
         points::PRUNE_ROOT,
         "history.publish",
     ];
+    assert_passed(&killed, &expected);
+}
+
+#[test]
+fn a_prune_killed_anywhere_while_it_frees_what_was_set_aside_is_finished_by_the_next() {
+    let prepare = |s: &mut Scratch| {
+        let copy = s.copy_with_a_file();
+        s.move_change("2");
+        assert!(s.lanes().update(copy).unwrap().published);
+        prune(&mut s.history, &mut s.backend, copy, PruneOptions::default()).unwrap();
+        let freeing = DiskBackend::freeing_path(&s.lane(copy).place).unwrap();
+        assert_ne!(std::fs::read_dir(&freeing).unwrap().count(), 0, "the first run set files aside");
+        copy
+    };
+    let finish = |s: &mut Scratch, copy: CopyId, at: &str| {
+        let place = s.lane(copy).place;
+        let report = prune(&mut s.history, &mut s.backend, copy, PruneOptions::default()).unwrap();
+        assert_eq!(report.set_aside.broken, Vec::<String>::new(), "killed at {at}");
+        assert_eq!(report.set_aside.backups, vec![], "killed at {at}: nothing moved since it was saved");
+        let freeing = DiskBackend::freeing_path(&place).unwrap();
+        assert_eq!(std::fs::read_dir(&freeing).unwrap().count(), 0, "killed at {at}: everything set aside is freed");
+        assert_eq!(s.change_file("mine.txt").as_deref(), Some("edit"), "killed at {at}");
+        s.assert_no_leak(copy);
+    };
+    let killed = kill_everywhere("prune", prepare, finish);
+    let expected = [points::PRUNE_LEASED, points::PRUNE_FREED, points::PRUNE_RECORD_REWRITTEN];
     assert_passed(&killed, &expected);
 }

@@ -274,6 +274,26 @@ pub fn flush_volume(dir: &Dir) -> io::Result<()> {
     platform::flush_volume(dir)
 }
 
+/// Takes a write lease on `file`, which the kernel grants only while no other open file description has the file, a
+/// writable mapping whose descriptor was closed included. `false` when it is refused; an error where the volume or the
+/// kernel gives no leases.
+pub fn take_write_lease(file: &std::fs::File) -> io::Result<bool> {
+    platform::take_write_lease(file.as_raw_fd())
+}
+
+/// Whether `file` still holds the write lease it took: an open by anyone else starts a break that gives it up.
+pub fn holds_write_lease(file: &std::fs::File) -> io::Result<bool> {
+    platform::holds_write_lease(file.as_raw_fd())
+}
+
+/// Whether a user other than the file's owner may write it: its group or other write bits, or, on macOS, an extended
+/// ACL, which can grant a write its bits do not show. A POSIX ACL's grants show in the group bits as its mask.
+pub fn others_may_write(file: &std::fs::File) -> io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = file.metadata()?.permissions().mode();
+    Ok(mode & 0o022 != 0 || platform::has_extended_acl(file.as_raw_fd())?)
+}
+
 /// Raises the soft limit on open descriptors to the hard one: a walk holds one per level, and macOS starts at 256.
 pub fn raise_descriptor_limit() {
     let mut limit = unsafe { std::mem::zeroed::<libc::rlimit>() };

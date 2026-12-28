@@ -1,10 +1,11 @@
 //! Pruning a retired generation: moved from its slot into the prune area under a fresh name, read through the
-//! descriptor that names it, and then only what that read saved, unchanged since, removed bottom up.
+//! descriptor that names it, and then only what that read saved, unchanged since, cleared bottom up: a saved file is
+//! set aside for a later run to free (`freeing`), and a link, a cache's file and an emptied directory are removed.
 //!
-//! A file joins what may be removed only by the identity of the descriptor its bytes were read through, and is removed
-//! only while its ctime is the one recorded then. There is no unlink by descriptor, so the last check and the unlink are
-//! two calls: a file another process of the same user puts at that name in between is the one residue, stated in the
-//! command's help. Loom never changes a mode or a flag to force a removal.
+//! A file joins what may be cleared only by the identity of the descriptor its bytes were read through, and is cleared
+//! only while its ctime is the one recorded then. There is no rename by descriptor, so the last check and the rename
+//! are two calls: a file another process of the same user puts at that name in between is set aside in its place, and
+//! the later run backs up its bytes, which no record holds. Loom never changes a mode or a flag to force a removal.
 
 use std::ffi::{CStr, CString};
 use std::io::{self, Read as _};
@@ -13,6 +14,7 @@ use std::sync::Arc;
 
 use super::area;
 use super::binding::Entry;
+use super::freeing;
 use super::holders::holders_of;
 use super::identity::Identity;
 use super::ignores::{Caches, NoIgnores};
@@ -121,13 +123,16 @@ impl DiskBackend {
         sys::fence(&copy.area.prune).map_err(io)
     }
 
+    /// The processes seen holding the generation. Where the volume grants leases, a process the scan could not inspect
+    /// does not keep it: no file the walk sets aside is freed while anyone else holds it open or mapped.
     pub(super) fn generation_holders(&mut self, generation: &Gen) -> Result<Holders> {
         let identity = super::binding::identity_of(&generation.binding)?;
         let copy = self.copy_of(&identity)?;
-        let holders = match copy.path_of(&identity)? {
+        let mut holders = match copy.path_of(&identity)? {
             Some(path) => holders_of(path),
             None => Holders { seen: vec![], complete: true, sandboxed: false },
         };
+        holders.complete |= self.leases_on(&copy)?;
         points::at(points::PRUNE_SCANNED);
         Ok(holders)
     }
@@ -150,11 +155,15 @@ impl DiskBackend {
         let mut edits: Vec<(String, Option<File>)> = vec![];
         let mut backed_up: Vec<(String, Option<File>)> = vec![];
         let mut seen = std::collections::HashSet::new();
+        let (mut cache_dirs, mut not_cache) = (std::collections::BTreeMap::new(), vec![]);
         let listing = walk_all(root, &rules, &mut |dir, name, listed| {
             let in_cache = listed.class == Class::Cache;
             let to_change = matches!(listed.class, Class::Tracked | Class::Untracked);
             if to_change {
                 seen.insert(listed.path.clone());
+            }
+            if !in_cache {
+                not_cache.push(listed.path.clone());
             }
             // The change takes only what differs from the last capture; a backup takes every ignored file.
             let mut save = |file: File| -> Result<()> {
@@ -167,14 +176,19 @@ impl DiskBackend {
             };
             let Some(birth) = dir.birth_at(name).ok().flatten() else {
                 set.left.push((listed.path.clone(), Left::Unreadable));
+                not_cache.push(listed.path.clone());
                 return Ok(());
             };
             let key = key(listed.stat.ino, birth);
+            if in_cache && listed.stat.kind == Kind::Dir {
+                cache_dirs.insert(listed.path.clone(), key.clone());
+            }
             let captured = match listed.stat.kind {
                 Kind::File if !in_cache => {
                     let (captured, file) = read_admitted(dir, name, &listed.path, &listed.stat, now);
                     if let (Captured::Saved { .. }, Some(file)) = (captured, file) {
                         set.read.insert(key.clone(), file.content_id());
+                        set.paths.insert(key.clone(), listed.path.clone());
                         save(file)?;
                     }
                     captured
@@ -208,6 +222,13 @@ impl DiskBackend {
                 }
             }
         }
+        // A cache directory is set aside whole only when nothing under it is anything but cache.
+        for path in not_cache.iter().chain(tracked.files.keys()) {
+            for (end, _) in path.rmatch_indices('/') {
+                cache_dirs.remove(&path[..end]);
+            }
+        }
+        set.cache_dirs = cache_dirs.into_iter().map(|(path, key)| (key, path)).collect();
         let ignored = match backed_up.is_empty() {
             true => None,
             false => {
@@ -218,16 +239,20 @@ impl DiskBackend {
         Ok(PruneCapture { tree: trees.edit(since, &edits)?, ignored, set })
     }
 
-    /// Walks through the root the run holds: a move of the root during the walk leaves removed what was removed by
-    /// then, all of it saved first.
-    pub(super) fn remove_saved(
+    /// Records what the capture saved, then walks through the root the run holds: a move of the root during the walk
+    /// leaves cleared what was cleared by then, all of it saved and recorded first.
+    pub(super) fn set_aside_saved(
+        &mut self,
         trees: &dyn Trees,
         held: &HeldRoot,
         committed: &PruneCapture,
     ) -> Result<Vec<(String, Left)>> {
         sys::raise_descriptor_limit();
+        let copy = self.copy_of(&held.identity)?;
+        freeing::record_set_aside(&copy.area, &committed.set)?;
+        points::at(points::PRUNE_ASIDE_RECORDED);
         let mount = held.root.stat().map_err(Error::io("stat a generation's root"))?.mount;
-        let mut walk = Removal { mount, trees, committed, left: vec![] };
+        let mut walk = Removal { mount, trees, committed, freeing: &copy.area.freeing, left: vec![] };
         walk.under(&held.root, "")?;
         Ok(walk.left)
     }
@@ -322,17 +347,20 @@ fn read_admitted(dir: &Dir, name: &CStr, path: &str, listed: &Stat, now: i128) -
     attempt().unwrap_or((Captured::Left(Left::Unreadable), None))
 }
 
-/// One delete walk: the generation's mount, and the committed capture whose set and trees decide what goes.
+/// One clearing walk: the generation's mount, the committed capture whose set and trees decide what goes, and where
+/// saved files are set aside.
 struct Removal<'a> {
     mount: u64,
     trees: &'a dyn Trees,
     committed: &'a PruneCapture,
+    freeing: &'a Dir,
     left: Vec<(String, Left)>,
 }
 
 impl Removal<'_> {
-    /// Removes, bottom up, what the set saved and has not changed since, and of files only those whose content the
-    /// committed trees hold, never through a link or into another mount.
+    /// Clears, bottom up, what the set saved and has not changed since, and of files only those whose content the
+    /// committed trees hold, never through a link or into another mount. A directory of nothing but cache is set
+    /// aside whole, unwalked.
     fn under(&mut self, dir: &Dir, rel: &str) -> Result<()> {
         let names = match dir.names() {
             Ok(names) => names,
@@ -371,7 +399,11 @@ impl Removal<'_> {
                 self.left.push((path, why));
                 continue;
             }
-            let removed = if directory {
+            let whole_cache = key.as_ref().filter(|key| directory && self.committed.set.cache_dirs.contains_key(*key));
+            let removed = if let Some(key) = whole_cache {
+                points::at_entry(points::PRUNE_SET_ASIDE, &path);
+                dir.rename_no_replace(&name, self.freeing, &freeing::name_of(key)?)
+            } else if directory {
                 let child = match dir.open_at(&name) {
                     Ok(child) => child,
                     Err(e) if sys::is_missing(&e) => continue,
@@ -391,6 +423,9 @@ impl Removal<'_> {
                 }
                 points::at_entry(points::PRUNE_RMDIR, &path);
                 dir.rmdir_at(&name)
+            } else if let Some(key) = key.as_ref().filter(|_| stat.kind == Kind::File && held == Held::Saved) {
+                points::at_entry(points::PRUNE_SET_ASIDE, &path);
+                self.set_aside(dir, &name, &freeing::name_of(key)?, stat.ino)
             } else {
                 points::at_entry(points::PRUNE_UNLINK, &path);
                 dir.unlink_at(&name)
@@ -405,9 +440,24 @@ impl Removal<'_> {
     }
 }
 
-/// Why a removal left an entry, from the error it met.
-fn left_by(e: &io::Error) -> Left {
+impl Removal<'_> {
+    /// Renames a saved file into `freeing/` under its identity's name. A file already there by that name is this same
+    /// file under another of its names, so this name only goes.
+    fn set_aside(&self, dir: &Dir, name: &CStr, aside: &CStr, ino: u64) -> io::Result<()> {
+        match dir.rename_no_replace(name, self.freeing, aside) {
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => match self.freeing.stat_at(aside)? {
+                Some(there) if there.ino == ino => dir.unlink_at(name),
+                _ => Err(e),
+            },
+            renamed => renamed,
+        }
+    }
+}
+
+/// Why a removal left an entry, from the error it met. An open that would wait on another's lease meets a file in use.
+pub(super) fn left_by(e: &io::Error) -> Left {
     match e.raw_os_error() {
+        Some(libc::EWOULDBLOCK) => Left::InUse,
         Some(libc::ENOTEMPTY | libc::EEXIST) => Left::NotEmpty,
         Some(errno @ (libc::EACCES | libc::EPERM)) => Left::Denied { errno },
         Some(libc::EBUSY) => Left::Busy,

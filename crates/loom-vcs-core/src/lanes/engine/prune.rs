@@ -2,6 +2,10 @@
 //! slot into the prune area, saved, recorded as `Removing`, cleared of what was saved and has not changed since, and
 //! its root removed. Every run resumes from what it finds, by the rows of `decide::prune::next`.
 //!
+//! A file the walk may remove is set aside, not unlinked, and each run first frees what earlier runs set aside: the time
+//! between the two lets any open whose path lookup began before the move finish, and the bytes a later run unlinks are
+//! read and compared with the bytes saved while no other process holds the file.
+//!
 //! A prune is a run of steps, as a lane operation is: it can pause between two steps, letting go of the store while
 //! keeping its locks, and a run dropped between two steps is a process stopped there. The copy lock is held only for
 //! the guards, the move and the commits. The prune lock is held for the whole run, so lane operations on the copy go
@@ -16,7 +20,7 @@ use super::area::{self, Found};
 use super::transact::{self, Saved};
 use super::{Backup, Why, lane_at};
 use crate::lanes::backend::{
-    CopyBackend, CopyLock, Holders, Located, Moved, PruneCapture, PruneRoot, RootRemoval, Size,
+    CopyBackend, CopyLock, FreedAside, Holders, Located, Moved, PruneCapture, PruneRoot, RootRemoval, Size,
 };
 use crate::lanes::decide::prune::{self, Capture, Left, Next, State as PruneState};
 use crate::lanes::history::History;
@@ -32,7 +36,24 @@ pub struct PruneReport {
     pub archive: Option<ArchiveOutcome>,
     /// Entries of the prune area no record names, and entries loom did not make that the sweep backed up.
     pub found: Vec<Found>,
+    /// What this run did with what earlier runs set aside.
+    pub set_aside: SetAsideReport,
     pub generations: Vec<GenerationReport>,
+}
+
+/// What a run did with what earlier runs set aside.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SetAsideReport {
+    pub freed: u64,
+    /// Entries that stay, by name, with why.
+    pub left: Vec<(String, Left)>,
+    /// Entries something opened inside the set-aside area while they were freed, which loom's contract leaves out of
+    /// scope: each is named, so a person can look.
+    pub broken: Vec<String>,
+    /// The size of what is still set aside, for the next run to free.
+    pub waiting: u64,
+    /// The backup of bytes that moved since they were set aside, or that no record names.
+    pub backups: Vec<Backup>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,7 +148,7 @@ pub enum PruneStep {
     Capture,
     /// Under the copy lock: the capture saved and the state `Removing`, only while the record is as the read found it.
     Commit,
-    /// Without the copy lock: only what the capture saved, unchanged since, removed.
+    /// Without the copy lock: only what the capture saved, unchanged since, set aside.
     Remove,
     /// Under the copy lock: the state `RootRemoving`, then the root removed while empty.
     RemoveRoot,
@@ -215,7 +236,8 @@ enum Done {
 }
 
 impl<'a> Pruning<'a> {
-    /// Takes the prune lock, sweeps the copy's area under the copy lock, and queues its retired generations.
+    /// Takes the prune lock, sweeps the copy's area under the copy lock, frees what earlier runs set aside, and queues
+    /// the copy's retired generations.
     pub fn start(
         history: &'a mut dyn History,
         backend: &'a mut dyn CopyBackend,
@@ -230,6 +252,7 @@ impl<'a> Pruning<'a> {
             let found = area::sweep(history, backend, copy)?;
             (found, history.head()?.lanes.retired(history.nodes(), copy)?)
         };
+        let set_aside = free_set_aside(history, backend, &place)?;
         queue.reverse();
         let state = PausedPrune {
             copy,
@@ -239,7 +262,7 @@ impl<'a> Pruning<'a> {
             copy_lock: None,
             queue,
             current: None,
-            report: PruneReport { copy, archive: None, found, generations: vec![] },
+            report: PruneReport { copy, archive: None, found, set_aside, generations: vec![] },
         };
         Ok(Self { history, backend, state })
     }
@@ -333,7 +356,7 @@ impl<'a> Pruning<'a> {
                     return Ok(Done::Finished(Disposition::Kept(Kept::MovedOut)));
                 }
                 let trees = self.history.trees();
-                let left = self.backend.remove_captured(trees, &root, &flight.retired.generation, &committed)?;
+                let left = self.backend.set_aside_captured(trees, &root, &flight.retired.generation, &committed)?;
                 if left.is_empty() {
                     Done::Next(Stage::RemoveRoot(root))
                 } else {
@@ -491,6 +514,28 @@ impl<'a> Pruning<'a> {
             .retired_generation(self.history.nodes(), self.state.copy, retired.generation.id)?
             .ok_or_else(|| vanished(retired))
     }
+}
+
+/// Frees what earlier runs set aside, without the copy lock, since it reads every set-aside file. What came back to be
+/// backed up is committed under the copy lock before the backend records it saved, so no entry is freed on a backup
+/// that a crash lost.
+fn free_set_aside(history: &mut dyn History, backend: &mut dyn CopyBackend, place: &Binding) -> Result<SetAsideReport> {
+    let FreedAside { freed, left, backup, saved, broken, waiting } =
+        backend.free_set_aside(history.trees_mut(), place)?;
+    let mut backups = vec![];
+    if let Some(tree) = backup {
+        let backup = Backup { tree, why: Why::SetAside };
+        {
+            let _lock = backend.lock_copy(place)?;
+            transact::save(history, |c| {
+                c.backups.push(backup.clone());
+                Ok(())
+            })?;
+        }
+        backend.saved_aside(place, &saved)?;
+        backups.push(backup);
+    }
+    Ok(SetAsideReport { freed, left, broken, waiting, backups })
 }
 
 /// What a commit did.

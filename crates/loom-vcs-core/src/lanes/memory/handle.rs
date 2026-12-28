@@ -7,8 +7,8 @@ use std::rc::Rc;
 use super::world::{Act, AreaView, During, State};
 use crate::Result;
 use crate::lanes::backend::{
-    AreaItem, Capture, CopyBackend, CopyLock, Epoch, HeldBy, Holders, Located, Moved, PruneCapture, PruneRoot,
-    RootRemoval, Size,
+    AreaItem, Capture, CopyBackend, CopyLock, Epoch, FreedAside, HeldBy, Holders, Located, Moved, PruneCapture,
+    PruneRoot, RootRemoval, SavedAside, Size,
 };
 use crate::lanes::decide::Found;
 use crate::lanes::decide::prune::Left;
@@ -78,6 +78,16 @@ impl Outside {
     /// A writer writing into a generation it holds, wherever that generation now is.
     pub fn write(&self, generation: &Binding, path: &str, bytes: Option<&[u8]>) -> Result<()> {
         self.state.borrow_mut().write(generation, path, bytes)
+    }
+
+    /// A process that held a file open since before a prune set it aside writes into it.
+    pub fn write_set_aside(&self, place: &Binding, path: &str, bytes: &[u8]) -> Result<()> {
+        self.state.borrow_mut().write_set_aside(place, path, bytes)
+    }
+
+    /// The paths of what the copy's prunes set aside and no run freed yet.
+    pub fn set_aside_paths(&self, place: &Binding) -> Result<Vec<String>> {
+        self.state.borrow().set_aside_paths(place)
     }
 
     /// Another process moves the copy away and puts its own entry, holding `files`, at the name.
@@ -281,14 +291,22 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().capture_for_prune(trees, root, generation, since, mode)
     }
 
-    fn remove_captured(
+    fn set_aside_captured(
         &mut self,
         trees: &dyn Trees,
         root: &PruneRoot,
         generation: &Gen,
         committed: &PruneCapture,
     ) -> Result<Vec<(String, Left)>> {
-        self.state.borrow_mut().remove_captured(trees, root, generation, committed)
+        self.state.borrow_mut().set_aside_captured(trees, root, generation, committed)
+    }
+
+    fn free_set_aside(&mut self, trees: &mut dyn Trees, place: &Binding) -> Result<FreedAside> {
+        self.state.borrow_mut().free_set_aside(trees, place)
+    }
+
+    fn saved_aside(&mut self, place: &Binding, saved: &[SavedAside]) -> Result<()> {
+        self.state.borrow_mut().saved_aside(place, saved)
     }
 
     fn root_in_place(&mut self, place: &Binding, root: &PruneRoot) -> Result<bool> {

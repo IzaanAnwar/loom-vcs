@@ -121,10 +121,12 @@ pub trait CopyBackend {
     /// Whether the root the run holds is still at the name it had in the prune area. One another process moved out is
     /// left whole from then on, wherever it went.
     fn root_in_place(&mut self, place: &Binding, root: &PruneRoot) -> Result<bool>;
-    /// Removes through the root the run holds, bottom up and never through a link or into another mount, only what the
+    /// Clears through the root the run holds, bottom up and never through a link or into another mount, only what the
     /// committed capture's set saved and has not changed since, and of files only those whose bytes its tree or its
-    /// backup holds at their path, or that are under a declared cache. Returns what it left, with why.
-    fn remove_captured(
+    /// backup holds at their path, or that are under a declared cache. A saved file is not unlinked: it is set aside,
+    /// with a record, flushed before it moves, of the content that was saved. A cache's file is removed, and a
+    /// directory that holds nothing but cache is set aside whole. Returns what it left, with why.
+    fn set_aside_captured(
         &mut self,
         trees: &dyn Trees,
         root: &PruneRoot,
@@ -134,6 +136,13 @@ pub trait CopyBackend {
     /// Removes the root the run holds from the prune area, only while it is still at the name it had there and empty,
     /// then flushes the prune area.
     fn remove_root(&mut self, place: &Binding, root: PruneRoot, generation: &Gen) -> Result<RootRemoval>;
+    /// Frees what earlier runs set aside, by `decide::prune::may_free`: a file only while no other process holds it,
+    /// and with the bytes the record says were saved. Bytes that moved since, and entries no record names, come back
+    /// for a backup the caller commits before it calls `saved_aside`.
+    fn free_set_aside(&mut self, trees: &mut dyn Trees, place: &Binding) -> Result<FreedAside>;
+    /// Records that the backup of what `free_set_aside` returned is committed, so a later run frees each entry while
+    /// its bytes are still the ones backed up, and never backs up again an entry no record named.
+    fn saved_aside(&mut self, place: &Binding, saved: &[SavedAside]) -> Result<()>;
     /// Drops the generation from the build log, so that if it comes back a sweep finds an entry loom did not make. Done
     /// for a generation pruned as missing, before its record is cleared.
     fn forget_build(&mut self, place: &Binding, generation: &Gen) -> Result<()>;
@@ -155,7 +164,8 @@ pub trait CopyLock {}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Holders {
     pub seen: Vec<Holder>,
-    /// False when some process could not be inspected.
+    /// False when some process could not be inspected, and nothing else covers what it may hold: where the volume
+    /// grants write leases, the lease taken before each set-aside file is freed does.
     pub complete: bool,
     /// Loom itself runs in a sandbox, which hides other processes from it.
     pub sandboxed: bool,
@@ -254,8 +264,40 @@ pub struct CaptureSet {
     pub read: BTreeMap<Box<[u8]>, ContentId>,
     /// The saved entries under a declared cache: listed, never read.
     pub caches: BTreeSet<Box<[u8]>>,
+    /// Where each file the read saved was read, by the same keys: what a record of a set-aside file names it by.
+    pub paths: BTreeMap<Box<[u8]>, String>,
+    /// The directories under a declared cache that hold nothing but cache, with no tracked path under them, by key
+    /// with their paths: each is set aside whole, unread.
+    pub cache_dirs: BTreeMap<Box<[u8]>, String>,
     /// What the capture left, by path, with why: never removed by this run.
     pub left: Vec<(String, Left)>,
+}
+
+/// What freeing the set-aside entries did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FreedAside {
+    /// Entries unlinked or removed.
+    pub freed: u64,
+    /// Entries that stay, by name, with why.
+    pub left: Vec<(String, Left)>,
+    /// The bytes to back up first: those read while unused that the record does not hold, under the path each had in
+    /// its generation, and entries no record names, under their names. `None` when there are none.
+    pub backup: Option<TreeId>,
+    /// What to record once that backup is committed.
+    pub saved: Vec<SavedAside>,
+    /// Entries unlinked whose lease broke before it was let go: something opened them inside the set-aside area,
+    /// which loom's contract leaves out of scope. Each is reported.
+    pub broken: Vec<String>,
+    /// The size of what is still set aside, for a later run to free, counted as the files' lengths.
+    pub waiting: u64,
+}
+
+/// A set-aside entry whose bytes a backup holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedAside {
+    pub name: String,
+    /// The content the backup holds; `None` for an entry no record named, which is never freed.
+    pub content: Option<ContentId>,
 }
 
 /// What a generation holds on disk.

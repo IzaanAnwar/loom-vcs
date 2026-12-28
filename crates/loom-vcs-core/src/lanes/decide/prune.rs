@@ -1,10 +1,15 @@
-//! The decisions of a prune: where a run resumes, which read files join the capture set, and which entries the delete
-//! walk may remove.
+//! The decisions of a prune: where a run resumes, which read files join the capture set, which entries the delete
+//! walk may set aside, and which set-aside entries a later run may free.
 //!
 //! A prune runs only when a person or an agent asks for it. It moves a retired generation from its slot into the
-//! prune area, saves what it can read, records that removal began, removes only what it saved, then removes the root.
-//! The record holds the state and the generation's identity, never a location: every run looks for the generation by
-//! identity and starts from the row for what it finds.
+//! prune area, saves what it can read, records that removal began, sets aside only what it saved, then removes the
+//! root. The record holds the state and the generation's identity, never a location: every run looks for the
+//! generation by identity and starts from the row for what it finds.
+//!
+//! A file is never unlinked where it was saved. The walk renames it into the copy's set-aside area, which no working
+//! directory inside a generation reaches, and a later run unlinks it only once its bytes, read while no other process
+//! held it open or mapped, are the bytes that were saved. Stamps prove nothing here: a write through a page that is
+//! already dirty moves none.
 
 /// A retired generation's prune state, recorded durably with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -82,6 +87,58 @@ pub enum Left {
     },
     Busy,
     DescriptorLimit,
+    /// Another process holds it open or mapped, so its bytes could still move: the next run tries again.
+    InUse,
+}
+
+/// What the set-aside area's record says of one entry, with the content type the backend compares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Aside<C> {
+    /// A file whose bytes are saved, with the content that was saved.
+    Saved(C),
+    /// A directory under a declared cache, whose tools rebuild it: nothing in it is saved.
+    Cache,
+    /// An entry no record named, backed up once: it is never freed.
+    BackedUp,
+}
+
+/// What a run found at one set-aside entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AsideFound<C> {
+    /// What the record says of it; `None` when no record names it.
+    pub recorded: Option<Aside<C>>,
+    /// No other process holds it open or mapped: a write lease was granted, or, on a volume without leases, a complete
+    /// look at the processes saw none and no one but its owner may write it.
+    pub unused: bool,
+    /// Its content as read while unused; `None` when it could not be read.
+    pub content: Option<C>,
+}
+
+/// What a run does with a set-aside entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Free {
+    /// Unlink it, while still nobody else holds it.
+    Free,
+    /// Back up the bytes read, and record them saved once that backup is committed; the entry waits for a later run.
+    BackUp,
+    Keep(Left),
+}
+
+/// Whether a set-aside entry may be freed. A file goes only when its bytes, read while no other process held it, are
+/// the bytes the record says were saved: whatever moved them since is saved first. An entry no record names is backed
+/// up and kept, since nothing shows loom set it aside.
+pub fn may_free<C: Eq>(found: &AsideFound<C>) -> Free {
+    match &found.recorded {
+        None => Free::BackUp,
+        Some(Aside::BackedUp) => Free::Keep(Left::UnknownIdentity),
+        Some(Aside::Cache) => Free::Free,
+        Some(Aside::Saved(_)) if !found.unused => Free::Keep(Left::InUse),
+        Some(Aside::Saved(saved)) => match &found.content {
+            None => Free::Keep(Left::Unreadable),
+            Some(content) if content == saved => Free::Free,
+            Some(_) => Free::BackUp,
+        },
+    }
 }
 
 /// What one `stat` showed. Times are nanoseconds since the Unix epoch.
@@ -283,6 +340,23 @@ mod tests {
         assert_eq!(may_remove(met(false, false, 5), saved, Held::Saved), Err(Left::OtherMount));
         assert_eq!(may_remove(met(false, true, 5), None, Held::Saved), Err(Left::UnknownIdentity));
         assert_eq!(may_remove(met(false, true, 5), Some(Captured::Left(Left::Racy)), Held::Saved), Err(Left::Racy));
+    }
+
+    fn aside(recorded: Option<Aside<u8>>, unused: bool, content: Option<u8>) -> Free {
+        may_free(&AsideFound { recorded, unused, content })
+    }
+
+    /// A set-aside file goes only with its bytes, read while nobody else held it, equal to the bytes saved; changed
+    /// bytes are saved first, and an entry no record names is saved and never freed.
+    #[test]
+    fn a_set_aside_file_is_freed_only_with_the_bytes_that_were_saved() {
+        assert_eq!(aside(Some(Aside::Saved(1)), true, Some(1)), Free::Free);
+        assert_eq!(aside(Some(Aside::Saved(1)), true, Some(2)), Free::BackUp, "written since it was set aside");
+        assert_eq!(aside(Some(Aside::Saved(1)), false, Some(1)), Free::Keep(Left::InUse), "the bytes could still move");
+        assert_eq!(aside(Some(Aside::Saved(1)), true, None), Free::Keep(Left::Unreadable));
+        assert_eq!(aside(None, true, Some(1)), Free::BackUp, "no record names it");
+        assert_eq!(aside(Some(Aside::BackedUp), true, Some(1)), Free::Keep(Left::UnknownIdentity), "never freed");
+        assert_eq!(aside(Some(Aside::Cache), false, None), Free::Free, "a cache holds nothing saved");
     }
 
     /// A sound read is not enough: a file goes only while the saved change or backup holds its bytes, or it is a

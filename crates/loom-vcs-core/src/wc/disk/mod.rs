@@ -21,6 +21,7 @@ mod backend;
 mod binding;
 mod build;
 mod capture;
+mod freeing;
 mod holders;
 mod identity;
 pub mod ignores;
@@ -70,10 +71,16 @@ pub struct Settings {
     /// Stamps a stat record's own file with the volume's time and returns it: the time the record compares each
     /// file's stamps with.
     pub stamp: Stamp,
+    /// Whether the volume holding an area grants write leases as freeing needs them, tried once per volume: where it
+    /// does not, a set-aside file is freed only on a complete holder scan.
+    pub leases: Leases,
 }
 
 /// See `Settings::stamp`.
 pub type Stamp = Arc<dyn Fn(&std::fs::File) -> std::io::Result<Time> + Send + Sync>;
+
+/// See `Settings::leases`. Given the area's path.
+pub type Leases = Arc<dyn Fn(&std::path::Path) -> Result<bool> + Send + Sync>;
 
 impl Settings {
     /// The settings for copies in `copies` with their areas in `areas`, nothing ignored, this machine's clock and the
@@ -90,6 +97,7 @@ impl Settings {
             caches: Caches::default(),
             now: Arc::new(now),
             stamp: Arc::new(stats::volume_time),
+            leases: Arc::new(freeing::grants_leases),
         }
     }
 }
@@ -101,6 +109,8 @@ pub struct DiskBackend {
     copies: HashMap<AreaId, Rc<Copy>>,
     /// What the operation's look saw.
     look: Look,
+    /// Whether each volume grants write leases, by mount id, once tried.
+    leases: HashMap<u64, bool>,
 }
 
 /// The operation's look at the processes: the scan while it runs, then what it saw. That is the retired generations
@@ -129,7 +139,7 @@ struct Under {
 
 impl DiskBackend {
     pub fn new(settings: Settings) -> Self {
-        Self { settings, copies: HashMap::new(), look: Look::default() }
+        Self { settings, copies: HashMap::new(), look: Look::default(), leases: HashMap::new() }
     }
 
     pub fn settings(&self) -> &Settings {
@@ -157,6 +167,11 @@ impl DiskBackend {
     /// The path of a copy's prune area, where generations wait to be freed.
     pub fn prune_path(place: &Binding) -> Result<PathBuf> {
         Ok(Place::of(place)?.area.join(area::PRUNE.to_string_lossy().as_ref()))
+    }
+
+    /// The path of a copy's set-aside area, where pruned files wait for a later run to free them.
+    pub fn freeing_path(place: &Binding) -> Result<PathBuf> {
+        Ok(Place::of(place)?.area.join(area::FREEING.to_string_lossy().as_ref()))
     }
 
     /// Where a generation is now: at a copy's name, or in its copy's area. `None` once it is in neither.

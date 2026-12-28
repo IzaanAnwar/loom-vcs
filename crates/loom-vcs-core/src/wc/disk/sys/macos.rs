@@ -63,6 +63,51 @@ pub fn birth_at(dir: &Dir, name: &CStr) -> io::Result<Option<Time>> {
     Ok(Some(Time { sec: st.st_birthtime, nsec: st.st_birthtime_nsec }))
 }
 
+/// `F_SETLEASE` and `F_GETLEASE` from `<sys/fcntl.h>`, which `libc` leaves out.
+const F_SETLEASE: libc::c_int = 106;
+const F_GETLEASE: libc::c_int = 107;
+
+/// `F_SETLEASE_ARG`: the lease type, and how many opens of the file the caller itself holds, which the kernel does not
+/// count as conflicting. A break arrives as a kqueue event, never as a signal.
+fn lease_arg(lease: libc::c_short, own_opens: libc::c_int) -> libc::c_int {
+    libc::c_int::from(lease) | (own_opens << 2)
+}
+
+pub fn take_write_lease(fd: libc::c_int) -> io::Result<bool> {
+    match check(unsafe { libc::fcntl(fd, F_SETLEASE, lease_arg(libc::F_WRLCK, 1)) }) {
+        Ok(()) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn holds_write_lease(fd: libc::c_int) -> io::Result<bool> {
+    let lease = unsafe { libc::fcntl(fd, F_GETLEASE) };
+    if lease < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(lease == libc::c_int::from(libc::F_WRLCK))
+}
+
+/// `ACL_TYPE_EXTENDED` from `<sys/acl.h>`.
+const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+
+unsafe extern "C" {
+    fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
+    fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+}
+
+/// Whether the file has an extended ACL. Any entry counts, since reading what each one grants buys nothing here.
+pub fn has_extended_acl(fd: libc::c_int) -> io::Result<bool> {
+    let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let e = io::Error::last_os_error();
+        return if e.raw_os_error() == Some(libc::ENOENT) { Ok(false) } else { Err(e) };
+    }
+    unsafe { acl_free(acl) };
+    Ok(true)
+}
+
 /// Flushes everything written before it to permanent storage, the drive's cache included, with `F_FULLFSYNC`. Where
 /// the volume refuses that, as some network and external volumes do, a plain `fsync` is what is left.
 pub fn fence(dir: &Dir) -> io::Result<Fence> {

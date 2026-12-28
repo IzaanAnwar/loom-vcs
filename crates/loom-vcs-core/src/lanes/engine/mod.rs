@@ -28,7 +28,7 @@ pub use self::close::{CloseTarget, close, close_target};
 pub use self::costs::{Cost, costs};
 pub use self::prune::{
     ArchiveOutcome, Disposition, GenerationReport, Kept, PausedPrune, PruneOptions, PruneReport, PruneStep, Pruning,
-    prune,
+    SetAsideReport, prune,
 };
 pub use self::run::{Paused, Run, Step};
 
@@ -73,6 +73,9 @@ pub enum Why {
     ChangeDivergent,
     /// What was written into a build that was never published.
     NeverPublished,
+    /// Bytes a prune set aside that moved since they were saved, or that no record names: the entry is freed once
+    /// these are saved.
+    SetAside,
 }
 
 /// Writes that land in the generation an update retires, during its publish, are carried into the change and

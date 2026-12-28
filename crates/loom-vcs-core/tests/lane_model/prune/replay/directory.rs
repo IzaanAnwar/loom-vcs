@@ -28,8 +28,14 @@ pub struct OnDisk {
 }
 
 /// The points a deed can be scheduled at.
-const POINTS: [&str; 5] =
-    [points::PRUNE_MOVED, points::PRUNE_READ, points::PRUNE_UNLINK, points::PRUNE_FIND_ROOT, points::PRUNE_RMDIR_ROOT];
+const POINTS: [&str; 6] = [
+    points::PRUNE_MOVED,
+    points::PRUNE_READ,
+    points::PRUNE_SET_ASIDE,
+    points::PRUNE_UNLINK,
+    points::PRUNE_FIND_ROOT,
+    points::PRUNE_RMDIR_ROOT,
+];
 
 /// What a kill deed unwinds the run with: the test process stands for the process killed, so the run's locks and
 /// descriptors go as a dead process's would.
@@ -116,12 +122,16 @@ impl World for OnDisk {
 const FILE: &str = "x";
 const FOREIGN: &str = "9.9";
 const EMPTY: &str = "e";
+/// The declared cache entry's path.
+const CACHE: &str = "k";
 
 fn point_of(hook: Hook) -> (&'static str, &'static str) {
     match hook {
         Hook::Moved => (points::PRUNE_MOVED, ""),
         Hook::Read(path) => (points::PRUNE_READ, path),
-        Hook::Unlink(path) => (points::PRUNE_UNLINK, path),
+        // The walk sets a saved file aside and unlinks only a cache's file.
+        Hook::Unlink(path) if path == CACHE => (points::PRUNE_UNLINK, path),
+        Hook::Unlink(path) => (points::PRUNE_SET_ASIDE, path),
         Hook::FindRoot => (points::PRUNE_FIND_ROOT, ""),
         Hook::RmdirRoot => (points::PRUNE_RMDIR_ROOT, ""),
     }

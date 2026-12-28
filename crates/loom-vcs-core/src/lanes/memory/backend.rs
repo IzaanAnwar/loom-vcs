@@ -5,14 +5,14 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::world::{Area, AreaPath, During, Entry, Generation, State, binding, number_of};
+use super::world::{Area, AreaPath, During, Entry, Generation, SetAside, State, binding, number_of};
 use crate::lanes::backend::{
-    AreaItem, Bytes, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, Holders, Located, Measure, Moved, PruneCapture,
-    PruneRoot, RootRemoval, Size,
+    AreaItem, Bytes, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, FreedAside, Holders, Located, Measure, Moved,
+    PruneCapture, PruneRoot, RootRemoval, SavedAside, Size,
 };
 use crate::lanes::decide::Found;
 use crate::lanes::decide::area::{AreaEntry, Logged};
-use crate::lanes::decide::prune::{self, Captured, Held, Left, Location, Met, Read, Stat};
+use crate::lanes::decide::prune::{self, Aside, AsideFound, Captured, Free, Held, Left, Location, Met, Read, Stat};
 use crate::lanes::decide::recovery::Evidence;
 use crate::lanes::history::{File, FileBytes, FileKind, Trees};
 use crate::lanes::ids::{CopyId, GenId, TreeId};
@@ -350,7 +350,9 @@ impl CopyBackend for State {
         Ok(PruneCapture { tree, ignored, set })
     }
 
-    fn remove_captured(
+    /// Sets each saved written file aside under its generation and path, with the content the committed capture read,
+    /// and drops deletions and cache files. The base's files are the base tree's, which the store keeps.
+    fn set_aside_captured(
         &mut self,
         trees: &dyn Trees,
         _root: &PruneRoot,
@@ -360,25 +362,35 @@ impl CopyBackend for State {
         self.run_scheduled(During::Walk)?;
         let set = &committed.set;
         let read = self.generation(&generation.binding)?;
+        let identity = number_of(&generation.binding)?;
+        let area = read.area.ok_or_else(|| Error::Refused(format!("generation {} is not loom's", generation.id)))?;
         let mut left = vec![];
-        let mut removed = vec![];
+        let (mut removed, mut set_aside) = (vec![], vec![]);
         for (path, bytes) in &read.files {
-            if bytes.is_none() {
+            let Some(bytes) = bytes else {
                 removed.push(path.clone());
                 continue;
-            }
+            };
             let ctime = i128::from(read.stamps.get(path).copied().unwrap_or(0));
             let met = Met { directory: false, same_mount: true, ctime };
             let key = path_key(path);
             let held = committed.held(trees, &key, path)?;
-            match prune::may_remove(met, set.entries.get(&key).copied(), held) {
-                Ok(()) => removed.push(path.clone()),
-                Err(why) => left.push((path.clone(), why)),
+            match (prune::may_remove(met, set.entries.get(&key).copied(), held), set.read.get(&key)) {
+                (Ok(()), Some(saved)) if held == Held::Saved => {
+                    let kind = trees.file(&read.base, path)?.map_or(FileKind::Normal, |file| file.kind);
+                    let file = File { kind, bytes: bytes.clone() };
+                    let aside = SetAside { path: path.clone(), file, recorded: Some(Aside::Saved(*saved)) };
+                    set_aside.push((format!("{identity}:{path}"), aside));
+                    removed.push(path.clone());
+                }
+                (Ok(()), _) if held == Held::Cache => removed.push(path.clone()),
+                (Ok(()), _) => left.push((path.clone(), Left::NotSaved)),
+                (Err(why), _) => left.push((path.clone(), why)),
             }
         }
-        // The base's files are the base tree's, which the store keeps.
         let base = Met { directory: true, same_mount: true, ctime: 0 };
         let base_removed = prune::may_remove(base, set.entries.get(BASE).copied(), Held::Saved).is_ok();
+        self.areas.get_mut(&area).ok_or_else(|| Error::NotFound(format!("area {area}")))?.set_aside.extend(set_aside);
         let read = self.generation_mut(&generation.binding)?;
         for path in removed {
             read.files.remove(&path);
@@ -386,6 +398,49 @@ impl CopyBackend for State {
         }
         read.base_removed |= base_removed;
         Ok(left)
+    }
+
+    /// Frees each set-aside file by `prune::may_free`. No process holds a memory file open, so each is unused.
+    fn free_set_aside(&mut self, trees: &mut dyn Trees, place: &Binding) -> Result<FreedAside> {
+        let area = self.area_of_mut(place)?;
+        let mut freed = FreedAside::default();
+        let mut backed_up = vec![];
+        let names: Vec<String> = area.set_aside.keys().cloned().collect();
+        for name in names {
+            let aside = &area.set_aside[&name];
+            let content = aside.file.content_id();
+            match prune::may_free(&AsideFound { recorded: aside.recorded, unused: true, content: Some(content) }) {
+                Free::Free => {
+                    area.set_aside.remove(&name);
+                    freed.freed += 1;
+                }
+                Free::BackUp => {
+                    let named = aside.recorded.is_some();
+                    let path = if named { aside.path.clone() } else { name.clone() };
+                    let taken = backed_up.iter().any(|(p, _)| *p == path);
+                    backed_up.push((if taken { name.clone() } else { path }, Some(aside.file.clone())));
+                    freed.saved.push(SavedAside { name: name.clone(), content: named.then_some(content) });
+                    freed.left.push((name, Left::NotSaved));
+                }
+                Free::Keep(why) => freed.left.push((name, why)),
+            }
+        }
+        freed.waiting = area.set_aside.values().map(|aside| aside.file.bytes.len() as u64).sum();
+        if !backed_up.is_empty() {
+            let empty = trees.empty_tree()?;
+            freed.backup = Some(trees.edit(&empty, &backed_up)?);
+        }
+        Ok(freed)
+    }
+
+    fn saved_aside(&mut self, place: &Binding, saved: &[SavedAside]) -> Result<()> {
+        let area = self.area_of_mut(place)?;
+        for SavedAside { name, content } in saved {
+            if let Some(aside) = area.set_aside.get_mut(name) {
+                aside.recorded = Some(content.map_or(Aside::BackedUp, Aside::Saved));
+            }
+        }
+        Ok(())
     }
 
     fn root_in_place(&mut self, place: &Binding, root: &PruneRoot) -> Result<bool> {

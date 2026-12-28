@@ -97,6 +97,34 @@ fn rename(from_dir: &Dir, from: &CStr, to_dir: &Dir, to: &CStr, flags: libc::c_u
     check(unsafe { libc::renameat2(from_dir.fd(), from.as_ptr(), to_dir.fd(), to.as_ptr(), flags) })
 }
 
+/// `F_SETSIG` from `<fcntl.h>`, which `libc` leaves out for glibc.
+const F_SETSIG: libc::c_int = 10;
+
+/// Asks for `SIGURG` when a break starts, before taking the lease: its default action is to ignore it, where `SIGIO`'s
+/// ends the process, so another process opening the file never kills loom or a program that embeds it.
+pub fn take_write_lease(fd: libc::c_int) -> io::Result<bool> {
+    check(unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGURG) })?;
+    match check(unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK) }) {
+        Ok(()) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// A break in progress reports the lease it is breaking to, so only an unbroken write lease reads as held.
+pub fn holds_write_lease(fd: libc::c_int) -> io::Result<bool> {
+    let lease = unsafe { libc::fcntl(fd, libc::F_GETLEASE) };
+    if lease < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(lease == libc::F_WRLCK)
+}
+
+/// Linux ACLs are POSIX ACLs, whose grants show in the mode's group bits.
+pub fn has_extended_acl(_: libc::c_int) -> io::Result<bool> {
+    Ok(false)
+}
+
 /// Linux has no directory clone.
 pub fn clone_dir(_: &Dir, _: &CStr, _: &Dir, _: &CStr) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))

@@ -1,5 +1,6 @@
 //! A copy's private area: `slots/<generation>` for its generations, `prune/` for those a prune has moved out of their
-//! slots, `stats/` for each generation's stat record, the build log, the two locks and the sweep's record.
+//! slots, `freeing/` for the files a prune set aside and `freeing.log` for what was saved of each, `stats/` for each
+//! generation's stat record, the build log, the two locks and the sweep's record.
 //!
 //! An area is made whole under a temporary name and renamed into place, so it never exists without its id. The build
 //! log gets a generation's number, flushed, before its slot is made, and the slot's identity after: a slot whose
@@ -24,6 +25,9 @@ use crate::{Error, Result};
 pub const SLOTS: &CStr = c"slots";
 pub const PRUNE: &CStr = c"prune";
 const STATS: &CStr = c"stats";
+pub const FREEING: &CStr = c"freeing";
+pub const FREEING_LOG: &CStr = c"freeing.log";
+pub const FREEING_LOG_NEXT: &CStr = c"freeing.log.next";
 const ID_FILE: &CStr = c"id";
 const LOCK: &CStr = c"lock";
 const PRUNE_LOCK: &CStr = c"prune.lock";
@@ -36,7 +40,20 @@ pub const SETTLED_NEXT: &CStr = c"settled.next";
 /// program, and short enough that a lock another process really holds is reported at once.
 const LOCK_WAITS_MS: [u64; 8] = [0, 1, 2, 4, 8, 16, 32, 64];
 /// Loom's own entries at the top of an area.
-const OWN: [&CStr; 9] = [ID_FILE, LOCK, PRUNE_LOCK, LOG, SETTLED, SETTLED_NEXT, SLOTS, PRUNE, STATS];
+const OWN: [&CStr; 12] = [
+    ID_FILE,
+    LOCK,
+    PRUNE_LOCK,
+    LOG,
+    SETTLED,
+    SETTLED_NEXT,
+    SLOTS,
+    PRUNE,
+    STATS,
+    FREEING,
+    FREEING_LOG,
+    FREEING_LOG_NEXT,
+];
 
 pub struct Area {
     pub id: AreaId,
@@ -45,6 +62,8 @@ pub struct Area {
     pub slots: Dir,
     pub prune: Dir,
     pub stats: Dir,
+    /// Outside every generation, so no process working in one reaches a file set aside by a relative path.
+    pub freeing: Dir,
 }
 
 /// A lock on an area: an exclusive `flock` on one of its lock files, released when its descriptor closes, including
@@ -99,13 +118,15 @@ impl Area {
         let id = read_id(&dir).map_err(|e| Error::Refused(format!("{} is not a loom area: {e}", path.display())))?;
         let at = |name: &CStr| Error::io(format!("{}/{name:?}", path.display()));
         let sub = |name: &CStr| dir.open_at(name).map_err(at(name));
-        // A lost stats directory is made again without the mark that says its watches are whole.
-        let stats = match dir.open_at(STATS) {
-            Err(e) if sys::is_missing(&e) => dir.mkdir_at(STATS, 0o700).and_then(|_| dir.open_at(STATS)),
+        // A lost stats directory is made again without the mark that says its watches are whole, and a lost freeing
+        // directory is made again empty: what was in it is gone with it.
+        let made = |name: &CStr| match dir.open_at(name) {
+            Err(e) if sys::is_missing(&e) => dir.mkdir_at(name, 0o700).and_then(|_| dir.open_at(name)),
             opened => opened,
         };
-        let (slots, prune, stats) = (sub(SLOTS)?, sub(PRUNE)?, stats.map_err(at(STATS))?);
-        Ok(Some(Area { id, path: path.to_path_buf(), dir, slots, prune, stats }))
+        let (stats, freeing) = (made(STATS).map_err(at(STATS))?, made(FREEING).map_err(at(FREEING))?);
+        let (slots, prune) = (sub(SLOTS)?, sub(PRUNE)?);
+        Ok(Some(Area { id, path: path.to_path_buf(), dir, slots, prune, stats, freeing }))
     }
 
     /// Whether the prune area is the one this area was opened with, still owned by this user, open to no one else, and
@@ -327,7 +348,7 @@ fn make_whole(root: &Dir, temp: &CStr) -> Result<()> {
     let io = |e| Error::io("make an area")(e);
     root.mkdir_at(temp, 0o700).map_err(io)?;
     let dir = root.open_at(temp).map_err(io)?;
-    for sub in [SLOTS, PRUNE, STATS] {
+    for sub in [SLOTS, PRUNE, STATS, FREEING] {
         dir.mkdir_at(sub, 0o700).map_err(io)?;
     }
     let stats = dir.open_at(STATS).map_err(io)?;

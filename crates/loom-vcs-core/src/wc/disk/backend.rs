@@ -10,8 +10,8 @@ use super::sys;
 use super::watch;
 use super::{DiskBackend, Look, Running, Under};
 use crate::lanes::backend::{
-    AreaItem, Capture, CopyBackend, CopyLock, Epoch, Holders, Located, Moved, PruneCapture, PruneRoot, RootRemoval,
-    Size,
+    AreaItem, Capture, CopyBackend, CopyLock, Epoch, FreedAside, Holders, Located, Moved, PruneCapture, PruneRoot,
+    RootRemoval, SavedAside, Size,
 };
 use crate::lanes::decide::Found;
 use crate::lanes::decide::prune::Left;
@@ -207,14 +207,22 @@ impl CopyBackend for DiskBackend {
         self.capture_retired(trees, root.held()?, since, mode)
     }
 
-    fn remove_captured(
+    fn set_aside_captured(
         &mut self,
         trees: &dyn Trees,
         root: &PruneRoot,
         _generation: &Gen,
         committed: &PruneCapture,
     ) -> Result<Vec<(String, Left)>> {
-        Self::remove_saved(trees, root.held()?, committed)
+        self.set_aside_saved(trees, root.held()?, committed)
+    }
+
+    fn free_set_aside(&mut self, trees: &mut dyn Trees, place: &Binding) -> Result<FreedAside> {
+        self.free_aside(trees, place)
+    }
+
+    fn saved_aside(&mut self, place: &Binding, saved: &[SavedAside]) -> Result<()> {
+        self.record_saved_aside(place, saved)
     }
 
     fn root_in_place(&mut self, place: &Binding, root: &PruneRoot) -> Result<bool> {

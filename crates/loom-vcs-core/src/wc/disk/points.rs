@@ -19,7 +19,11 @@ pub const PRUNE_SCANNED: &str = "disk.prune.scanned";
 pub const PRUNE_MOVED: &str = "disk.prune.moved";
 /// A prune's read has read one file whole and not yet taken the file's stat again.
 pub const PRUNE_READ: &str = "disk.prune.read";
-/// A prune's walk has checked a file against what it saved and is about to unlink it.
+/// A prune has flushed the record of what it saved of a generation's files and set none of them aside yet.
+pub const PRUNE_ASIDE_RECORDED: &str = "disk.prune.aside_recorded";
+/// A prune's walk has checked a file against what it saved and is about to set it aside.
+pub const PRUNE_SET_ASIDE: &str = "disk.prune.set_aside";
+/// A prune's walk has checked a link or a cache's file against what it saved and is about to unlink it.
 pub const PRUNE_UNLINK: &str = "disk.prune.unlink";
 /// A prune's walk has emptied a directory and is about to remove it.
 pub const PRUNE_RMDIR: &str = "disk.prune.rmdir";
@@ -29,9 +33,15 @@ pub const PRUNE_FIND_ROOT: &str = "disk.prune.find_root";
 pub const PRUNE_RMDIR_ROOT: &str = "disk.prune.rmdir_root";
 /// A prune has removed a generation's root and flushed nothing.
 pub const PRUNE_ROOT: &str = "disk.prune.root";
+/// A later run holds the lease on a set-aside file, has read it and found the saved bytes, and is about to unlink it.
+pub const PRUNE_LEASED: &str = "disk.prune.leased";
+/// A later run has unlinked a set-aside file and not yet checked that its lease held.
+pub const PRUNE_FREED: &str = "disk.prune.freed";
+/// A later run has written the set-aside record without what it freed and not yet put it in place.
+pub const PRUNE_RECORD_REWRITTEN: &str = "disk.prune.record_rewritten";
 
-/// Every point, in the order a run that builds, reads and prunes meets them.
-pub const ALL: [&str; 13] = [
+/// Every point, in the order a run that builds, reads and prunes meets them, then those of the run after it.
+pub const ALL: [&str; 18] = [
     BUILD_LOGGED,
     BUILD_SLOT,
     BUILD_FILE,
@@ -40,11 +50,16 @@ pub const ALL: [&str; 13] = [
     PRUNE_SCANNED,
     PRUNE_MOVED,
     PRUNE_READ,
+    PRUNE_ASIDE_RECORDED,
+    PRUNE_SET_ASIDE,
     PRUNE_UNLINK,
     PRUNE_RMDIR,
     PRUNE_FIND_ROOT,
     PRUNE_RMDIR_ROOT,
     PRUNE_ROOT,
+    PRUNE_LEASED,
+    PRUNE_FREED,
+    PRUNE_RECORD_REWRITTEN,
 ];
 
 /// Marks that the process is at `name`.

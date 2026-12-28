@@ -226,6 +226,37 @@ impl Disk for Directory {
     }
 }
 
+/// A shared, writable mapping of a file's first bytes, made in this process as a program that embeds loom makes one.
+pub struct SharedMapping {
+    at: *mut libc::c_void,
+    len: usize,
+}
+
+impl SharedMapping {
+    pub fn of(file: &std::fs::File, len: usize) -> SharedMapping {
+        use std::os::fd::AsRawFd as _;
+        let prot = libc::PROT_READ | libc::PROT_WRITE;
+        // SAFETY: a fresh mapping of an open file, which nothing else in this process maps.
+        let at = unsafe { libc::mmap(std::ptr::null_mut(), len, prot, libc::MAP_SHARED, file.as_raw_fd(), 0) };
+        assert_ne!(at, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+        SharedMapping { at, len }
+    }
+
+    /// Writes `bytes` at the start of the file through the mapping.
+    pub fn write(&self, bytes: &[u8]) {
+        assert!(bytes.len() <= self.len);
+        // SAFETY: the mapping is writable and at least `bytes.len()` long.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.at.cast::<u8>(), bytes.len()) };
+    }
+}
+
+impl Drop for SharedMapping {
+    fn drop(&mut self) {
+        // SAFETY: the mapping this value made, unmapped once.
+        unsafe { libc::munmap(self.at, self.len) };
+    }
+}
+
 /// Another process holding a path, as the lane child's `hold` does, until dropped.
 pub struct Holder(std::process::Child);
 

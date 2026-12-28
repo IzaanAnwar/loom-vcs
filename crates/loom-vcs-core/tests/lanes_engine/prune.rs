@@ -381,17 +381,23 @@ fn a_root_moved_during_the_holder_scan_is_kept_and_nothing_is_removed_where_it_w
 #[cfg(all(target_os = "linux", feature = "test-fault"))]
 #[test]
 fn a_write_after_the_capture_by_a_process_the_scan_cannot_inspect_is_never_lost() {
-    use std::path::Path;
+    a_hidden_write_after_the_capture_is_never_lost(true);
+}
 
+/// As above on a volume that grants no leases, where freeing rests on the holder scan, which the hidden process makes
+/// incomplete.
+#[cfg(all(target_os = "linux", feature = "test-fault"))]
+#[test]
+fn a_hidden_write_after_the_capture_is_never_lost_where_the_volume_grants_no_leases() {
+    a_hidden_write_after_the_capture_is_never_lost(false);
+}
+
+#[cfg(all(target_os = "linux", feature = "test-fault"))]
+fn a_hidden_write_after_the_capture_is_never_lost(leases: bool) {
     use loom_vcs_core::wc::disk::DiskBackend;
-    fn on_disk(dir: &Path, bytes: &[u8]) -> bool {
-        std::fs::read_dir(dir).unwrap().flatten().any(|entry| {
-            let kind = entry.file_type().unwrap();
-            (kind.is_dir() && on_disk(&entry.path(), bytes))
-                || (kind.is_file() && std::fs::read(entry.path()).unwrap() == bytes)
-        })
-    }
+
     let mut store = Store::<crate::on_disk::Directory>::with(&[("a.txt", "1"), ("m.txt", "mmmm")]);
+    store.backend.settings_mut().leases = std::sync::Arc::new(move |_| Ok(leases));
     let copy = store.create("main");
     store.move_change(&[("a.txt", "2"), ("m.txt", "mmmm")]);
     store.lanes().update(copy).unwrap();
@@ -399,26 +405,225 @@ fn a_write_after_the_capture_by_a_process_the_scan_cannot_inspect_is_never_lost(
     let slot = store.retired(copy)[0].slot;
     let file = DiskBackend::slot_path(&place, slot).unwrap().join("m.txt");
     let mut holder = crate::on_disk::Holder::start("hidden", &file, &["cccc"]);
+    if !leases {
+        let kept = run(&mut store, copy, false);
+        assert_eq!(kept.generations[0].disposition, Disposition::Kept(Kept::HoldersUnknown), "{kept:?}");
+        holder.write("dddd");
+        drop(holder);
+        for _ in 0..3 {
+            run(&mut store, copy, false);
+        }
+        assert!(saved_or_kept(&store, &place, "m.txt", b"dddd"), "the write was lost");
+        return;
+    }
 
     let paused = prune_to(&mut store, copy, PruneStep::Remove);
     assert_eq!(store.change_file("m.txt").as_deref(), Some("cccc"), "the capture read the first write");
     holder.write("dddd");
     resume(&mut store, paused).finish().unwrap();
+    let while_held = run(&mut store, copy, false);
+    assert!(while_held.set_aside.backups.is_empty(), "nothing is read as unused while the holder maps it");
     drop(holder);
     for _ in 0..3 {
         run(&mut store, copy, false);
     }
+    assert!(saved_or_kept(&store, &place, "m.txt", b"dddd"), "the write after the capture was lost");
+}
 
+/// Whether `bytes` are in the change at `path`, in a backup at `path`, or still in a file anywhere in the copy's area.
+#[cfg(unix)]
+fn saved_or_kept(store: &Store<crate::on_disk::Directory>, place: &Binding, path: &str, bytes: &[u8]) -> bool {
+    fn on_disk(dir: &std::path::Path, bytes: &[u8]) -> bool {
+        std::fs::read_dir(dir).unwrap().flatten().any(|entry| {
+            let kind = entry.file_type().unwrap();
+            (kind.is_dir() && on_disk(&entry.path(), bytes))
+                || (kind.is_file() && std::fs::read(entry.path()).unwrap() == bytes)
+        })
+    }
     let trees = store.history.trees();
-    let in_change = store.change_file("m.txt").as_deref() == Some("dddd");
-    let backed_up = store
-        .history
-        .backups()
-        .iter()
-        .any(|t| trees.file(t, "m.txt").unwrap().is_some_and(|f| &f.bytes[..] == b"dddd"));
-    let area = DiskBackend::prune_path(&place).unwrap();
-    let kept = on_disk(area.parent().unwrap(), b"dddd");
-    assert!(in_change || backed_up || kept, "the write after the capture was lost");
+    let in_change = store.change_file(path).is_some_and(|text| text.as_bytes() == bytes);
+    let backed_up =
+        store.history.backups().iter().any(|t| trees.file(t, path).unwrap().is_some_and(|f| &f.bytes[..] == bytes));
+    let area = loom_vcs_core::wc::disk::DiskBackend::prune_path(place).unwrap();
+    in_change || backed_up || on_disk(area.parent().unwrap(), bytes)
+}
+
+/// The set-aside files of a freed generation, as paths, with their bytes.
+#[cfg(unix)]
+fn set_aside(place: &Binding) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let freeing = loom_vcs_core::wc::disk::DiskBackend::freeing_path(place).unwrap();
+    let entries = std::fs::read_dir(freeing).unwrap().flatten().map(|entry| entry.path());
+    entries.map(|path| (path.clone(), std::fs::read(&path).unwrap_or_default())).collect()
+}
+
+/// A file that a process which let go before the next run wrote after it was set aside is backed up before it is
+/// freed, and the run after frees it.
+#[cfg(unix)]
+#[test]
+fn a_file_written_between_two_prunes_is_backed_up_before_it_is_freed() {
+    let (mut store, copy, _) = retired_one::<crate::on_disk::Directory>();
+    let place = store.lane(copy).place;
+    assert_eq!(one(&mut store, copy).disposition, Disposition::Freed);
+    let (late, _) = set_aside(&place).into_iter().find(|(_, bytes)| bytes == b"late").expect("late.txt is set aside");
+    std::fs::write(&late, b"later").unwrap();
+
+    let second = run(&mut store, copy, false);
+    let trees = store.history.trees();
+    let held = |b: &loom_vcs_core::lanes::engine::Backup| {
+        b.why == Why::SetAside && trees.file(&b.tree, "late.txt").unwrap().is_some_and(|f| &*f.bytes == b"later")
+    };
+    assert!(second.set_aside.backups.iter().any(held), "the bytes that moved are backed up: {second:?}");
+    assert_eq!(set_aside(&place).len(), 1, "the unchanged files are freed and the written one waits");
+    assert_eq!(second.set_aside.waiting, 5);
+
+    let third = run(&mut store, copy, false);
+    assert!(third.set_aside.backups.is_empty(), "{third:?}");
+    assert_eq!(set_aside(&place), vec![], "freed once its bytes are saved");
+}
+
+/// A program that embeds loom shares its process, so no holder scan sees what it holds: the lease does. A file it
+/// holds open for writing is never freed while it does, and what it wrote is backed up once it lets go.
+#[cfg(unix)]
+#[test]
+fn a_file_the_embedding_program_holds_open_for_writing_is_never_freed_while_it_does() {
+    use std::io::Write as _;
+
+    let (mut store, copy, old) = retired_one::<crate::on_disk::Directory>();
+    let place = store.lane(copy).place;
+    let leases = store.backend.frees_by_lease(&place).unwrap();
+    let path = store.outside.generation(&old).join("late.txt");
+    let mut held = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    assert_eq!(one(&mut store, copy).disposition, Disposition::Freed);
+
+    let while_held = run(&mut store, copy, false);
+    if !leases {
+        // Without leases nothing sees what loom's own process holds, as the contract states.
+        assert_eq!(set_aside(&place), vec![], "{while_held:?}");
+        return;
+    }
+    assert!(while_held.set_aside.left.iter().any(|(_, why)| *why == Left::InUse), "{while_held:?}");
+    assert!(set_aside(&place).iter().any(|(_, bytes)| bytes == b"late"), "kept while it is held, saved bytes and all");
+    held.write_all(b"LATE").unwrap();
+    drop(held);
+    for _ in 0..2 {
+        run(&mut store, copy, false);
+    }
+    assert_eq!(set_aside(&place), vec![], "freed once let go and saved");
+    assert!(saved_or_kept(&store, &place, "late.txt", b"LATE"), "what it wrote is backed up");
+}
+
+/// A file opened for writing between the walk's last check of it and its rename is set aside with that descriptor
+/// open, so the lease is refused and the file kept until the writer lets go, and what it wrote then is saved.
+#[cfg(all(unix, feature = "test-fault"))]
+#[test]
+fn a_file_opened_for_writing_as_it_is_set_aside_is_kept_while_it_is_open() {
+    use std::cell::RefCell;
+    use std::io::Write as _;
+    use std::rc::Rc;
+
+    use loom_vcs_core::wc::disk::points;
+
+    let (mut store, copy, old) = retired_one::<crate::on_disk::Directory>();
+    let place = store.lane(copy).place;
+    let leases = store.backend.frees_by_lease(&place).unwrap();
+    let held: Rc<RefCell<Option<std::fs::File>>> = Rc::default();
+    let (outside, opener) = (store.outside.clone(), held.clone());
+    let open = move |path: &str| {
+        if path == "late.txt" {
+            let at = outside.generation(&old).join(path);
+            *opener.borrow_mut() = Some(std::fs::OpenOptions::new().write(true).open(at).unwrap());
+        }
+    };
+    points::acting_at(points::PRUNE_SET_ASIDE, open, || run(&mut store, copy, false));
+    let mut held = held.take().expect("the walk reached the file");
+
+    let while_open = run(&mut store, copy, false);
+    if !leases {
+        // Without leases nothing sees what loom's own process holds, as the contract states.
+        assert_eq!(set_aside(&place), vec![], "{while_open:?}");
+        return;
+    }
+    assert!(while_open.set_aside.left.iter().any(|(_, why)| *why == Left::InUse), "{while_open:?}");
+    held.write_all(b"LATE").unwrap();
+    drop(held);
+    for _ in 0..2 {
+        run(&mut store, copy, false);
+    }
+    assert!(saved_or_kept(&store, &place, "late.txt", b"LATE"), "what it wrote is saved");
+}
+
+/// A tracked file under a declared cache is not cache: it takes the per-file path, so a write through a mapping after
+/// the capture keeps it until those bytes are saved.
+#[cfg(unix)]
+#[test]
+fn a_tracked_file_under_a_declared_cache_written_through_a_mapping_after_the_capture_is_kept() {
+    let mut store = Store::<crate::on_disk::Directory>::with(&[("a.txt", "1"), ("target/keep.txt", "kkkk")]);
+    store.cache("target");
+    let copy = store.create("main");
+    let old = store.lane(copy).live.unwrap().binding;
+    store.move_change(&[("a.txt", "2"), ("target/keep.txt", "kkkk")]);
+    store.lanes().update(copy).unwrap();
+    let place = store.lane(copy).place;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(store.outside.generation(&old).join("target/keep.txt"))
+        .unwrap();
+    let mapping = crate::on_disk::SharedMapping::of(&file, 4);
+    drop(file);
+    // A page already dirty takes the later write without a fault, so no stamp moves.
+    mapping.write(b"vvvv");
+
+    let paused = prune_to(&mut store, copy, PruneStep::Remove);
+    assert_eq!(store.change_file("target/keep.txt").as_deref(), Some("vvvv"));
+    mapping.write(b"wwww");
+    resume(&mut store, paused).finish().unwrap();
+    // Where the fence wrote the page back, the write faulted and moved ctime, so the walk left the file and this run
+    // saves it; where nothing moved, it was set aside, and freeing leaves it while it is mapped.
+    run(&mut store, copy, false);
+    drop(mapping);
+    for _ in 0..2 {
+        run(&mut store, copy, false);
+    }
+    assert!(saved_or_kept(&store, &place, "target/keep.txt", b"wwww"), "the mapped write was lost");
+}
+
+/// A directory under a declared cache that holds nothing but cache is set aside whole by one rename, unread, and the
+/// next run removes its tree.
+#[cfg(unix)]
+#[test]
+fn a_cache_only_directory_is_set_aside_whole_and_its_tree_removed_by_the_next_run() {
+    let mut store = Store::<crate::on_disk::Directory>::with(&[("a.txt", "1")]);
+    store.cache("target");
+    let copy = store.create("main");
+    let old = store.lane(copy).live.unwrap().binding;
+    let target = store.outside.generation(&old).join("target");
+    for dir in 0..20 {
+        std::fs::create_dir_all(target.join(format!("d{dir}"))).unwrap();
+        for file in 0..500 {
+            std::fs::write(target.join(format!("d{dir}/f{file}.o")), b"o").unwrap();
+        }
+    }
+    store.move_change(&[("a.txt", "2")]);
+    store.lanes().update(copy).unwrap();
+    let place = store.lane(copy).place;
+
+    assert_eq!(one(&mut store, copy).disposition, Disposition::Freed);
+    let dirs: Vec<_> = set_aside(&place).into_iter().filter(|(path, _)| path.is_dir()).collect();
+    assert_eq!(dirs.len(), 1, "target/ is set aside as one directory");
+    let count = walkdir_count(&dirs[0].0);
+    assert_eq!(count, 10_020, "with every file and directory in it");
+    run(&mut store, copy, false);
+    assert_eq!(set_aside(&place), vec![], "the next run removes its tree");
+}
+
+#[cfg(unix)]
+fn walkdir_count(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| 1 + if entry.file_type().unwrap().is_dir() { walkdir_count(&entry.path()) } else { 0 })
+        .sum()
 }
 
 /// A generation that leaves its slot between the look and the move is looked for again by the next run.
@@ -567,7 +772,7 @@ fn a_file_the_committed_trees_do_not_hold_is_left_in_place<D: Disk>() {
         let committed = tamper(&mut store, since, honest);
 
         let trees = store.history.trees();
-        let left = store.backend.remove_captured(trees, &root, &retired.generation, &committed).unwrap();
+        let left = store.backend.set_aside_captured(trees, &root, &retired.generation, &committed).unwrap();
         assert_eq!(left, vec![(path.to_string(), Left::NotSaved)], "only {path} is not held");
         let kept = if path == "late.txt" { "late" } else { "mine" };
         assert_eq!(store.read_generation(&old, path).as_deref(), Some(kept), "{path} is still in place");
@@ -935,15 +1140,16 @@ fn a_record_that_vanishes_under_the_prune_lock_is_refused<D: Disk>() {
     assert!(matches!(&err, Error::Refused(why) if why.contains("vanished")), "{err}");
 }
 
-/// The walk checks a file's ctime, then unlinks it. A write that lands between the two is lost with that file, the one
-/// loss a prune can cause, so it is bounded to the file being unlinked: every other file written at that moment
-/// changes its ctime, is left, and the next run saves the new bytes.
+/// The walk checks a file's ctime, then sets it aside. A write that lands between the two goes with that file into the
+/// freeing area, where freeing backs it up before it frees the file; every other file written at that moment changes
+/// its ctime, is left, and the next run saves the new bytes.
 #[cfg(all(unix, feature = "test-fault"))]
 #[test]
-fn a_write_between_the_check_and_the_unlink_loses_only_that_file() {
+fn a_write_between_the_check_and_the_set_aside_is_never_lost() {
     use loom_vcs_core::wc::disk::points;
 
     let (mut store, copy, old) = retired_one::<crate::on_disk::Directory>();
+    let place = store.lane(copy).place;
     let written = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
     let act = {
         let (outside, old, written) = (store.outside.clone(), old.clone(), written.clone());
@@ -959,13 +1165,13 @@ fn a_write_between_the_check_and_the_unlink_loses_only_that_file() {
             }
         }
     };
-    let report = points::acting_at(points::PRUNE_UNLINK, act, || run(&mut store, copy, false)).generations.remove(0);
+    let report = points::acting_at(points::PRUNE_SET_ASIDE, act, || run(&mut store, copy, false)).generations.remove(0);
     let written = written.borrow().clone();
-    assert!(!written.is_empty(), "the walk reached an unlink");
+    assert!(!written.is_empty(), "the walk reached a set-aside");
     let at = store.outside.generation(&old);
 
-    let lost: Vec<&String> = written.iter().filter(|name| !at.join(name).exists()).collect();
-    assert_eq!(lost.len(), 1, "only the file being unlinked is lost: {lost:?}");
+    let moved: Vec<String> = written.iter().filter(|name| !at.join(name).exists()).cloned().collect();
+    assert_eq!(moved.len(), 1, "only the file being set aside left the generation: {moved:?}");
     let mut left = left_paths(&report.disposition);
     left.sort_by(|a, b| a.0.cmp(&b.0));
     let mut kept: Vec<String> = written.iter().filter(|name| at.join(name).exists()).cloned().collect();
@@ -978,6 +1184,8 @@ fn a_write_between_the_check_and_the_unlink_loses_only_that_file() {
         let saved = store.change_file(&name);
         assert!(saved.as_deref().is_some_and(|text| text.contains("gap")), "the next run saved {name}: {saved:?}");
     }
+    run(&mut store, copy, false);
+    assert!(saved_or_kept(&store, &place, &moved[0], b"gap"), "the write in the gap was lost");
 }
 
 on_both_backends!(
