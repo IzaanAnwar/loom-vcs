@@ -1,5 +1,6 @@
 //! Saves: what a hook's save reads, what it publishes, and what its journal keeps.
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use loom_vcs_core::lanes::backend::CopyBackend as _;
@@ -221,7 +222,82 @@ fn a_held_journal_lock_defers_a_save_within_its_budget() {
     assert_eq!(store.change_file("b.txt").as_deref(), Some("2"));
 }
 
+/// Keeps each copy's save journal in a file under a scratch directory, so a test can lose it.
+fn with_journal_files<H: TestHistory>(store: &mut Store<H>) -> tempfile::TempDir {
+    let files = tempfile::tempdir().unwrap();
+    store.backend.journals_in(files.path());
+    files
+}
+
+/// The journal directory of the one copy made under `files`.
+fn journal_dir(files: &Path) -> PathBuf {
+    std::fs::read_dir(files).unwrap().next().unwrap().unwrap().path()
+}
+
+/// How a copy loses its save journal: its private area, the journal file alone, or a power cut soon after the copy
+/// was made, which leaves the file empty.
+#[derive(Clone, Copy, Debug)]
+enum Loss {
+    Area,
+    File,
+    Emptied,
+}
+
+impl Loss {
+    fn apply(self, dir: &Path) {
+        match self {
+            Self::Area => std::fs::remove_dir_all(dir).unwrap(),
+            Self::File => std::fs::remove_file(dir.join("journal")).unwrap(),
+            Self::Emptied => std::fs::write(dir.join("journal"), "").unwrap(),
+        }
+    }
+}
+
+/// A lost journal means anything may have changed: the first save after the loss walks the copy and finds every
+/// write, whatever its hint names.
+fn a_save_after_its_journal_is_lost_walks_the_copy<H: TestHistory>() {
+    for loss in [Loss::Area, Loss::File, Loss::Emptied] {
+        let mut store = Store::<H>::with(&[("a.txt", "1"), ("b.txt", "1")]);
+        let files = with_journal_files(&mut store);
+        let copy = store.create("main");
+        store.write(copy, "a.txt", "2");
+        store.write(copy, "b.txt", "2");
+        loss.apply(&journal_dir(files.path()));
+
+        let reads = store.backend.reads();
+        let hint = written(&mut store, copy, &["a.txt"]);
+        saved(&mut store, copy, &hint);
+        assert_eq!(store.backend.reads() - reads, 2, "{loss:?}: the save walked the copy");
+        assert_eq!(store.change_file("a.txt").as_deref(), Some("2"), "{loss:?}");
+        assert_eq!(store.change_file("b.txt").as_deref(), Some("2"), "{loss:?}");
+    }
+}
+
+/// A hook's append comes before the copy's lock, so a save that cannot have the copy keeps what its caller named for
+/// the next save: with the journal in a file, and with the copy's private area lost while the lock is held.
+fn a_save_behind_a_held_copy_lock_leaves_its_hint_for_the_next_save<H: TestHistory>() {
+    for area_lost in [false, true] {
+        let mut store = Store::<H>::with(&[("a.txt", "1")]);
+        let files = with_journal_files(&mut store);
+        let copy = store.create("main");
+        store.write(copy, "a.txt", "2");
+        let busy = store.lanes().start(copy, Op::Update).unwrap().pause();
+        if area_lost {
+            Loss::Area.apply(&journal_dir(files.path()));
+        }
+        let a = written(&mut store, copy, &["a.txt"]);
+        let deferred = store.lanes().save(copy, &a, BUDGET).unwrap();
+        assert!(matches!(deferred, Saved::Deferred { .. }), "area lost: {area_lost}: {deferred:?}");
+        drop(busy);
+
+        saved(&mut store, copy, &Dirty::nothing());
+        assert_eq!(store.change_file("a.txt").as_deref(), Some("2"), "area lost: {area_lost}");
+    }
+}
+
 crate::on_both_histories!(
+    a_save_after_its_journal_is_lost_walks_the_copy,
+    a_save_behind_a_held_copy_lock_leaves_its_hint_for_the_next_save,
     a_hinted_save_reads_only_its_paths_and_the_journals,
     a_save_that_finds_nothing_new_publishes_nothing_and_empties_the_journal,
     deferred_and_killed_saves_leave_their_paths_for_the_next_save,

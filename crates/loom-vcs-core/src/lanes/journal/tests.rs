@@ -262,3 +262,43 @@ fn the_journal_flushes_only_where_the_boot_is_not_named() {
     let unnamed = if cfg!(target_vendor = "apple") { Flush::Barrier } else { Flush::Sync };
     assert_eq!(FileJournal::in_boot(dir.path(), b"").flush(), unnamed);
 }
+
+/// Making a journal only adds one: a create run again, or one recovery finishes, leaves a journal that is already
+/// there as it is, entries and all. The marks directory is made with it.
+#[test]
+fn making_a_journal_where_one_is_leaves_it_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = FileJournal::make(dir.path()).unwrap();
+    assert!(dir.path().join(MARKS).is_dir(), "the marks directory is made with the journal");
+    journal.append(&paths(1, &["a.txt"])).unwrap();
+    FileJournal::make(dir.path()).unwrap();
+    assert_eq!(journal.open().unwrap().dirty, paths(1, &["a.txt"]));
+}
+
+/// A journal whose directory is gone reads as `Unknown`, and an append there writes nothing: the loss already says
+/// that anything may have changed, and nothing but a copy's creation makes a journal.
+#[test]
+fn a_journal_whose_directory_is_gone_reads_as_unknown_and_an_append_makes_nothing() {
+    let parent = tempfile::tempdir().unwrap();
+    let dir = parent.path().join("area");
+    std::fs::create_dir(&dir).unwrap();
+    let mut journal = FileJournal::make(&dir).unwrap();
+    journal.append(&paths(1, &["a.txt"])).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    journal.append(&paths(1, &["b.txt"])).unwrap();
+    assert!(!dir.exists(), "an append makes no journal");
+    assert_eq!(journal.open().unwrap().dirty, Dirty::Unknown);
+}
+
+/// A journal whose marks directory is gone reads as `Unknown`: a mark it held may be gone with it. The save that read
+/// so walked the copy, so its clear makes the directory again, and the save after it reads nothing.
+#[test]
+fn a_journal_without_its_marks_directory_reads_as_unknown_until_the_save_that_read_so_clears() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = FileJournal::make(dir.path()).unwrap();
+    std::fs::remove_dir(dir.path().join(MARKS)).unwrap();
+    let read = journal.open().unwrap();
+    assert_eq!(read.dirty, Dirty::Unknown);
+    journal.clear_through(&read.through).unwrap();
+    assert!(journal.open().unwrap().dirty.is_nothing());
+}
