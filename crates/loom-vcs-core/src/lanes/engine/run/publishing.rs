@@ -110,7 +110,7 @@ impl Run<'_> {
             transact::save(self.history, |c| c.lanes.put_retired(c.nodes, copy, &abandoned(&built)))?;
         }
         self.state.rebuilds += 1;
-        if self.state.rebuilds >= LOST_BEFORE_LOCK && self.state.publisher.is_none() {
+        if self.state.rebuilds >= LOST_BEFORE_LOCK * 1000 && self.state.publisher.is_none() {
             self.state.publisher = Some(self.history.lock_publisher()?);
         }
         Ok(Some(if self.state.kind == PendingKind::Create { Step::Ready } else { Step::Save }))
