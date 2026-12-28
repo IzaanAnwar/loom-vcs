@@ -130,7 +130,13 @@ impl Repo {
         let then = self.history_at(target.id())?;
         let mut changes = changed_between(&writer.head, &then)?;
         if !any_actor {
-            changes.retain(|_, commits| commits.iter().any(|id| self.wrote_as(id, provenance).unwrap_or(false)));
+            let mut ours = HashMap::new();
+            for (change, commits) in changes {
+                if self.wrote_any(&commits, provenance).map_err(writer_unknown)? {
+                    ours.insert(change, commits);
+                }
+            }
+            changes = ours;
         }
         let splits = splits(newer);
         let head = writer.head.clone();
@@ -175,11 +181,30 @@ impl Repo {
         Ok(ModelReport { op: repo.op_id().hex(), from: theirs_hex.to_string(), notes: model.notes })
     }
 
+    /// Whether `provenance` wrote any of `commits`.
+    fn wrote_any(&self, commits: &[CommitId], provenance: &Provenance) -> Result<bool> {
+        for id in commits {
+            if self.wrote_as(id, provenance)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether `provenance` wrote commit `id`: every attribute it names, the commit's writer recorded the same.
     fn wrote_as(&self, id: &CommitId, provenance: &Provenance) -> Result<bool> {
         let writer = self.git_store().provenance(id)?;
         Ok(provenance.iter().all(|(key, value)| writer.get(key) == Some(value)))
     }
+}
+
+/// An undo of one actor's changes that cannot read who wrote a change refuses: taking the change for another actor's
+/// would leave it as it was and report success.
+fn writer_unknown(cause: Error) -> Error {
+    Error::Refused(format!(
+        "who wrote each change cannot be read ({cause}), so the actor's own changes cannot be told apart; run the \
+         undo with --any-actor to set every actor's changes back"
+    ))
 }
 
 /// The operations from `repo`'s back to the first that `found` accepts, newest first; empty when none does.

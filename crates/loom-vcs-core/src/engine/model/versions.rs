@@ -476,7 +476,10 @@ impl<'a> ChangeModel<'a> {
         if resolved.is_none() && merged.as_deref() == Some(ours_edge.as_slice()) {
             return Ok(ours.parent_ids().to_vec());
         }
-        let resolved = resolved.filter(|parents| !parents.iter().any(|p| is_descendant(tx, p, ours.id())));
+        let resolved = match resolved {
+            Some(parents) if !any_descends(tx, &parents, ours.id())? => Some(parents),
+            _ => None,
+        };
         match resolved {
             Some(parents) => Ok(parents),
             None => {
@@ -746,8 +749,15 @@ fn commit(repo: &dyn jj_lib::repo::Repo, id: &CommitId) -> Result<Commit> {
     repo.store().get_commit(id).ctx("reading a commit")
 }
 
-fn is_descendant(tx: &MutableRepo, id: &CommitId, of: &CommitId) -> bool {
-    block_on(tx.index().is_ancestor(of, id)).unwrap_or(false)
+/// Whether any of `ids` descends from `of`. An index that cannot be read is an error, never "no": a parent taken for
+/// one that does not descend would make a cycle.
+fn any_descends(tx: &MutableRepo, ids: &[CommitId], of: &CommitId) -> Result<bool> {
+    for id in ids {
+        if block_on(tx.index().is_ancestor(of, id)).ctx("reading the commit index")? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn hexes(edge: &[Parent]) -> Vec<String> {

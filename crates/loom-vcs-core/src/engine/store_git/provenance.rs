@@ -155,7 +155,9 @@ impl ProvenanceLog {
         f.write_all(&record).map_err(Error::io(self.path.display()))
     }
 
-    /// The attributes recorded for a commit, reading only what was appended since the last lookup.
+    /// The attributes recorded for a commit, reading only what was appended since the last lookup; `None` for a
+    /// commit this store did not write. The store makes the log when it is made, so a log that is gone was lost, and
+    /// who wrote each commit is unknown: an error, never "not this store's".
     pub(crate) fn get(&self, id: &[u8]) -> Result<Option<Attributes>> {
         let mut guard = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let (read_to, index) = &mut *guard;
@@ -164,7 +166,12 @@ impl ProvenanceLog {
         }
         let mut f = match std::fs::File::open(&self.path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::NotFound(format!(
+                    "the provenance log {}: it is made with the store, so it was lost",
+                    self.path.display()
+                )));
+            }
             Err(e) => return Err(Error::io(self.path.display())(e)),
         };
         f.seek(SeekFrom::Start(*read_to)).map_err(Error::io(self.path.display()))?;
