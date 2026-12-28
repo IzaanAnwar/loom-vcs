@@ -284,6 +284,7 @@ impl Holder {
     }
 
     /// Has the process write `bytes` at the start of the file through its writable mapping, and waits until it has.
+    #[cfg(target_os = "linux")]
     pub fn write(&mut self, bytes: &str) {
         use std::io::{BufRead as _, Write as _};
         let input = self.0.stdin.as_mut().unwrap();
