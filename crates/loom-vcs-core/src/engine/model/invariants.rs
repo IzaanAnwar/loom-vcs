@@ -1,7 +1,7 @@
 //! What no publish may break, checked on a transaction before anything of it is written:
 //!
-//! - **One version:** each change of ours has exactly one visible commit, and no version of it that a later one replaced is
-//!   visible again.
+//! - **One version:** each change of ours has exactly one visible commit, and no version of it that a later one
+//!   replaced is visible again.
 //! - **Theirs untouched:** no commit outside ours is rewritten.
 //!
 //! The walk covers every commit the transaction makes visible, whether or not the store held it before: a write that

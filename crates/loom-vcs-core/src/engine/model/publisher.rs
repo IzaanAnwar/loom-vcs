@@ -1,6 +1,6 @@
 //! The publisher: the one path every write takes, under the store lock. It compares the store's head with the one the
-//! write was built on, checks the invariants on the transaction before anything of it is written, writes the operation, and
-//! hands it with the records to the commit point, which makes it current with one barrier.
+//! write was built on, checks the invariants on the transaction before anything of it is written, writes the
+//! operation, and hands it with the records to the commit point, which makes it current with one barrier.
 
 use std::ops::Deref;
 use std::sync::Arc;

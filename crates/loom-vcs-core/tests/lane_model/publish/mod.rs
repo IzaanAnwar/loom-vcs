@@ -4,13 +4,14 @@
 //!
 //! Properties:
 //! - `honest`: a live generation at the name holds what its lane says it holds, unless the writer changed it.
-//! - `foreign kept`: nothing loom did not make is ever removed, or recorded as a build of loom's that a prune would free.
+//! - `foreign kept`: nothing loom did not make is ever removed, or recorded as a build of loom's that a prune would
+//!   free.
 //! - `no leak`: once the process is done, every generation in loom's area is in a slot the lane names, so it will be
 //!   freed.
 //! - `retired in place`: once the process is done, every retired generation is in the slot its entry records.
 //! - `one role`: no generation the lane has live, or is publishing, is also retired, where a prune would free it.
-//! - `a save builds and swaps nothing`: a save never builds, records or acts on a publish of its own, nor acts to finish
-//!   one an earlier run left pending.
+//! - `a save builds and swaps nothing`: a save never builds, records or acts on a publish of its own, nor acts to
+//!   finish one an earlier run left pending.
 //! - `continues`: once the outside world stops, the operations left run to their end within a bounded number of steps.
 //! - `cleared`: once a person moves aside what obstructs the copy, a fresh run of the same operation completes it.
 //! - examples the checker must find, so the properties are not met by never reaching the cases: a fault the copy
