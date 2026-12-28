@@ -1,9 +1,10 @@
 //! The lane engine: creating, updating and archiving copies, recovering an interrupted publish, and pruning retired
 //! generations when a person or an agent asks, over any `History` and `CopyBackend`.
 //!
-//! Every operation is a run of steps in the order the model checker proved (`tests/lane_model`), and every decision is
-//! one of the `decide` functions the model calls. A run can stop after any step, as a killed process does; the next
-//! operation on the copy cleans its area and recovers first.
+//! Every operation is a run of steps, and every decision is one of the `decide` functions. The model in
+//! `tests/lane_model` calls the same functions from its own copy of the steps, and the paths it finds are replayed step
+//! by step on this engine; engine tests cover what the model's copy of the steps does not reach. A run can stop after
+//! any step, as a killed process does; the next operation on the copy cleans its area and recovers first.
 
 mod abandon;
 mod area;
@@ -36,7 +37,8 @@ pub use self::run::{Paused, Run, Step};
 pub struct Report {
     /// A generation was published at the copy's name.
     pub published: bool,
-    /// What stopped the copy, or what a finished publish found. The copy is left for a person.
+    /// What stopped this operation, or what a finished publish found. Nothing stores it: the next operation observes
+    /// the copy again, and `Lanes::abandon` ends what no operation can finish.
     pub obstruction: Option<Obstruction>,
     /// Entries loom did not make, found in the copy's area: kept, captured into backups and recorded.
     pub found: Vec<Found>,

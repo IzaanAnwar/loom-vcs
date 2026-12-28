@@ -8,7 +8,7 @@
 //! - `lane`, `ids`, `name_key`: the lane format's types; `codec`: their bytes.
 //! - `trie`, `lane_store`: every lane of a store as one persistent value an operation names.
 //! - `decide`: the protocol's decisions as pure functions, shared by the engine and the model checker.
-//! - `engine`: create, update, archive, recover and prune, as runs of the model's steps.
+//! - `engine`: create, update, archive, recover, abandon and prune, as runs of steps.
 //! - `history`, `backend`: what lane code needs from the operation log and from where generations live; `memory`:
 //!   the reference implementation of both.
 //!

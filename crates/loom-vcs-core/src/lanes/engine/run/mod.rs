@@ -1,5 +1,5 @@
-//! One operation on a copy as a run of steps, in the order the model checker proved. Each step is one durable save or
-//! one backend act; a run stopped between any two leaves what recovery expects. This module starts a run and
+//! One operation on a copy as a run of steps. Each step is one durable save or one backend act, or an observation; a
+//! run stopped between any two leaves what recovery expects. This module starts a run and
 //! observes; `publishing` builds, acts and records.
 
 mod publishing;

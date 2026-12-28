@@ -1,5 +1,5 @@
-//! The memory backend's protocol steps. Every step is atomic and durable at once, so crash cases are covered by the
-//! model checker; these steps are what the engine's tests run.
+//! The memory backend's protocol steps. Every step is atomic and durable at once, so a crash can fall only between two
+//! steps, where the engine's tests stop a run; power cuts that undo part of a step are the model's to explore.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};

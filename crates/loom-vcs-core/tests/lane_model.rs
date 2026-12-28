@@ -1,6 +1,8 @@
-//! The model checker's proof of the lane protocol. Each model explores every interleaving of the protocol's steps with
-//! kills, power cuts and the outside world. The full protocol must hold every property; each weakened protocol, with
-//! one guard removed, must break one, which shows the guard is needed.
+//! Model checks of the lane protocol. Each model is its own copy of the protocol's steps, deciding with the library's
+//! `decide` functions, and explores every interleaving of those steps with kills, power cuts and the outside world. The
+//! full protocol must hold every property; each weakened protocol, with one guard removed, must break one, which shows
+//! the guard is needed. Example paths are replayed on the engine, so the copy is held to the code at those paths; run
+//! control the replays do not reach is covered by the engine's own tests.
 
 #[path = "lane_model/divergence.rs"]
 mod divergence;
