@@ -1,6 +1,6 @@
 //! macOS: every process of this user, through `proc_pidinfo`: its current and root directories, each descriptor's
-//! vnode path, and each file-backed mapping. Another user's processes, and descriptors held in Mach fileports or
-//! `SCM_RIGHTS` messages, cannot be listed, which is why this is a veto and never a proof.
+//! vnode path, and each file-backed mapping. Another user's processes are passed over, and descriptors held in Mach
+//! fileports or `SCM_RIGHTS` messages cannot be listed.
 
 use std::ffi::{CStr, c_void};
 use std::mem::size_of;
@@ -60,18 +60,16 @@ struct ProcRegionWithPathInfo {
     prp_vip: libc::vnode_info_path,
 }
 
-/// What processes of this user hold under any of `roots`, and whether every process could be inspected.
+/// What processes of this user hold under any of `roots`, and whether every one of them could be inspected.
 pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, bool) {
     let uid = unsafe { libc::getuid() };
     let mut sightings = vec![];
     let mut complete = true;
     for pid in all_pids() {
-        let Some(bsd) = info::<libc::proc_bsdinfo>(pid, libc::PROC_PIDTBSDINFO, 0) else {
-            complete = false;
-            continue;
-        };
-        if bsd.pbi_uid != uid {
-            complete = false;
+        // A process gone since the listing, or another user's, which the kernel does not describe to this one.
+        let Some(bsd) = info::<libc::proc_bsdinfo>(pid, libc::PROC_PIDTBSDINFO, 0) else { continue };
+        // A zombie has let go of everything it held.
+        if bsd.pbi_uid != uid || bsd.pbi_status == libc::SZOMB {
             continue;
         }
         let command = text(&bsd.pbi_name).filter(|n| !n.is_empty()).or_else(|| text(&bsd.pbi_comm)).unwrap_or_default();
@@ -80,10 +78,13 @@ pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, bool) {
                 sightings.push(Sighting { pid: pid as u32, command: command.clone(), how, path, writes });
             }
         };
-        if let Some(dirs) = info::<libc::proc_vnodepathinfo>(pid, libc::PROC_PIDVNODEPATHINFO, 0) {
-            for dir in [&dirs.pvi_cdir, &dirs.pvi_rdir] {
-                add(vnode_path(dir), HeldBy::CurrentDirectory, false);
-            }
+        // A process of this user that cannot be described makes the view incomplete, unless it is gone.
+        let Some(dirs) = info::<libc::proc_vnodepathinfo>(pid, libc::PROC_PIDVNODEPATHINFO, 0) else {
+            complete &= unsafe { libc::kill(pid, 0) } != 0;
+            continue;
+        };
+        for dir in [&dirs.pvi_cdir, &dirs.pvi_rdir] {
+            add(vnode_path(dir), HeldBy::CurrentDirectory, false);
         }
         for (path, writes) in descriptors(pid) {
             add(path, HeldBy::Descriptor, writes);

@@ -1,6 +1,6 @@
 //! Linux: every process of this user, through `/proc`: each thread's current directory, the root, each descriptor and
-//! each file-backed mapping. Another user's processes, and descriptors parked in socket queues, cannot be seen, which
-//! is why this is a veto and never a proof.
+//! each file-backed mapping. Another user's processes are passed over, and descriptors parked in socket queues cannot
+//! be seen.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use super::Sighting;
 use crate::lanes::backend::HeldBy;
 
-/// What processes of this user hold under any of `roots`, and whether every process could be inspected.
+/// What processes of this user hold under any of `roots`, and whether every one of them could be inspected.
 pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, bool) {
     let uid = unsafe { libc::getuid() };
     let mut sightings = vec![];
@@ -17,8 +17,9 @@ pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, bool) {
     for entry in procs.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
         let dir = entry.path();
-        if dir.metadata().map(|m| m.uid()).ok() != Some(uid) {
-            complete = false;
+        // A process gone since the listing holds nothing.
+        let Ok(owner) = dir.metadata().map(|m| m.uid()) else { continue };
+        if owner != uid {
             continue;
         }
         let command = std::fs::read_to_string(dir.join("comm")).unwrap_or_default().trim().to_string();
@@ -36,12 +37,16 @@ pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, bool) {
                 add(path, HeldBy::CurrentDirectory, false);
             }
         }
-        if let Ok(fds) = std::fs::read_dir(dir.join("fd")) {
-            for fd in fds.flatten() {
-                if let Ok(path) = std::fs::read_link(fd.path()) {
-                    let info = std::fs::read_to_string(dir.join("fdinfo").join(fd.file_name())).unwrap_or_default();
-                    add(path, HeldBy::Descriptor, opened_for_writing(&info));
-                }
+        // A process of this user whose descriptors cannot be listed makes the view incomplete, unless it is gone or a
+        // zombie, which has let go of everything it held.
+        let Ok(fds) = std::fs::read_dir(dir.join("fd")) else {
+            complete &= !dir.exists() || is_zombie(&dir);
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Ok(path) = std::fs::read_link(fd.path()) {
+                let info = std::fs::read_to_string(dir.join("fdinfo").join(fd.file_name())).unwrap_or_default();
+                add(path, HeldBy::Descriptor, opened_for_writing(&info));
             }
         }
         for (path, writes) in mappings(&dir) {
@@ -49,6 +54,13 @@ pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, bool) {
         }
     }
     (sightings, complete)
+}
+
+/// Whether `/proc/<pid>/stat` gives the process's state as a zombie. The state follows the command, which ends at the
+/// last `)`.
+fn is_zombie(dir: &Path) -> bool {
+    let stat = std::fs::read_to_string(dir.join("stat")).unwrap_or_default();
+    stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
 }
 
 /// Whether a descriptor's `/proc/<pid>/fdinfo` says it was opened for writing. Unreadable flags count as writing.
@@ -77,6 +89,15 @@ fn mapping(line: &str) -> Option<(PathBuf, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zombie_is_told_by_the_state_after_the_last_parenthesis() {
+        let scratch = tempfile::tempdir().unwrap();
+        for (stat, zombie) in [("7 (a) Z) S 1", false), ("7 (a) S) Z 1", true), ("7 (Z) R 1", false), ("", false)] {
+            std::fs::write(scratch.path().join("stat"), stat).unwrap();
+            assert_eq!(is_zombie(scratch.path()), zombie, "{stat:?}");
+        }
+    }
 
     #[test]
     fn a_mapped_path_is_read_whole_with_its_spaces_and_writes_only_when_shared_and_writable() {
