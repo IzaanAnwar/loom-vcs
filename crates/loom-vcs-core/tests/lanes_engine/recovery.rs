@@ -140,6 +140,34 @@ fn a_name_taken_during_the_publish_is_swapped_back_and_the_built_generation_reti
     store.assert_no_leak(copy);
 }
 
+/// A name taken during a create's rename: the build retires, and the copy reports the name. Each retry while the name
+/// stays taken looks at the name before it builds, so it builds nothing.
+#[test]
+fn a_create_retried_while_its_name_is_taken_builds_nothing() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let change = store.change.clone();
+    let copy = store.lanes().reserve("main", &change).unwrap();
+    let place = store.lane(copy).place;
+    let outside = store.outside.clone();
+    let report = {
+        let mut lanes = store.lanes();
+        let mut run = lanes.start(copy, Op::Create).unwrap();
+        run_to(&mut run, Step::Act);
+        outside.take_name(&place, &[("theirs.txt", b"theirs")]).unwrap();
+        run.finish().unwrap()
+    };
+    assert_eq!(report.obstruction, Some(Obstruction::ForeignAtName), "{report:?}");
+    assert_eq!(store.retired(copy).len(), 1, "the build retires");
+    let built = store.outside.area_view(&place).unwrap().built.len();
+
+    for _ in 0..2 {
+        let report = store.lanes().start(copy, Op::Create).unwrap().finish().unwrap();
+        assert_eq!(report.obstruction, Some(Obstruction::ForeignAtName), "{report:?}");
+    }
+    assert_eq!(store.outside.area_view(&place).unwrap().built.len(), built, "no retry built a generation");
+    assert_eq!(store.read(copy, "theirs.txt").as_deref(), Some("theirs"));
+}
+
 #[test]
 fn entries_planted_in_the_area_are_kept_backed_up_and_never_reused_as_a_slot() {
     let mut store = Store::with(&[("a.txt", "1")]);

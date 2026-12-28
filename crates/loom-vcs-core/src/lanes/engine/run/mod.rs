@@ -11,7 +11,7 @@ use super::transact::{self, Change};
 use super::{Backup, Behind, Chain, Op, Report, Why, lane_at, wanted_tree};
 use crate::lanes::backend::{CopyBackend, CopyLock};
 use crate::lanes::decide::recovery::{self, Recovery};
-use crate::lanes::decide::{Obstruction, publish};
+use crate::lanes::decide::{Found, Obstruction, publish};
 use crate::lanes::history::{ChangeTree, History, PublisherLock};
 use crate::lanes::ids::{CopyId, GenId, TreeId};
 use crate::lanes::lane::{Gen, Lane, LaneState, PendingKind};
@@ -252,19 +252,11 @@ impl<'a> Run<'a> {
     fn ready(&mut self) -> Result<Option<Step>> {
         let lane = self.lane()?;
         if self.state.op == Op::Create {
-            return Ok(match lane.state {
-                LaneState::Reserved => {
-                    match wanted_tree(self.history.change_tree(&self.history.head()?, &lane.change)?) {
-                        Ok(tree) => {
-                            self.state.target = Some(tree);
-                            Some(Step::Build)
-                        }
-                        Err(obstruction) => self.stop(obstruction),
-                    }
-                }
-                LaneState::Active => self.done(),
-                LaneState::Archived => self.stop(Obstruction::NotActive),
-            });
+            return match lane.state {
+                LaneState::Reserved => self.ready_to_create(&lane),
+                LaneState::Active => Ok(self.done()),
+                LaneState::Archived => Ok(self.stop(Obstruction::NotActive)),
+            };
         }
         if self.state.op == Op::Archive && lane.state == LaneState::Archived {
             return Ok(self.done());
@@ -272,6 +264,21 @@ impl<'a> Run<'a> {
         let at_name = self.backend.observe_name(&lane.place, lane.live.as_ref())?;
         Ok(match publish::check_ready(&lane, at_name) {
             Ok(()) => Some(Step::Save),
+            Err(obstruction) => self.stop(obstruction),
+        })
+    }
+
+    /// A create builds only while nothing is at the copy's name. Its rename never replaces, so a build made while the
+    /// name is taken would only retire again, a whole generation on every retry.
+    fn ready_to_create(&mut self, lane: &Lane) -> Result<Option<Step>> {
+        if self.backend.observe_name(&lane.place, None)? != Found::Absent {
+            return Ok(self.stop(Obstruction::ForeignAtName));
+        }
+        Ok(match wanted_tree(self.history.change_tree(&self.history.head()?, &lane.change)?) {
+            Ok(tree) => {
+                self.state.target = Some(tree);
+                Some(Step::Build)
+            }
             Err(obstruction) => self.stop(obstruction),
         })
     }
