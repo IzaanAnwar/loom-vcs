@@ -56,6 +56,8 @@ pub struct Paused {
     finish_with: Option<Obstruction>,
     /// A publish an earlier run left pending is being recovered; the op itself runs after it.
     recovering: bool,
+    /// The acts done again for the pending record, each at most once.
+    reacted: Vec<Step>,
     report: Report,
     /// Builds made again because the change moved before the publish was recorded.
     rebuilds: u32,
@@ -94,6 +96,7 @@ impl<'a> Run<'a> {
             archive_slot: None,
             finish_with: None,
             recovering: false,
+            reacted: vec![],
             report: Report::default(),
             rebuilds: 0,
             publisher: None,
@@ -237,16 +240,26 @@ impl<'a> Run<'a> {
                 self.state.finish_with = obstruction;
                 Some(Step::Finish)
             }
-            Recovery::PublishAgain | Recovery::RenameAgain => Some(Step::Act),
+            Recovery::PublishAgain | Recovery::RenameAgain => self.act_again(Step::Act),
             Recovery::RetireNext(obstruction) => {
                 self.state.finish_with = Some(obstruction);
                 Some(Step::RetireNext)
             }
             Recovery::DropNext => Some(Step::DropNext),
-            Recovery::SwapBackThenRetireNext(_) => Some(Step::SwapBack),
-            Recovery::RenameForeignBack => Some(Step::RenameBack),
+            Recovery::SwapBackThenRetireNext(_) => self.act_again(Step::SwapBack),
+            Recovery::RenameForeignBack => self.act_again(Step::RenameBack),
             Recovery::Refuse(obstruction) => self.stop(obstruction),
         })
+    }
+
+    /// Does an act again for the pending record, once per kind of act. Another process that undoes it again could
+    /// hold the run forever, so the publish is left pending, and reported, for the next operation.
+    fn act_again(&mut self, step: Step) -> Option<Step> {
+        if self.state.reacted.contains(&step) {
+            return self.stop(Obstruction::Contended);
+        }
+        self.state.reacted.push(step);
+        Some(step)
     }
 
     fn ready(&mut self) -> Result<Option<Step>> {

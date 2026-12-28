@@ -194,6 +194,40 @@ fn a_copy_whose_create_never_published_is_archived_and_its_name_freed() {
     assert_ne!(store.lanes().reserve("main", &change).unwrap(), copy, "the name is free for another copy");
 }
 
+/// Another process exchanges the name and the build's slot back after each act of an update. Loom acts again once;
+/// when that act is undone too, it stops and leaves the publish pending, and the next update, with nobody in the way,
+/// recovers it and publishes.
+#[test]
+fn a_publish_another_process_keeps_undoing_is_left_pending_after_one_more_act() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let place = store.lane(copy).place;
+    store.move_change(&[("a.txt", "2")]);
+    // Numbers are given in order, so the build takes the one after the live generation's.
+    let slot = GenId(store.lane(copy).live.unwrap().id.0 + 1);
+
+    let outside = store.outside.clone();
+    let report = {
+        let mut lanes = store.lanes();
+        let mut run = lanes.start(copy, Op::Update).unwrap();
+        run_to(&mut run, Step::Check);
+        outside.exchange(&place, slot).unwrap();
+        assert!(run.step().unwrap().is_none());
+        assert_eq!(run.at(), Step::Act, "the act is done again once");
+        assert!(run.step().unwrap().is_none());
+        outside.exchange(&place, slot).unwrap();
+        run.finish().unwrap()
+    };
+    assert_eq!(report.obstruction, Some(Obstruction::Contended), "{report:?}");
+    assert!(store.lane(copy).pending.is_some(), "left pending for the next operation");
+
+    let report = store.lanes().update(copy).unwrap();
+    assert_eq!(report.obstruction, None, "{report:?}");
+    assert_eq!(store.lane(copy).pending, None);
+    assert_eq!(store.read(copy, "a.txt").as_deref(), Some("2"));
+    store.assert_no_leak(copy);
+}
+
 #[test]
 fn entries_planted_in_the_area_are_kept_backed_up_and_never_reused_as_a_slot() {
     let mut store = Store::with(&[("a.txt", "1")]);

@@ -36,6 +36,10 @@ pub enum Obstruction {
     SlotTaken,
     /// A publish is still pending; recovery runs first.
     PendingPublish,
+    /// Another process undid an act loom had already done again for the same pending publish. Loom does each kind of
+    /// act again at most once per pending record, so a process that keeps moving the copy's places cannot hold a run;
+    /// the publish stays pending for the next operation.
+    Contended,
     /// The copy is not active: it is being made, or it is archived.
     NotActive,
     /// The copy's change has several visible commits, from a fetch of rewritten history; a person picks one.

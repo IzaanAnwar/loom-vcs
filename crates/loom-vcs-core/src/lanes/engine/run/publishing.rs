@@ -95,6 +95,7 @@ impl Run<'_> {
         })?;
         if written {
             self.state.publisher = None;
+            self.state.reacted.clear();
             return Ok(Some(Step::Act));
         }
         self.rebuild(&lane)
@@ -154,6 +155,7 @@ impl Run<'_> {
             c.put(&lane)?;
             Ok(pending.kind)
         })?;
+        self.state.reacted.clear();
         self.state.report.published |= kind != PendingKind::Archive;
         self.state.report.obstruction = self.state.finish_with.take();
         Ok(if kind == PendingKind::Update { Some(Step::WindowCapture) } else { self.done() })
@@ -188,6 +190,7 @@ impl Run<'_> {
             }
             c.put(&lane)
         })?;
+        self.state.reacted.clear();
         self.state.report.obstruction = self.state.finish_with.take();
         Ok(self.done())
     }
@@ -200,6 +203,7 @@ impl Run<'_> {
             c.put(&lane)
         })?;
         self.state.recovering = false;
+        self.state.reacted.clear();
         self.state.kind = kind_of(self.state.op);
         self.state.building = None;
         Ok(Some(Step::Cleanup))

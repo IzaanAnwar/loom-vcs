@@ -440,6 +440,16 @@ impl State {
         Ok(area.slots.len() + area.prune.len() < before)
     }
 
+    /// Another process exchanges what is at the copy's name with what is in a slot, as a second publisher of the copy
+    /// would. Nothing happens unless both places hold an entry.
+    pub fn exchange(&mut self, place: &Binding, generation: GenId) -> Result<()> {
+        let area = self.area_of_mut(place)?;
+        if let (Some(name), Some(slot)) = (area.name.as_mut(), area.slots.get_mut(&generation)) {
+            std::mem::swap(name, slot);
+        }
+        Ok(())
+    }
+
     /// No read of `path` in `generation` can open it from now on.
     pub fn make_unreadable(&mut self, generation: &Binding, path: &str) -> Result<()> {
         self.generation_mut(generation)?.unreadable.insert(path.into());
