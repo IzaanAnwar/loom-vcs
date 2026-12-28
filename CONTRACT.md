@@ -32,7 +32,8 @@ hand-edited object.
 **Missing means unknown.** Only the operation that makes a thing may write its clean state, and only where none is.
 Every other reader reads a missing or unreadable record as unknown, and never writes a clean one in its place:
 
-1. `lock_copy` may make the private area's directory, never a journal.
+1. `lock_copy` must make the private area's directory when it is gone, before a save reads its journal, and never a
+   journal. A clear can write nothing into a directory that is gone, so without it every save would walk.
 2. Only a create calls `make_journal`, under the copy lock and before the copy is at its name. It only adds: the marks
    directory first, then the journal, each only where none is. A create run again, or finished by a recovery, leaves a
    journal that is there as it is.
