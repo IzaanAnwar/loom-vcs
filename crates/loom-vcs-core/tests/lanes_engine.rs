@@ -474,7 +474,7 @@ fn a_lost_watch_directory_lists_every_retired_generation_once() {
     assert_eq!(listed(&mut store), 0, "listed once");
 
     std::fs::remove_file(stats.join("watches.whole")).unwrap();
-    assert_eq!(listed(&mut store), 3, "the mark went");
+    assert_eq!(listed(&mut store), 2, "the mark went: an update with nothing new retired none");
     store.lanes().update(copy).unwrap();
     assert_eq!(listed(&mut store), 0, "listed once");
 }
