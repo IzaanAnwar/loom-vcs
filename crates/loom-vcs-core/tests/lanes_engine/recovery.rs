@@ -142,9 +142,8 @@ fn a_name_taken_during_the_publish_is_swapped_back_and_the_built_generation_reti
 
 /// A name taken during a create's rename: the build retires, and the copy reports the name. Each retry while the name
 /// stays taken looks at the name before it builds, so it builds nothing.
-#[test]
-fn a_create_retried_while_its_name_is_taken_builds_nothing() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+/// A create whose name another process takes just before its rename: the build retires, and the copy stays reserved.
+fn create_with_its_name_taken(store: &mut Store) -> CopyId {
     let change = store.change.clone();
     let copy = store.lanes().reserve("main", &change).unwrap();
     let place = store.lane(copy).place;
@@ -158,6 +157,15 @@ fn a_create_retried_while_its_name_is_taken_builds_nothing() {
     };
     assert_eq!(report.obstruction, Some(Obstruction::ForeignAtName), "{report:?}");
     assert_eq!(store.retired(copy).len(), 1, "the build retires");
+    assert_eq!(store.lane(copy).state, LaneState::Reserved);
+    copy
+}
+
+#[test]
+fn a_create_retried_while_its_name_is_taken_builds_nothing() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = create_with_its_name_taken(&mut store);
+    let place = store.lane(copy).place;
     let built = store.outside.area_view(&place).unwrap().built.len();
 
     for _ in 0..2 {
@@ -166,6 +174,24 @@ fn a_create_retried_while_its_name_is_taken_builds_nothing() {
     }
     assert_eq!(store.outside.area_view(&place).unwrap().built.len(), built, "no retry built a generation");
     assert_eq!(store.read(copy, "theirs.txt").as_deref(), Some("theirs"));
+}
+
+/// An archive closes a copy whose create never published: the build stays retired in its slot for a prune, the entry
+/// at the name is left where it is, and the name is free for another copy.
+#[test]
+fn a_copy_whose_create_never_published_is_archived_and_its_name_freed() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = create_with_its_name_taken(&mut store);
+
+    let report = store.lanes().archive(copy).unwrap();
+    assert_eq!(report.obstruction, None, "{report:?}");
+    let lane = store.lane(copy);
+    assert_eq!((lane.state, lane.pending, lane.live), (LaneState::Archived, None, None));
+    assert_eq!(store.retired(copy).len(), 1, "the build stays retired, for a prune");
+    assert_eq!(store.read(copy, "theirs.txt").as_deref(), Some("theirs"), "the entry at the name is left");
+    store.assert_no_leak(copy);
+    let change = store.change.clone();
+    assert_ne!(store.lanes().reserve("main", &change).unwrap(), copy, "the name is free for another copy");
 }
 
 #[test]

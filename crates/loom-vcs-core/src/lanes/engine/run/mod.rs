@@ -258,8 +258,10 @@ impl<'a> Run<'a> {
                 LaneState::Archived => Ok(self.stop(Obstruction::NotActive)),
             };
         }
-        if self.state.op == Op::Archive && lane.state == LaneState::Archived {
-            return Ok(self.done());
+        match (self.state.op, lane.state) {
+            (Op::Archive, LaneState::Archived) => return Ok(self.done()),
+            (Op::Archive, LaneState::Reserved) => return self.close_reserved(),
+            _ => {}
         }
         let at_name = self.backend.observe_name(&lane.place, lane.live.as_ref())?;
         Ok(match publish::check_ready(&lane, at_name) {
@@ -281,6 +283,20 @@ impl<'a> Run<'a> {
             }
             Err(obstruction) => self.stop(obstruction),
         })
+    }
+
+    /// Archives a copy whose create never published. Recovery ran first, so nothing is pending, and no generation of
+    /// loom's was ever live at the name: what the create built is retired in its slot or recorded as abandoned, for a
+    /// prune. Whatever another process put at the name stays there, and the name is free for another copy.
+    fn close_reserved(&mut self) -> Result<Option<Step>> {
+        self.save_lane(|c, mut lane| {
+            if lane.pending.is_some() {
+                return Err(Error::Refused("a publish is pending".into()));
+            }
+            lane.state = LaneState::Archived;
+            c.put(&lane)
+        })?;
+        Ok(self.done())
     }
 }
 
