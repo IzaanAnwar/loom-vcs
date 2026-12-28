@@ -24,7 +24,7 @@ fn every_row_of_the_table_is_decided_as_written() {
         (Create, Next, Absent, Recovery::Finish(None)),
         (Create, Absent, Next, Recovery::PublishAgain),
         (Create, Foreign, Next, Recovery::RetireNext(ForeignAtName)),
-        (Create, Absent, Absent, Recovery::Refuse(RootMissing)),
+        (Create, Absent, Absent, Recovery::DropNext),
         (Create, Foreign, Absent, Recovery::Refuse(RootMissing)),
         (Update, Next, Prior, Recovery::Finish(None)),
         (Update, Prior, Next, Recovery::PublishAgain),

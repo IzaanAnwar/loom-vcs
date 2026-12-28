@@ -228,6 +228,27 @@ fn a_build_replaced_in_its_slot_before_the_act_is_dropped_and_built_again() {
     }
 }
 
+/// A create killed before its act, whose build then left its slot, as an area on a volume a reboot clears loses it:
+/// nothing of loom's is at either place, so the next run drops the publish and builds again in a fresh slot.
+#[test]
+fn a_create_whose_build_vanished_before_the_act_builds_again() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let change = store.change.clone();
+    let copy = store.lanes().reserve("main", &change).unwrap();
+    let place = store.lane(copy).place;
+    run_to(&mut store.lanes().start(copy, Op::Create).unwrap(), Step::Act);
+    let pending = store.lane(copy).pending.expect("killed before the act");
+    let build = pending.next.expect("a create names its build");
+    assert!(store.outside.move_away(&place, &build.binding).unwrap());
+
+    let report = store.lanes().start(copy, Op::Create).unwrap().finish().unwrap();
+    assert_eq!(report.obstruction, None, "{report:?}");
+    assert!(report.published, "{report:?}");
+    assert_eq!(store.read(copy, "a.txt").as_deref(), Some("1"));
+    assert_ne!(store.lane(copy).live.unwrap().id, pending.slot, "built again in a fresh slot");
+    store.assert_no_leak(copy);
+}
+
 /// The gap between loom's last check of the slot and its exchange: an entry put in the build's slot there is carried
 /// to the name. Loom cannot tell that from a name taken after the exchange, so it reports the entry at the name and
 /// moves nothing more; the build stays the live generation, wherever the other process put it.
