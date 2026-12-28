@@ -1,5 +1,5 @@
-//! Paths the publish model found, run again through the engine over the memory backend, so the model cannot drift from
-//! the code it stands for.
+//! Paths the publish model found, run again through the engine over the memory backend, on the memory history and on a
+//! real store, so the model cannot drift from the code it stands for.
 //!
 //! Each of the model's steps is one of the engine's, except that the model makes a build in three (allocate, occupy,
 //! fence) where the engine makes it in one; what the outside world does between those three, the memory backend's
@@ -13,7 +13,7 @@ use std::fmt::Debug;
 
 use loom_vcs_core::lanes::decide::prune::State as PruneState;
 use loom_vcs_core::lanes::engine::{Op as EngineOp, Paused, Step as EngineStep};
-use loom_vcs_core::lanes::history::{FileBytes, History};
+use loom_vcs_core::lanes::history::FileBytes;
 use loom_vcs_core::lanes::ids::{CopyId, GenId};
 use loom_vcs_core::lanes::lane::{self, Binding, Gen, Lane as EngineLane, PendingKind};
 use loom_vcs_core::lanes::memory::{Act, AreaView, During};
@@ -21,7 +21,7 @@ use loom_vcs_core::lanes::memory::{Act, AreaView, During};
 use super::world::{CONFLICT, LaneState, Op, Process, Step, World};
 use super::{Action, Scenario};
 use crate::divergence::{Divergence, agree};
-use crate::fixture::{MemoryStore as Store, text};
+use crate::fixture::{Store, TestHistory, text};
 use crate::ns::{Entry, Num, Place};
 
 /// The tracked file whose value the model follows.
@@ -30,8 +30,11 @@ const THEIRS: &str = "theirs.txt";
 
 /// Replays `path` from its first state, comparing after every step. A fault of the harness panics with the path's
 /// steps; a difference between the engine and the model is the `Divergence`.
-pub fn replay(scenario: Scenario, path: &[(World, Option<Action>)]) -> Result<(), Divergence<EngineStep>> {
-    let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay_path(scenario, path)));
+pub fn replay<H: TestHistory>(
+    scenario: Scenario,
+    path: &[(World, Option<Action>)],
+) -> Result<(), Divergence<EngineStep>> {
+    let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay_path::<H>(scenario, path)));
     replayed.unwrap_or_else(|cause| {
         let last = path.last().map(|(w, _)| format!("{w:?}"));
         panic!(
@@ -49,8 +52,11 @@ pub fn describe(path: &[(World, Option<Action>)]) -> String {
     lines.join("\n")
 }
 
-fn replay_path(scenario: Scenario, path: &[(World, Option<Action>)]) -> Result<(), Divergence<EngineStep>> {
-    let mut replay = Replay::new(scenario);
+fn replay_path<H: TestHistory>(
+    scenario: Scenario,
+    path: &[(World, Option<Action>)],
+) -> Result<(), Divergence<EngineStep>> {
+    let mut replay = Replay::<H>::new(scenario);
     replay.check(&path[0].0, "the start")?;
     for (n, pair) in path.windows(2).enumerate() {
         let [(before, Some(action)), (after, _)] = pair else { unreachable!("each state but the last has an action") };
@@ -61,8 +67,8 @@ fn replay_path(scenario: Scenario, path: &[(World, Option<Action>)]) -> Result<(
     Ok(())
 }
 
-struct Replay {
-    store: Store,
+struct Replay<H: TestHistory> {
+    store: Store<H>,
     copy: CopyId,
     place: Binding,
     run: Option<Paused>,
@@ -81,9 +87,9 @@ struct Replay {
     last: Option<EngineStep>,
 }
 
-impl Replay {
+impl<H: TestHistory> Replay<H> {
     fn new(scenario: Scenario) -> Self {
-        let mut store = Store::with(&[(FILE, "0")]);
+        let mut store = Store::<H>::with(&[(FILE, "0")]);
         let change = store.change.clone();
         let copy = match scenario {
             Scenario::Create => store.lanes().reserve("copy", &change).unwrap(),
@@ -444,10 +450,10 @@ fn engine_step(step: Step) -> EngineStep {
     }
 }
 
-/// The model's value for a file's text: the model writes every conflict as one value, the memory history both sides
-/// between markers.
+/// The model's value for a file's text: the model writes every conflict as one value, a history both sides between
+/// markers.
 fn value(text: String) -> String {
-    if text.starts_with("<<<<<<< change\n") { CONFLICT.to_string() } else { text }
+    if text.starts_with("<<<<<<< ") { CONFLICT.to_string() } else { text }
 }
 
 fn theirs() -> Vec<(String, FileBytes)> {

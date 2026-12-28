@@ -550,6 +550,33 @@ fn two_copies_of_one_change_that_disagree_leave_one_commit_with_a_conflict() {
     }
 }
 
+/// A conflict reaches a copy as a file with markers. What a person types inside one side is that side's edit when it
+/// is saved: the change keeps the conflict, the edited side and the other side as it was.
+#[test]
+fn an_edit_inside_one_side_of_a_conflict_in_a_copy_is_saved_as_that_sides_edit() {
+    let (_dir, mut history) = history();
+    let (change, letters) = new_change(history.repo(), &[("a", Some(b"base\n"))]);
+    let mut backend = MemoryBackend::over(history.trees_mut()).unwrap();
+    let one = copy_writes(&mut history, &mut backend, "one", &change, "one\n");
+    let two = copy_writes(&mut history, &mut backend, "two", &change, "two\n");
+    update(&mut history, &mut backend, one);
+    update(&mut history, &mut backend, two);
+
+    let place = Lanes::new(&mut history, &mut backend).lane(two).unwrap().place;
+    let outside = backend.outside();
+    let shown = outside.read_at_name(history.trees(), &place, "a").unwrap().expect("the conflict's file");
+    let shown = String::from_utf8(shown.to_vec()).unwrap();
+    assert!(shown.starts_with("<<<<<<< "), "{shown}");
+    outside.write_at_name(&place, "a", Some(shown.replacen("two\n", "two, edited\n", 1).as_bytes())).unwrap();
+    update(&mut history, &mut backend, two);
+
+    let repo = history.repo();
+    assert_eq!(repo.show(&Rev::Change(&letters)).unwrap().conflicted_paths, vec!["a"]);
+    let mut sides = repo.conflict_sides(&Rev::Change(&letters), "a").unwrap();
+    sides.sort();
+    assert_eq!(sides, [Some(b"one\n".to_vec()), Some(b"two, edited\n".to_vec())]);
+}
+
 /// A change another store rewrote shows both its versions here, as two commits neither of which is ours. That is no
 /// bug: the change reads as divergent, no version is picked, and a capture into it is kept whole in a backup.
 #[test]

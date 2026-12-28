@@ -452,7 +452,9 @@ impl Steps {
 /// Random sequences of syncs, moves, squashes, saves, new changes, undos of any earlier operation (undos among them)
 /// and two-version merges, with trunk moving in between. Every save writes a file of its own, named for its change,
 /// so no two writes touch one file: after every step no change's own diff touches a trunk file or a file another
-/// change's own diff touches, and nothing is conflicted.
+/// change's own diff touches, and nothing is conflicted. Sequences are 40 steps long: an undo that puts a version's
+/// whole tree on parents that moved since needs a move, a trunk move and the undo in that order, which 14 steps
+/// rarely make.
 #[test]
 fn no_own_diff_holds_trunk_or_parent_content_over_random_sequences() {
     for seed in 1..=24u64 {
@@ -461,7 +463,7 @@ fn no_own_diff_holds_trunk_or_parent_content_over_random_sequences() {
         let mut owned: Vec<(ChangeId, String)> = vec![];
         let mut ops: Vec<String> = vec![];
         let mut done = vec![];
-        for step in 0..14 {
+        for step in 0..40 {
             let live: Vec<(ChangeId, String)> = owned.iter().filter(|(c, _)| !f.gone(c)).cloned().collect();
             let pick = |steps: &mut Steps| live[steps.next(live.len())].clone();
             match if live.is_empty() { 5 } else { steps.next(8) } {

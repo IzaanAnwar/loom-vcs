@@ -21,6 +21,7 @@ use std::collections::BTreeSet;
 use loom_vcs_core::lanes::engine::{PruneStep, Step as EngineStep};
 use stateright::{Checker, Expectation, HasDiscoveries, Model as _, Path};
 
+use self::fixture::TestHistory;
 use self::progress::ProgressModel;
 use self::prune::{PruneModel, Scenario as PruneScenario, Weakening as PruneWeakening};
 use self::publish::{Action, PublishModel, Scenario, Weakening, World};
@@ -149,8 +150,7 @@ fn each_publish_guard_removed_gives_a_counterexample() {
 
 /// The path to each example, from models whose faults are kills only, run again through the engine: the model and
 /// the engine agree on the lane record and the area after every step.
-#[test]
-fn the_engine_follows_the_model_on_each_example() {
+fn the_engine_follows_the_model_on_each_example<H: TestHistory>() {
     let quiet = PublishModel { faults: 0, takes: 0, plants: 0, replaces: 0, moves: 0, writes: 0, cuts: false, ..FULL };
     let cases = [
         (PublishModel { faults: 1, takes: 1, writes: 1, moves: 1, ..quiet }, "recovers from a fault"),
@@ -170,7 +170,7 @@ fn the_engine_follows_the_model_on_each_example() {
     ];
     for (model, example) in cases {
         let path = path_to(model, example).into_vec();
-        if let Err(divergence) = publish::replay(model.scenario, &path) {
+        if let Err(divergence) = publish::replay::<H>(model.scenario, &path) {
             panic!("{:?}, {example:?}: {divergence:?}\n{}", model.scenario, publish::describe(&path));
         }
     }
@@ -178,8 +178,7 @@ fn the_engine_follows_the_model_on_each_example() {
 
 /// A counterexample from a model with one guard removed does not replay: the engine keeps the guard, so the two agree
 /// up to the step where the guard acts and part there, on what the guard protects.
-#[test]
-fn the_engine_does_not_follow_a_counterexample_of_a_removed_guard() {
+fn the_engine_does_not_follow_a_counterexample_of_a_removed_guard<H: TestHistory>() {
     let cases = [
         (Weakening::NoTargetCheck, Scenario::Update, "settles", EngineStep::WritePending, "step"),
         (Weakening::NoIdentityCheck, Scenario::Update, "settles", EngineStep::Check, "step"),
@@ -191,7 +190,7 @@ fn the_engine_does_not_follow_a_counterexample_of_a_removed_guard() {
     for (weakening, scenario, property, step, field) in cases {
         let model = PublishModel { scenario, weakening, cuts: false, ..FULL };
         let path = path_to(model, property).into_vec();
-        let divergence = publish::replay(scenario, &path)
+        let divergence = publish::replay::<H>(scenario, &path)
             .expect_err(&format!("the engine followed {weakening:?} to break {property:?}"));
         if (divergence.step, divergence.field) != (Some(step), field) {
             parted_elsewhere.push(format!("{weakening:?}: {divergence:?}\n{}", publish::describe(&path)));
@@ -292,8 +291,7 @@ fn a_file_a_backup_missed_is_left_and_nothing_is_lost() {
 /// or granule (the swaps in the gap, swapped before open, other mount, racy), no hook inside the walk's removal (a
 /// write in the gap), and kills only between steps, never between a mistaken move and the move back (stranded by a
 /// kill; the engine's own test stops it at that hook).
-#[test]
-fn the_engine_follows_the_prune_model_on_each_example() {
+fn the_engine_follows_the_prune_model_on_each_example<H: TestHistory>() {
     use PruneScenario::{Cut, Names, Unreadable, Writes};
     let cases = [
         (Names, "freed"),
@@ -317,7 +315,7 @@ fn the_engine_follows_the_prune_model_on_each_example() {
     for (scenario, example) in cases {
         let model = PruneModel { scenario, weakening: PruneWeakening::None, replay: true };
         let path = prune_path_to(model, example);
-        if let Err(divergence) = prune::replay::replay(scenario, &path) {
+        if let Err(divergence) = prune::replay::replay::<H>(scenario, &path) {
             panic!("{scenario:?}, {example:?}: {divergence:?}\n{}", prune::replay::describe(&path));
         }
     }
@@ -325,8 +323,7 @@ fn the_engine_follows_the_prune_model_on_each_example() {
 
 /// A counterexample of a removed guard, from the replay mode, does not replay: the engine keeps the guard, so the two
 /// agree up to the step where the guard acts and part there, on what the guard protects.
-#[test]
-fn the_engine_parts_from_a_prune_counterexample_where_the_guard_acts() {
+fn the_engine_parts_from_a_prune_counterexample_where_the_guard_acts<H: TestHistory>() {
     use PruneScenario::{Names, Writes};
     let cases = [
         (PruneWeakening::NoCommitCheck, Writes, "no capture undone", PruneStep::Commit, "step"),
@@ -341,7 +338,7 @@ fn the_engine_parts_from_a_prune_counterexample_where_the_guard_acts() {
     let mut parted_elsewhere = vec![];
     for (weakening, scenario, property, step, field) in cases {
         let path = prune_path_to(PruneModel { scenario, weakening, replay: true }, property);
-        let divergence = prune::replay::replay(scenario, &path)
+        let divergence = prune::replay::replay::<H>(scenario, &path)
             .expect_err(&format!("the engine followed {weakening:?} to break {property:?}"));
         if (divergence.step, divergence.field) != (Some(step), field) {
             parted_elsewhere.push(format!("{weakening:?}: {divergence:?}\n{}", prune::replay::describe(&path)));
@@ -349,3 +346,10 @@ fn the_engine_parts_from_a_prune_counterexample_where_the_guard_acts() {
     }
     assert!(parted_elsewhere.is_empty(), "{}", parted_elsewhere.join("\n\n"));
 }
+
+crate::on_both_histories!(
+    the_engine_follows_the_model_on_each_example,
+    the_engine_does_not_follow_a_counterexample_of_a_removed_guard,
+    the_engine_follows_the_prune_model_on_each_example,
+    the_engine_parts_from_a_prune_counterexample_where_the_guard_acts,
+);
