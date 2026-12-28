@@ -125,7 +125,7 @@ fn jj_attached_to_the_bridge_writes_beside_the_store_and_leaves_it_whole() {
     let root = pollster::block_on(repo.store().root_commit());
     let commit = tx.repo_mut().new_commit(vec![root.id().clone()], root.tree()).set_description("made by jj");
     let made = pollster::block_on(commit.write()).unwrap();
-    tx.repo_mut().set_local_bookmark_target(RefName::new("jj-made"), RefTarget::normal(Some(made.id().clone())));
+    tx.repo_mut().set_local_bookmark_target(RefName::new("jj-made"), RefTarget::normal(made.id().clone()));
     jj_lib::git::export_refs(tx.repo_mut()).unwrap();
     pollster::block_on(tx.commit("attached")).unwrap();
 
