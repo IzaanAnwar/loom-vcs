@@ -23,15 +23,20 @@ impl Run<'_> {
         let written = self.backend.written(&lane.place)?;
         let captured = self.backend.capture(self.history.trees_mut(), &live, &live.seen, Capture::Whole)?;
         let copy = self.state.copy;
-        let ((), _, backups) = transact::save_keeping(self.history, Some(&lane.change), |c| {
-            if c.keep(&live.seen, &captured)?.advances_base() && captured != live.seen {
+        let (carried, _, backups) = transact::save_keeping(self.history, Some(&lane.change), |c| {
+            let carried = c.keep(&live.seen, &captured)?.advances_base();
+            if carried && captured != live.seen {
                 let mut lane = c.lane(copy)?;
                 lane.live = Some(Gen { seen: captured.clone(), ..live.clone() });
                 c.put(&lane)?;
             }
-            Ok(())
+            Ok(carried)
         })?;
         self.state.report.backups.extend(backups);
+        // The live generation's writes are in the change now, so the backend need not list them again.
+        if carried && let Some((_, epoch)) = written.iter().find(|(id, _)| *id == live.id) {
+            self.backend.captured(&live, *epoch)?;
+        }
         let (_, backups) = retired::capture_written(self.history, self.backend, copy, &written)?;
         self.state.report.backups.extend(backups);
         if self.state.kind == PendingKind::Archive {

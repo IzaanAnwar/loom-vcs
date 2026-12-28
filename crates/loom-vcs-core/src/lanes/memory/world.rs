@@ -145,6 +145,8 @@ pub(super) struct Generation {
     /// Whether a prune removed the files of the base. Their bytes are in the store, so a capture saved them.
     pub base_removed: bool,
     pub holders: Vec<Holder>,
+    /// The area of the copy that built it; `None` for an entry loom did not make.
+    pub area: Option<u64>,
     /// Counts writes; `captured` is the count a saved capture held.
     pub epoch: Epoch,
     pub captured: Epoch,
@@ -159,6 +161,7 @@ impl Generation {
             unreadable: BTreeSet::new(),
             base_removed: false,
             holders: vec![],
+            area: None,
             epoch: Epoch(0),
             captured: Epoch(0),
         }
@@ -256,8 +259,8 @@ pub(super) struct State {
     /// Counts writes, for stamps.
     pub(super) writes: u64,
     pub(super) scheduled: Vec<Scheduled>,
-    /// Generations written since their last saved capture, by identity, in every area.
-    pub(super) dirty: BTreeSet<u64>,
+    /// Generations written since their last saved capture, by identity, under the area of the copy that built them.
+    pub(super) dirty: BTreeMap<u64, BTreeSet<u64>>,
     /// Entries and generations the backend looked at to list an area, what changed in it, or what was written: the
     /// work a sweep costs, counted.
     pub(super) visits: Cell<u64>,
@@ -275,7 +278,7 @@ impl State {
             prune_locked: Rc::default(),
             writes: 0,
             scheduled: vec![],
-            dirty: BTreeSet::new(),
+            dirty: BTreeMap::new(),
             visits: Cell::new(0),
         }
     }
@@ -326,7 +329,10 @@ impl State {
     pub fn write(&mut self, generation: &Binding, path: &str, bytes: Option<&[u8]>) -> Result<()> {
         self.writes += 1;
         let stamp = self.writes;
-        self.dirty.insert(number_of(generation)?);
+        let identity = number_of(generation)?;
+        if let Some(area) = self.generation(generation)?.area {
+            self.dirty.entry(area).or_default().insert(identity);
+        }
         let generation = self.generation_mut(generation)?;
         generation.files.insert(path.into(), bytes.map(Into::into));
         generation.stamps.insert(path.into(), stamp);

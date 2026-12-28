@@ -175,6 +175,21 @@ fn retired_with_a_late_write() -> (Store, CopyId, Binding) {
     (store, copy, old)
 }
 
+/// A write into the live generation is listed for the operation that saves it into the change, and never again.
+#[test]
+fn a_saved_write_into_the_live_generation_is_not_listed_again() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let place = store.lane(copy).place;
+    store.write(copy, "a.txt", "mine");
+    assert_eq!(store.backend.written(&place).unwrap().len(), 1);
+
+    let report = store.lanes().update(copy).unwrap();
+    assert!(!report.published, "the edit is saved into the change, and nothing is left to publish: {report:?}");
+    assert_eq!(store.change_file("a.txt").as_deref(), Some("mine"));
+    assert_eq!(store.backend.written(&place).unwrap(), vec![], "saved, so not listed again");
+}
+
 /// The process stops after a capture is saved and before the backend is told: the generation stays listed, and the
 /// next operation reads it again and saves nothing twice.
 #[test]
