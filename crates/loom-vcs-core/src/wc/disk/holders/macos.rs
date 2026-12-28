@@ -78,7 +78,8 @@ pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, bool) {
                 sightings.push(Sighting { pid: pid as u32, command: command.clone(), how, path, writes });
             }
         };
-        // A process of this user that cannot be described makes the view incomplete, unless it is gone.
+        // A process of this user that cannot be described makes the view incomplete, unless it is gone or the kernel
+        // refuses this user even a signal to it, which marks it privileged.
         let Some(dirs) = info::<libc::proc_vnodepathinfo>(pid, libc::PROC_PIDVNODEPATHINFO, 0) else {
             complete &= unsafe { libc::kill(pid, 0) } != 0;
             continue;

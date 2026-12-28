@@ -1,6 +1,7 @@
 //! The processes seen holding a generation. Seeing one keeps the generation and is reported. The view is complete when
-//! every process of this user was inspected: a retired generation lies in the area, which only this user may enter,
-//! so another user's process holds one only if it entered it while it was at the copy's name, or if it is privileged.
+//! every process of this user that the kernel lets it inspect was inspected: a retired generation lies in the area,
+//! which only this user may enter, so another user's process holds one only if it entered it while it was at the
+//! copy's name, or if it is privileged, and a process of this user the kernel refuses to show is privileged too.
 //! Those, and descriptors in flight between processes, are what a complete view can still miss. Loom's own process is
 //! never a holder: what it has open under a generation, it opened to read or prune that generation.
 //!
@@ -161,7 +162,7 @@ mod tests {
         holder.wait().unwrap();
         assert_eq!(writable, HashSet::from(["written".to_string()]), "{writable:?}");
         assert!(holders.iter().any(|h| h.how == HeldBy::Descriptor && h.pid == holder.id()), "{holders:?}");
-        assert!(scan.holders(&root).complete, "every process of this user was inspected");
+        assert!(scan.holders(&root).complete, "every process of this user the kernel shows was inspected");
         assert_eq!(Scan::of(&[]).writable(&root), HashSet::new(), "a root the scan did not look under");
     }
 }

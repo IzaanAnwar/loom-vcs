@@ -1,6 +1,6 @@
 //! Linux: every process of this user, through `/proc`: each thread's current directory, the root, each descriptor and
-//! each file-backed mapping. Another user's processes are passed over, and descriptors parked in socket queues cannot
-//! be seen.
+//! each file-backed mapping. Another user's processes are passed over, and so are this user's privileged ones, which
+//! the kernel does not let it inspect. Descriptors parked in socket queues cannot be seen.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -37,11 +37,18 @@ pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, bool) {
                 add(path, HeldBy::CurrentDirectory, false);
             }
         }
-        // A process of this user whose descriptors cannot be listed makes the view incomplete, unless it is gone or a
-        // zombie, which has let go of everything it held.
-        let Ok(fds) = std::fs::read_dir(dir.join("fd")) else {
-            complete &= !dir.exists() || is_zombie(&dir);
-            continue;
+        let fds = match std::fs::read_dir(dir.join("fd")) {
+            Ok(fds) => fds,
+            // The kernel lists the descriptors only of a process this user could trace. One it refuses changed its
+            // credentials or holds capabilities this user lacks, so it is privileged and passed over like another
+            // user's.
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => continue,
+            // Any other failure makes the view incomplete, unless the process is gone or a zombie, which has let go of
+            // everything it held.
+            Err(_) => {
+                complete &= !dir.exists() || is_zombie(&dir);
+                continue;
+            }
         };
         for fd in fds.flatten() {
             if let Ok(path) = std::fs::read_link(fd.path()) {
