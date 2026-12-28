@@ -324,7 +324,7 @@ fn act(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
 fn finish(w: &mut World, p: &Process) -> Option<Step> {
     let pending = w.lane.pending.take().expect("pending");
     w.process.as_mut().expect("running").reacted.clear();
-    w.lane.obstruction = p.finish_with;
+    found_at_finish(w, p);
     if let Some((g, seen)) = pending.prior {
         w.lane.retired.insert(g, RetiredAt { seen, slot: pending.slot, carry: true });
     }
@@ -388,8 +388,17 @@ fn retire_next(w: &mut World, p: &Process) -> Option<Step> {
     if let Some((g, seen)) = pending.next {
         w.lane.retired.insert(g, RetiredAt { seen, slot: pending.slot, carry: true });
     }
-    w.lane.obstruction = p.finish_with;
+    found_at_finish(w, p);
     finished(w)
+}
+
+/// What a publish found as it finished: a finding when it was recovered, the operation's outcome otherwise.
+fn found_at_finish(w: &mut World, p: &Process) {
+    if p.recovering {
+        w.recovered = p.finish_with;
+    } else {
+        w.lane.obstruction = p.finish_with;
+    }
 }
 
 /// The build left loom's area before the act: the publish is dropped, and the operation runs from the start.

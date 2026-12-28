@@ -308,6 +308,10 @@ impl PublishModel {
                 is_done(w) && w.closed_reserved && w.lane.state == LaneState::Archived
             }),
             Property::sometimes("abandoned", |_, w: &World| is_done(w) && w.abandoned),
+            // A recovered publish's finding does not stop the operation asked for.
+            Property::sometimes("a finding, then the operation", |_, w: &World| {
+                is_done(w) && w.recovered.is_some() && w.lane.obstruction.is_none() && settled(w)
+            }),
         ]
     }
 
@@ -362,6 +366,7 @@ impl PublishModel {
             undone: false,
             closed_reserved: false,
             abandoned: false,
+            recovered: None,
         }
     }
 
@@ -425,6 +430,7 @@ fn plant(w: &mut World, n: Num) -> Num {
 }
 
 fn start(w: &mut World) {
+    w.recovered = None;
     let op = w.queue[0];
     let kind = steps::kind_of(op);
     w.process = Some(Process {

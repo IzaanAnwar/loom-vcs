@@ -94,11 +94,12 @@ fn the_publish_protocol_holds_through_kills_power_cuts_and_foreign_entries() {
 }
 
 /// An archive of a copy whose create never published ends archived from each state the create can leave, with the
-/// name free of loom's generations and every foreign entry where its maker put it.
+/// name free of loom's generations and every foreign entry where its maker put it. An entry planted in the slot the
+/// create's rename left is a finding, and the archive still closes the copy.
 #[test]
 fn an_archive_closes_a_copy_whose_create_never_published() {
     let model = PublishModel { scenario: Scenario::ArchiveReserved, ..FULL };
-    holds(model, &["recovers from a fault", "a reserved copy archived"]);
+    holds(model, &["recovers from a fault", "a reserved copy archived", "a finding, then the operation"]);
 }
 
 /// What stops a copy, a person may abandon: nothing loom did not make is moved or freed, no generation of loom's is
@@ -188,6 +189,7 @@ fn the_engine_follows_the_model_on_each_example() {
             "recovers from a fault",
         ),
         (PublishModel { scenario: Scenario::Create, faults: 1, plants: 1, ..quiet }, "recovers from a fault"),
+        (PublishModel { scenario: Scenario::Create, faults: 1, plants: 1, ..quiet }, "a finding, then the operation"),
         (PublishModel { swaps: 2, ..quiet }, "contended"),
         (PublishModel { takes: 1, abandon: true, ..quiet }, "abandoned"),
         (PublishModel { scenario: Scenario::Create, takes: 1, abandon: true, ..quiet }, "abandoned"),

@@ -218,7 +218,10 @@ impl Replay {
         let engine_next = if report.is_some() { None } else { Some(paused.at()) };
         self.agree("step", after.process.as_ref().map(|p| engine_step(p.at)), engine_next)?;
         match report {
-            Some(report) => self.agree("outcome", after.lane.obstruction, report.obstruction)?,
+            Some(report) => {
+                self.agree("outcome", after.lane.obstruction, report.obstruction)?;
+                self.agree("recovered", after.recovered, report.recovered)?;
+            }
             None => self.run = Some(paused),
         }
         if at == Step::BuildFence || engine_step(at) == EngineStep::Build {

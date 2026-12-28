@@ -162,7 +162,7 @@ impl Run<'_> {
         })?;
         self.state.reacted.clear();
         self.state.report.published |= kind != PendingKind::Archive;
-        self.state.report.obstruction = self.state.finish_with.take();
+        self.finish_with_found();
         Ok(if kind == PendingKind::Update { Some(Step::WindowCapture) } else { self.done() })
     }
 
@@ -196,7 +196,7 @@ impl Run<'_> {
             c.put(&lane)
         })?;
         self.state.reacted.clear();
-        self.state.report.obstruction = self.state.finish_with.take();
+        self.finish_with_found();
         Ok(self.done())
     }
 

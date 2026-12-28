@@ -38,6 +38,8 @@ pub enum ArchiveOutcome {
     Archived,
     /// The archive is recorded but could not finish; nothing is pruned until it does.
     Pending(crate::lanes::decide::Obstruction),
+    /// The archive stopped before it was recorded, for the reason given; nothing is pruned.
+    NotArchived(crate::lanes::decide::Obstruction),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -212,6 +212,17 @@ impl<'a> Run<'a> {
         Some(Step::Cleanup)
     }
 
+    /// What a publish found as it finished. For a recovered publish it is a finding, and the operation still runs;
+    /// for the operation's own publish it is the operation's outcome.
+    fn finish_with_found(&mut self) {
+        let found = self.state.finish_with.take();
+        if self.state.recovering {
+            self.state.report.recovered = found;
+        } else {
+            self.state.report.obstruction = found;
+        }
+    }
+
     /// Sweeps the copy's area and reports what it found that loom did not make.
     fn sweep(&mut self) -> Result<()> {
         for found in area::sweep(self.history, self.backend, self.state.copy)? {

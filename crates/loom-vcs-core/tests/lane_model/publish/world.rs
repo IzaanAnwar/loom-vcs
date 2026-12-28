@@ -150,6 +150,8 @@ pub struct World {
     pub closed_reserved: bool,
     /// A person abandoned what no operation could finish.
     pub abandoned: bool,
+    /// What finishing an earlier run's publish found in the current operation: a finding, not a stop.
+    pub recovered: Option<Obstruction>,
 }
 
 impl World {

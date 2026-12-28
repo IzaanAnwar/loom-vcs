@@ -531,8 +531,7 @@ fn an_archived_generation_in_a_slot_no_build_named_is_saved_and_freed() {
     assert!(store.retired(copy).is_empty());
 }
 
-/// A close whose archive is stopped reports why and prunes nothing; once the obstruction is gone, closing again
-/// finishes.
+/// A close whose archive stops before it is recorded says so, and prunes nothing.
 #[test]
 fn close_prunes_nothing_until_the_archive_is_durable() {
     let (mut store, copy, old) = retired_one();
@@ -540,9 +539,26 @@ fn close_prunes_nothing_until_the_archive_is_durable() {
     store.outside.take_name(&place, &[("theirs.txt", b"theirs")]).unwrap();
 
     let report = close(&mut store.history, &mut store.backend, copy, PruneOptions::default()).unwrap();
-    assert_eq!(report.archive, Some(ArchiveOutcome::Pending(Obstruction::ForeignAtName)));
+    assert_eq!(report.archive, Some(ArchiveOutcome::NotArchived(Obstruction::ForeignAtName)));
+    assert_eq!(store.lane(copy).pending, None, "no archive was recorded");
     assert!(report.generations.is_empty());
     assert_eq!(store.read_generation(&old, "late.txt").as_deref(), Some("late"));
+    assert_eq!(store.retired(copy).len(), 1);
+}
+
+/// A close whose archive is recorded but cannot finish, because another process took the slot it names, reports the
+/// archive as pending and prunes nothing.
+#[test]
+fn close_reports_a_recorded_archive_that_cannot_finish_as_pending() {
+    let (mut store, copy, _) = retired_one();
+    let place = store.lane(copy).place;
+    run_to(&mut store.lanes().start(copy, Op::Archive).unwrap(), Step::Act);
+    let slot = store.lane(copy).pending.expect("the archive is recorded").slot;
+    store.outside.plant_slot(&place, slot, &[("theirs.txt", b"theirs")]).unwrap();
+
+    let report = close(&mut store.history, &mut store.backend, copy, PruneOptions::default()).unwrap();
+    assert_eq!(report.archive, Some(ArchiveOutcome::Pending(Obstruction::ForeignInSlot)));
+    assert!(report.generations.is_empty());
     assert_eq!(store.retired(copy).len(), 1);
 }
 
