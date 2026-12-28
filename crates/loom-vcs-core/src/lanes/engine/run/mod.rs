@@ -262,12 +262,12 @@ impl<'a> Run<'a> {
                         Err(obstruction) => self.stop(obstruction),
                     }
                 }
-                LaneState::Active => None,
+                LaneState::Active => self.done(),
                 LaneState::Archived => self.stop(Obstruction::NotActive),
             });
         }
         if self.state.op == Op::Archive && lane.state == LaneState::Archived {
-            return Ok(None);
+            return Ok(self.done());
         }
         let at_name = self.backend.observe_name(&lane.place, lane.live.as_ref())?;
         Ok(match publish::check_ready(&lane, at_name) {

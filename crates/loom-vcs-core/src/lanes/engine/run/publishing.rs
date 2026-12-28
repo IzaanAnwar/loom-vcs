@@ -15,7 +15,8 @@ use crate::{Error, Result};
 
 impl Run<'_> {
     /// Carries the copy's edits, and what was written into its retired generations, into its change, then decides
-    /// whether there is anything to publish.
+    /// whether there is anything to publish. Nothing to publish ends this publish, not the operation: after a
+    /// recovered one, the operation itself still runs.
     pub(super) fn save(&mut self) -> Result<Option<Step>> {
         let lane = self.lane()?;
         let live = lane.live.clone().ok_or_else(|| Error::Refused("the copy has no live generation".into()))?;
@@ -44,7 +45,7 @@ impl Run<'_> {
             Err(obstruction) => return Ok(self.stop(obstruction)),
         };
         if target == captured {
-            return Ok(None);
+            return Ok(self.done());
         }
         self.state.target = Some(target);
         Ok(Some(Step::Build))

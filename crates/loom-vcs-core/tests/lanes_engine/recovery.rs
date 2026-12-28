@@ -86,6 +86,26 @@ fn the_operation_itself_runs_after_the_publish_it_recovers() {
     store.assert_no_leak(copy);
 }
 
+/// An update killed after its act, then the same late write lands in the generation it retired and through the name.
+/// The archive that recovers the update carries the write and chains an update that finds nothing new to publish;
+/// the archive itself still runs after that.
+#[test]
+fn the_operation_runs_after_a_recovered_publish_whose_chained_update_finds_nothing_new() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let old = store.lane(copy).live.unwrap().binding;
+    store.move_change(&[("a.txt", "2")]);
+    run_to(&mut store.lanes().start(copy, Op::Update).unwrap(), Step::Check);
+    store.outside.write(&old, "late.txt", Some(b"late")).unwrap();
+    store.write(copy, "late.txt", "late");
+
+    let report = store.lanes().archive(copy).unwrap();
+    assert_eq!(report.obstruction, None, "{report:?}");
+    assert_eq!(store.lane(copy).state, LaneState::Archived, "{report:?}");
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
+    store.assert_no_leak(copy);
+}
+
 #[test]
 fn a_name_taken_before_the_update_is_never_moved_and_stops_the_copy() {
     let mut store = Store::with(&[("a.txt", "1")]);
