@@ -214,7 +214,8 @@ fn the_engine_follows_the_model_on_each_example() {
 fn the_engine_does_not_follow_a_counterexample_of_a_removed_guard() {
     let cases = [
         (Weakening::NoTargetCheck, Scenario::Update, "settles", EngineStep::WritePending, "step"),
-        (Weakening::NoIdentityCheck, Scenario::Update, "settles", EngineStep::Check, "step"),
+        // A name taken between the exchange and the check: both finish, and only the engine reports the name.
+        (Weakening::NoIdentityCheck, Scenario::Update, "settles", EngineStep::WindowCapture, "outcome"),
         (Weakening::PendingAfterAct, Scenario::Create, "settles", EngineStep::Build, "step"),
         (Weakening::NoNamedBuildRule, Scenario::Update, "one role", EngineStep::Cleanup, "retired"),
         (Weakening::NoBuildLog, Scenario::Update, "foreign kept", EngineStep::Cleanup, "retired"),
