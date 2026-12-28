@@ -11,7 +11,7 @@
 //! Properties:
 //! - `nothing lost`: no byte the holder wrote is unlinked or written into an unlinked file before the store has it
 //!   (I9).
-//! - `no false deletion`: the change never loses a file, because no one in the model deletes one (S68).
+//! - `no false deletion`: the change never loses a file, because no one in the model deletes one.
 //! - `foreign kept`: an entry loom did not make is never removed (I7).
 //! - `mount honoured`: no file is unlinked while a mount exposes the generation.
 //! - `settles`: from every reachable state, once faults and writes stop and every process ends, a few more reclaims
