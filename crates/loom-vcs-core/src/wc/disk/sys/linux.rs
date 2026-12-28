@@ -11,8 +11,9 @@ pub fn boot_id() -> io::Result<Vec<u8>> {
     Ok(std::fs::read("/proc/sys/kernel/random/boot_id")?.trim_ascii().to_vec())
 }
 
-/// `name` in `dir` without following a link, or `dir` itself when `itself`, with the mount id `statx` reports. A kernel
-/// older than mount ids (5.8) gives the device in its place for every entry alike.
+/// `name` in `dir` without following a link, or `dir` itself when `itself`, with its mount id: the one `statx` reports,
+/// or on a kernel whose `statx` has none, the one its file handle comes with. The device cannot stand in for it, since
+/// a bind mount shares its device.
 pub fn stat_at(dir: &Dir, name: &CStr, itself: bool) -> io::Result<Stat> {
     let mut stx = unsafe { std::mem::zeroed::<libc::statx>() };
     let flags = libc::AT_SYMLINK_NOFOLLOW | if itself { libc::AT_EMPTY_PATH } else { 0 };
@@ -26,12 +27,36 @@ pub fn stat_at(dir: &Dir, name: &CStr, itself: bool) -> io::Result<Stat> {
         size: stx.stx_size,
         ino: stx.stx_ino,
         dev,
-        mount: if stx.stx_mask & libc::STATX_MNT_ID != 0 { stx.stx_mnt_id } else { dev },
+        mount: if stx.stx_mask & libc::STATX_MNT_ID != 0 {
+            stx.stx_mnt_id
+        } else {
+            handle_mount_id(dir, name, itself)?
+        },
         mtime: time(stx.stx_mtime),
         ctime: time(stx.stx_ctime),
         blocks: stx.stx_blocks,
         nlink: u64::from(stx.stx_nlink),
     })
+}
+
+/// The mount id the kernel returns with an entry's file handle, the same id `statx` and `/proc/self/mountinfo` give.
+fn handle_mount_id(dir: &Dir, name: &CStr, itself: bool) -> io::Result<u64> {
+    #[repr(C)]
+    struct Handle {
+        head: libc::file_handle,
+        bytes: [u8; libc::MAX_HANDLE_SZ as usize],
+    }
+    let head = libc::file_handle { handle_bytes: libc::MAX_HANDLE_SZ as libc::c_uint, handle_type: 0, f_handle: [] };
+    let mut handle = Handle { head, bytes: [0; libc::MAX_HANDLE_SZ as usize] };
+    let mut mount: libc::c_int = 0;
+    let flags = if itself { libc::AT_EMPTY_PATH } else { 0 };
+    // SAFETY: `handle` has room for the largest handle the kernel writes, which `handle_bytes` tells it.
+    let got = unsafe { libc::name_to_handle_at(dir.fd(), name.as_ptr(), &raw mut handle.head, &raw mut mount, flags) };
+    check(got).map_err(|e| {
+        let why = "this kernel's statx gives no mount id, and the file system gives no file handle to read one from";
+        io::Error::new(e.kind(), format!("{why}: {e}"))
+    })?;
+    Ok(mount as u64)
 }
 
 pub fn exchange(from_dir: &Dir, from: &CStr, to_dir: &Dir, to: &CStr) -> io::Result<()> {
@@ -107,5 +132,17 @@ mod tests {
         let proc = Dir::open(Path::new("/proc")).unwrap().stat().unwrap();
         assert_eq!(proc.mount, mount_holding(Path::new("/proc")));
         assert_ne!(proc.mount, here.mount);
+    }
+
+    #[test]
+    fn a_file_handle_comes_with_the_mount_id_statx_reports() {
+        let scratch = tempfile::tempdir().unwrap();
+        std::fs::create_dir(scratch.path().join("d")).unwrap();
+        std::fs::write(scratch.path().join("f"), b"f").unwrap();
+        let dir = Dir::open(scratch.path()).unwrap();
+        for (name, itself) in [(c"", true), (c"d", false), (c"f", false)] {
+            let from_statx = stat_at(&dir, name, itself).unwrap().mount;
+            assert_eq!(handle_mount_id(&dir, name, itself).unwrap(), from_statx, "{name:?}");
+        }
     }
 }
