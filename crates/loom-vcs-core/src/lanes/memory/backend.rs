@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use super::world::{Area, AreaPath, During, Entry, Generation, State, binding, number_of};
 use crate::lanes::backend::{
-    AreaItem, Bytes, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, Holders, Measure, Moved, PruneCapture,
-    RootRemoval, Size,
+    AreaItem, Bytes, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, Holders, Located, Measure, Moved, PruneCapture,
+    PruneRoot, RootRemoval, Size,
 };
 use crate::lanes::decide::Found;
 use crate::lanes::decide::area::{AreaEntry, Logged};
@@ -234,29 +234,34 @@ impl CopyBackend for State {
         Ok(Holders { seen: read.holders.clone(), complete: !read.holders_hidden })
     }
 
-    fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<(Location, String)> {
+    fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<Located> {
         self.run_scheduled(During::Locate)?;
-        let it = Entry::Generation(number_of(&retired.generation.binding)?);
+        let identity = number_of(&retired.generation.binding)?;
         let area = self.area_of(place)?;
-        if area.slots.get(&retired.slot) == Some(&it) {
-            return Ok((Location::Slot, format!("slots/{}", retired.slot)));
+        if area.slots.get(&retired.slot) == Some(&Entry::Generation(identity)) {
+            return Ok(Located { location: Location::Slot, at: format!("slots/{}", retired.slot), root: None });
         }
         let Some(name) = self.prune_name(place, &retired.generation.binding)? else {
-            return Ok((Location::Nowhere, String::new()));
+            return Ok(Located { location: Location::Nowhere, at: String::new(), root: None });
         };
         let empty = self.generation(&retired.generation.binding)?.is_empty();
-        Ok((Location::Prune { empty }, format!("prune/{name:x}")))
+        let root = PruneRoot::new(HeldRoot { name, identity });
+        Ok(Located { location: Location::Prune { empty }, at: format!("prune/{name:x}"), root: Some(root) })
     }
 
     fn move_to_prune(&mut self, place: &Binding, retired: &Retired) -> Result<Moved> {
         self.run_scheduled(During::Move)?;
-        let it = Entry::Generation(number_of(&retired.generation.binding)?);
+        let identity = number_of(&retired.generation.binding)?;
+        let it = Entry::Generation(identity);
         let name = self.new_identity();
         let area = self.area_of_mut(place)?;
         let Some(moved) = area.slots.remove(&retired.slot) else { return Ok(Moved::Gone) };
         area.prune.insert(name, moved);
         if moved == it {
-            return Ok(Moved::Moved);
+            return Ok(Moved::Moved {
+                root: PruneRoot::new(HeldRoot { name, identity }),
+                at: format!("prune/{name:x}"),
+            });
         }
         self.run_scheduled(During::MoveBack)?;
         let area = self.area_of_mut(place)?;
@@ -281,6 +286,7 @@ impl CopyBackend for State {
     fn capture_for_prune(
         &mut self,
         trees: &mut dyn Trees,
+        _root: &PruneRoot,
         generation: &Gen,
         since: &TreeId,
         mode: Capture,
@@ -347,6 +353,7 @@ impl CopyBackend for State {
     fn remove_captured(
         &mut self,
         trees: &dyn Trees,
+        _root: &PruneRoot,
         generation: &Gen,
         committed: &PruneCapture,
     ) -> Result<Vec<(String, Left)>> {
@@ -381,14 +388,17 @@ impl CopyBackend for State {
         Ok(left)
     }
 
-    fn root_in_place(&mut self, place: &Binding, generation: &Gen) -> Result<bool> {
-        Ok(self.prune_name(place, &generation.binding)?.is_some())
+    fn root_in_place(&mut self, place: &Binding, root: &PruneRoot) -> Result<bool> {
+        let HeldRoot { name, identity } = *root.held::<HeldRoot>()?;
+        Ok(self.area_of(place)?.prune.get(&name) == Some(&Entry::Generation(identity)))
     }
 
-    fn remove_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval> {
+    fn remove_root(&mut self, place: &Binding, root: PruneRoot, generation: &Gen) -> Result<RootRemoval> {
         self.run_scheduled(During::RemoveRoot)?;
-        let identity = number_of(&generation.binding)?;
-        let Some(name) = self.prune_name(place, &generation.binding)? else { return Ok(RootRemoval::MovedOut) };
+        if !self.root_in_place(place, &root)? {
+            return Ok(RootRemoval::MovedOut);
+        }
+        let HeldRoot { name, identity } = *root.held::<HeldRoot>()?;
         if !self.generation(&generation.binding)?.is_empty() {
             return Ok(RootRemoval::NotEmpty);
         }
@@ -413,6 +423,14 @@ impl CopyBackend for State {
         let n = read.files.values().flatten().map(|bytes| bytes.len() as u64).sum();
         Ok(Size { bytes: Bytes { n, how: Measure::Unshared }, shared_names: 0 })
     }
+}
+
+/// A root a prune run holds: the generation, and its name in the prune area when the run located it. Memory reads and
+/// removes by the generation itself, wherever it is, as a descriptor would.
+#[derive(Clone, Copy)]
+struct HeldRoot {
+    name: u64,
+    identity: u64,
 }
 
 /// What a process wrote at `path`, as a tree holds it: a write keeps the kind the file had, as on a file system.

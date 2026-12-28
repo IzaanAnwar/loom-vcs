@@ -234,14 +234,15 @@ impl PruneModel {
                 Some(Step::List { delete: false })
             }
             Step::List { delete } => {
-                if delete && run.at.and_then(|name| s.fs.at(PRUNE, name)) != Some(ROOT) {
-                    return moved_out(s);
-                }
                 // A write through a mapping or a descriptor that moves no stamp shows only as a holder, so one that came
                 // since the run looked keeps the generation before anything is removed.
                 if delete && s.held {
                     s.seen.insert(Seen::HeldKept);
                     return end(s, Outcome::Kept(Kept::Held));
+                }
+                // The holder scan names processes by path, so the root is looked for at its name after it.
+                if delete && run.at.and_then(|name| s.fs.at(PRUNE, name)) != Some(ROOT) {
+                    return moved_out(s);
                 }
                 run.stack = vec![Frame { dir: ROOT, names: s.fs.list(ROOT), parent: None }];
                 Some(if delete { Step::DeleteNext } else { Step::CaptureNext })

@@ -19,86 +19,59 @@ use super::ignores::{Caches, NoIgnores};
 use super::sys::{self, Dir, Kind, Stat, Time};
 use super::walk::{Class, Rules, Tracked, join, walk_all};
 use super::{Copy, DiskBackend, points};
-use crate::lanes::backend::{Bytes, Capture, CaptureSet, Holders, Measure, Moved, PruneCapture, RootRemoval, Size};
+use crate::lanes::backend::{
+    Bytes, Capture, CaptureSet, Holders, Located, Measure, Moved, PruneCapture, PruneRoot, RootRemoval, Size,
+};
 use crate::lanes::decide::prune::{self, Captured, Held, Left, Location, Met};
 use crate::lanes::history::{File, FileKind, Trees};
 use crate::lanes::ids::TreeId;
 use crate::lanes::lane::{Binding, Gen, Retired};
 use crate::{Error, Result};
 
-/// A generation's root as a prune run located it: open, so each step acts on that same directory wherever it is, and
-/// the name it had in the prune area, so a step can tell that another process moved it out since.
-pub(super) struct Located {
+/// A generation's root as a prune run located it in the prune area: open, so each step acts on that same directory
+/// wherever it is now, and the name it had there, so a step can tell that another process moved it out since.
+pub(super) struct HeldRoot {
     identity: Identity,
     name: CString,
     root: Dir,
 }
 
+/// The root at `name` in the prune area, opened while it is the generation.
+fn hold(copy: &Copy, identity: Identity, name: CString) -> Result<Option<HeldRoot>> {
+    if Identity::of(copy.area.id, &copy.area.prune, &name)? != Some(identity) {
+        return Ok(None);
+    }
+    let root = match copy.area.prune.open_at(&name) {
+        Ok(root) => root,
+        Err(e) if sys::is_missing(&e) || sys::is_link_or_not_dir(&e) => return Ok(None),
+        Err(e) => return Err(Error::io(format!("open prune/{}", name.to_string_lossy()))(e)),
+    };
+    let opened = root.stat().map_err(Error::io("stat a generation's root"))?.ino;
+    Ok((opened == identity.ino).then_some(HeldRoot { identity, name, root }))
+}
+
 impl DiskBackend {
-    pub(super) fn locate_retired(&mut self, place: &Binding, retired: &Retired) -> Result<(Location, String)> {
+    /// Looks in the generation's slot, then in the prune area, never anywhere else.
+    pub(super) fn locate_retired(&mut self, place: &Binding, retired: &Retired) -> Result<Located> {
         let copy = self.copy(place)?;
         let identity = super::binding::identity_of(&retired.generation.binding)?;
         let Some(at) = copy.area.path_of(&identity, Some(retired.slot))? else {
             copy.area.forget(retired.generation.id)?;
-            return Ok((Location::Nowhere, String::new()));
+            return Ok(Located { location: Location::Nowhere, at: String::new(), root: None });
         };
         if at.starts_with("slots/") {
-            return Ok((Location::Slot, at));
+            return Ok(Located { location: Location::Slot, at, root: None });
         }
         let (_, name) = copy.area.at(&at)?;
-        self.hold(&copy, identity, name)?;
-        let empty = self.located.as_ref().and_then(|located| located.root.names().ok()).is_some_and(|n| n.is_empty());
-        Ok((Location::Prune { empty }, at))
+        let held = hold(&copy, identity, name)?;
+        let empty = held.as_ref().is_some_and(|held| held.root.names().is_ok_and(|names| names.is_empty()));
+        Ok(Located { location: Location::Prune { empty }, at, root: held.map(PruneRoot::new) })
     }
 
-    /// Holds the root at `name` in the prune area, while it is the generation.
-    fn hold(&mut self, copy: &Copy, identity: Identity, name: CString) -> Result<()> {
-        self.located = None;
-        if Identity::of(copy.area.id, &copy.area.prune, &name)? != Some(identity) {
-            return Ok(());
-        }
-        let root = match copy.area.prune.open_at(&name) {
-            Ok(root) => root,
-            Err(e) if sys::is_missing(&e) || sys::is_link_or_not_dir(&e) => return Ok(()),
-            Err(e) => return Err(Error::io(format!("open prune/{}", name.to_string_lossy()))(e)),
-        };
-        if root.stat().map_err(Error::io("stat a generation's root"))?.ino == identity.ino {
-            self.located = Some(Located { identity, name, root });
-        }
-        Ok(())
-    }
-
-    /// The root this run located. A run resumed by a backend that did not locate it finds it in the prune area by
-    /// identity.
-    fn located(&mut self, copy: &Copy, identity: Identity) -> Result<Option<&Located>> {
-        if self.located.as_ref().is_none_or(|located| located.identity != identity) {
-            self.located = None;
-            if let Some(at) = copy.area.path_of(&identity, None)?
-                && let Some(name) = at.strip_prefix("prune/")
-            {
-                self.hold(copy, identity, sys::cstring(name.as_bytes())?)?;
-            }
-        }
-        Ok(self.located.as_ref())
-    }
-
-    /// Whether the root this run located is still the generation's root at the name it had in the prune area.
-    pub(super) fn root_still_in_place(&mut self, place: &Binding, generation: &Gen) -> Result<bool> {
+    /// Whether the root is still the generation's root at the name it had in the prune area.
+    pub(super) fn root_still_in_place(&mut self, place: &Binding, held: &HeldRoot) -> Result<bool> {
         let copy = self.copy(place)?;
-        let identity = super::binding::identity_of(&generation.binding)?;
-        Ok(match self.located(&copy, identity)? {
-            Some(located) => Identity::of(copy.area.id, &copy.area.prune, &located.name)? == Some(identity),
-            None => false,
-        })
-    }
-
-    /// The generation's root: the one this run located, wherever it is now, or else the one its identity leads to.
-    fn root_of(&self, generation: &Binding) -> Result<Option<Dir>> {
-        let identity = super::binding::identity_of(generation)?;
-        match self.located.as_ref().filter(|located| located.identity == identity) {
-            Some(located) => Ok(Some(located.root.try_clone().map_err(Error::io("hold a generation's root"))?)),
-            None => Ok(self.open_generation(generation)?.map(|(_, root)| root)),
-        }
+        Ok(Identity::of(copy.area.id, &copy.area.prune, &held.name)? == Some(held.identity))
     }
 
     pub(super) fn move_retired(&mut self, place: &Binding, retired: &Retired) -> Result<Moved> {
@@ -121,12 +94,14 @@ impl DiskBackend {
             },
         }
         points::at(points::PRUNE_MOVED);
+        let at = format!("prune/{}", fresh.to_string_lossy());
         let moved = Identity::of(copy.area.id, &copy.area.prune, &fresh)?;
         if moved == Some(identity) {
-            self.hold(&copy, identity, fresh)?;
-            return Ok(Moved::Moved);
+            return Ok(match hold(&copy, identity, fresh)? {
+                Some(held) => Moved::Moved { root: PruneRoot::new(held), at },
+                None => Moved::Gone,
+            });
         }
-        let at = format!("prune/{}", fresh.to_string_lossy());
         let found = match moved {
             Some(found) => Entry::Foreign { identity: found, at: at.clone() }.binding(),
             None => return Ok(Moved::Gone),
@@ -148,32 +123,26 @@ impl DiskBackend {
 
     pub(super) fn generation_holders(&mut self, generation: &Gen) -> Result<Holders> {
         let identity = super::binding::identity_of(&generation.binding)?;
-        // The run's own hold on the root is no process using it, so it is let go for the scan and taken again after.
-        let held = self.located.take_if(|located| located.identity == identity).map(|located| located.name);
         let copy = self.copy_of(&identity)?;
         let holders = match copy.path_of(&identity)? {
             Some(path) => holders_of(path),
             None => Holders { seen: vec![], complete: true },
         };
-        if let Some(name) = held {
-            self.hold(&copy, identity, name)?;
-        }
+        points::at(points::PRUNE_SCANNED);
         Ok(holders)
     }
 
-    /// Reads the generation through the descriptor that names it. Each regular file is opened once, read whole, and
+    /// Reads the generation through the root the run holds. Each regular file is opened once, read whole, and
     /// joins the set only as `prune::admit` judges the read; its bytes go into the change, or into the backup when it
     /// is ignored, from that same read. A declared cache's entries are listed and never read.
     pub(super) fn capture_retired(
         &mut self,
         trees: &mut dyn Trees,
-        generation: &Gen,
+        held: &HeldRoot,
         since: &TreeId,
         mode: Capture,
     ) -> Result<PruneCapture> {
-        let Some(root) = self.root_of(&generation.binding)? else {
-            return Ok(PruneCapture { tree: since.clone(), ignored: None, set: CaptureSet::default() });
-        };
+        let root = &held.root;
         let tracked = Tracked::of(trees, since)?;
         let rules = Rules { ignores: self.settings.ignores.clone(), caches: &self.settings.caches, tracked: &tracked };
         let now = (self.settings.now)();
@@ -181,7 +150,7 @@ impl DiskBackend {
         let mut edits: Vec<(String, Option<File>)> = vec![];
         let mut backed_up: Vec<(String, Option<File>)> = vec![];
         let mut seen = std::collections::HashSet::new();
-        let listing = walk_all(&root, &rules, &mut |dir, name, listed| {
+        let listing = walk_all(root, &rules, &mut |dir, name, listed| {
             let in_cache = listed.class == Class::Cache;
             let to_change = matches!(listed.class, Class::Tracked | Class::Untracked);
             if to_change {
@@ -249,29 +218,34 @@ impl DiskBackend {
         Ok(PruneCapture { tree: trees.edit(since, &edits)?, ignored, set })
     }
 
+    /// Walks through the root the run holds: a move of the root during the walk leaves removed what was removed by
+    /// then, all of it saved first.
     pub(super) fn remove_saved(
-        &mut self,
         trees: &dyn Trees,
-        generation: &Gen,
+        held: &HeldRoot,
         committed: &PruneCapture,
     ) -> Result<Vec<(String, Left)>> {
-        let Some(root) = self.root_of(&generation.binding)? else { return Ok(vec![]) };
         sys::raise_descriptor_limit();
-        let mount = root.stat().map_err(Error::io("stat a generation's root"))?.mount;
+        let mount = held.root.stat().map_err(Error::io("stat a generation's root"))?.mount;
         let mut walk = Removal { mount, trees, committed, left: vec![] };
-        walk.under(&root, "")?;
+        walk.under(&held.root, "")?;
         Ok(walk.left)
     }
 
-    pub(super) fn remove_retired_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval> {
+    pub(super) fn remove_retired_root(
+        &mut self,
+        place: &Binding,
+        held: &HeldRoot,
+        generation: &Gen,
+    ) -> Result<RootRemoval> {
         let copy = self.copy(place)?;
         points::at(points::PRUNE_FIND_ROOT);
-        if !self.root_still_in_place(place, generation)? {
+        if !self.root_still_in_place(place, held)? {
             return Ok(RootRemoval::MovedOut);
         }
-        let Some(Located { name, .. }) = self.located.take() else { return Ok(RootRemoval::MovedOut) };
+        let name = &held.name;
         points::at(points::PRUNE_RMDIR_ROOT);
-        match copy.area.prune.rmdir_at(&name) {
+        match copy.area.prune.rmdir_at(name) {
             Ok(()) => {}
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) => {
                 return Ok(RootRemoval::NotEmpty);

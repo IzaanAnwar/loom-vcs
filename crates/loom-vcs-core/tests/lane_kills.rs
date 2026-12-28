@@ -163,7 +163,7 @@ impl Scratch {
             }
         }
         for r in &retired {
-            let (found, _) = self.backend.locate(&place, r).unwrap();
+            let found = self.backend.locate(&place, r).unwrap().location;
             assert_eq!(found, Location::Slot, "retired generation {} is not in slot {}", r.generation.id, r.slot);
         }
     }
@@ -301,6 +301,7 @@ fn a_prune_killed_anywhere_is_finished_by_the_next_and_frees_only_what_was_saved
         "prune.Remove",
         "prune.RemoveRoot",
         "prune.Clear",
+        points::PRUNE_SCANNED,
         points::PRUNE_MOVED,
         points::PRUNE_UNLINK,
         points::PRUNE_RMDIR,

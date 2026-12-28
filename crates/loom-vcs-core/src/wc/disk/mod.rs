@@ -101,8 +101,6 @@ pub struct DiskBackend {
     copies: HashMap<AreaId, Rc<Copy>>,
     /// What the operation's look saw.
     look: Look,
-    /// The root of the generation a prune run located, held open across the run's steps.
-    located: Option<prune::Located>,
 }
 
 /// The operation's look at the processes: the scan while it runs, then what it saw. That is the retired generations
@@ -131,7 +129,7 @@ struct Under {
 
 impl DiskBackend {
     pub fn new(settings: Settings) -> Self {
-        Self { settings, copies: HashMap::new(), look: Look::default(), located: None }
+        Self { settings, copies: HashMap::new(), look: Look::default() }
     }
 
     pub fn settings(&self) -> &Settings {

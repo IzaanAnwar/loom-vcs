@@ -123,7 +123,7 @@ impl<D: Disk> Store<D> {
             }
         }
         for r in &retired {
-            let (found, _) = self.backend.locate(&place, r).unwrap();
+            let found = self.backend.locate(&place, r).unwrap().location;
             assert_eq!(found, Location::Slot, "retired generation {} is not in slot {}", r.generation.id, r.slot);
         }
     }

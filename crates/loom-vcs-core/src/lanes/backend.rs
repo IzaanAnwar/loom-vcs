@@ -6,6 +6,7 @@
 //! never decides: it reports evidence, and lane code decides with the functions in `decide`, the same ones the model
 //! checker runs.
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::decide::Found;
@@ -15,7 +16,7 @@ use super::decide::recovery::Evidence;
 use super::history::{ContentId, Trees};
 use super::ids::{CopyId, GenId, TreeId};
 use super::lane::{Binding, Gen, Pending, Retired};
-use crate::Result;
+use crate::{Error, Result};
 
 pub use super::decide::prune::Capture;
 
@@ -97,40 +98,42 @@ pub trait CopyBackend {
     /// never a proof that none holds it.
     fn holders(&mut self, generation: &Gen) -> Result<Holders>;
     /// Where a retired generation is, by identity: its slot, then each entry of the prune area. Also says where that
-    /// is, for the report.
-    fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<(Location, String)>;
+    /// is, for the report, and holds its root when it is in the prune area.
+    fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<Located>;
     /// Renames whatever is in the generation's slot into the prune area under a fresh name, never over anything,
-    /// checks by identity that it was the generation, and renames anything else back, never over anything.
+    /// checks by identity that it was the generation, and renames anything else back, never over anything. Holds the
+    /// root it moved.
     fn move_to_prune(&mut self, place: &Binding, retired: &Retired) -> Result<Moved>;
     /// Flushes the slots and the prune area, so a move is durable before anything is recorded after it.
     fn fence(&mut self, place: &Binding) -> Result<()>;
-    /// Reads the generation through the descriptor that names it, wherever it is, in one walk: into a tree as
-    /// `capture` does, its ignored files that are not caches into a backup, and every identity the read covered into
+    /// Reads the generation through the root the run holds, wherever it is now, in one walk: into a tree as `capture` does, its ignored files that are not caches into a backup, and every identity the read covered into
     /// the set. A file joins the set as saved only when this read put its bytes in the tree or the backup; a file
     /// the read did not admit keeps in the tree what `since` holds; a file under a declared cache joins as listed,
     /// never read.
     fn capture_for_prune(
         &mut self,
         trees: &mut dyn Trees,
+        root: &PruneRoot,
         generation: &Gen,
         since: &TreeId,
         mode: Capture,
     ) -> Result<PruneCapture>;
-    /// Whether the generation is still where the run located it in the prune area. One another process moved out is
+    /// Whether the root the run holds is still at the name it had in the prune area. One another process moved out is
     /// left whole from then on, wherever it went.
-    fn root_in_place(&mut self, place: &Binding, generation: &Gen) -> Result<bool>;
-    /// Removes, bottom up and never through a link or into another mount, only what the committed capture's set saved
-    /// and has not changed since, and of files only those whose bytes its tree or its backup holds at their path, or
-    /// that are under a declared cache. Returns what it left, with why.
+    fn root_in_place(&mut self, place: &Binding, root: &PruneRoot) -> Result<bool>;
+    /// Removes through the root the run holds, bottom up and never through a link or into another mount, only what the
+    /// committed capture's set saved and has not changed since, and of files only those whose bytes its tree or its
+    /// backup holds at their path, or that are under a declared cache. Returns what it left, with why.
     fn remove_captured(
         &mut self,
         trees: &dyn Trees,
+        root: &PruneRoot,
         generation: &Gen,
         committed: &PruneCapture,
     ) -> Result<Vec<(String, Left)>>;
-    /// Removes the generation's root from the prune area, only while it is the generation, still where the run located
-    /// it, and empty, then flushes the prune area.
-    fn remove_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval>;
+    /// Removes the root the run holds from the prune area, only while it is still at the name it had there and empty,
+    /// then flushes the prune area.
+    fn remove_root(&mut self, place: &Binding, root: PruneRoot, generation: &Gen) -> Result<RootRemoval>;
     /// Drops the generation from the build log, so that if it comes back a sweep finds an entry loom did not make. Done
     /// for a generation pruned as missing, before its record is cleared.
     fn forget_build(&mut self, place: &Binding, generation: &Gen) -> Result<()>;
@@ -156,24 +159,52 @@ pub struct Holders {
     pub complete: bool,
 }
 
+/// Where a retired generation is, as a prune run located it.
+#[derive(Debug)]
+pub struct Located {
+    pub location: Location,
+    /// Where that is, for a person to look: empty when it is nowhere loom keeps generations.
+    pub at: String,
+    /// Its root, when it is in the prune area.
+    pub root: Option<PruneRoot>,
+}
+
+/// A generation's root as a prune run located it in the prune area. The run keeps it and passes it to each step that
+/// acts on the root, so every step acts on that one root wherever it is now, and can tell from the name it had whether
+/// another process moved it out. Dropping it lets go of the root.
+pub struct PruneRoot(Box<dyn Any>);
+
+impl PruneRoot {
+    pub fn new(held: impl Any) -> Self {
+        Self(Box::new(held))
+    }
+
+    /// What the backend that located the root keeps of it.
+    pub fn held<T: Any>(&self) -> Result<&T> {
+        self.0.downcast_ref().ok_or_else(|| Error::Refused("a prune root another backend located".into()))
+    }
+}
+
+impl std::fmt::Debug for PruneRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PruneRoot")
+    }
+}
+
 /// What became of a move into the prune area.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Moved {
-    Moved,
+    /// The generation is in the prune area at `at`, its root held.
+    Moved { root: PruneRoot, at: String },
     /// Something else was in the slot. It was renamed back, or, when its slot was taken again, left in the prune
     /// area at `at`, where every prune reports it.
-    Mismatch {
-        found: Binding,
-        at: Option<String>,
-    },
+    Mismatch { found: Binding, at: Option<String> },
     /// Nothing was in the slot.
     Gone,
     /// The volume has no rename that never replaces.
     Unsupported,
     /// The rename was refused, with the error it returned.
-    Denied {
-        errno: i32,
-    },
+    Denied { errno: i32 },
     /// The prune area is not the one the backend made: another owner, other permissions, another mount, or another
     /// directory at its name. Nothing was moved into it.
     PruneAreaUnsafe,

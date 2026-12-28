@@ -1,6 +1,6 @@
 //! What a copy's retired generations hold on disk, for a person deciding whether to prune.
 
-use crate::lanes::backend::{CopyBackend, Size};
+use crate::lanes::backend::{CopyBackend, Located, Size};
 use crate::lanes::decide::prune::{Location, State as PruneState};
 use crate::lanes::history::History;
 use crate::lanes::ids::{CopyId, GenId};
@@ -28,7 +28,7 @@ pub fn costs(history: &dyn History, backend: &mut dyn CopyBackend, copy: CopyId)
     retired
         .into_iter()
         .map(|retired| {
-            let (location, at) = backend.locate(&lane.place, &retired)?;
+            let Located { location, at, .. } = backend.locate(&lane.place, &retired)?;
             let size = match location {
                 Location::Nowhere => None,
                 Location::Slot | Location::Prune { .. } => Some(backend.size(&retired.generation)?),

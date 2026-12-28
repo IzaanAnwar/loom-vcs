@@ -10,10 +10,11 @@ use super::sys;
 use super::watch;
 use super::{DiskBackend, Look, Running, Under};
 use crate::lanes::backend::{
-    AreaItem, Capture, CopyBackend, CopyLock, Epoch, Holders, Moved, PruneCapture, RootRemoval, Size,
+    AreaItem, Capture, CopyBackend, CopyLock, Epoch, Holders, Located, Moved, PruneCapture, PruneRoot, RootRemoval,
+    Size,
 };
 use crate::lanes::decide::Found;
-use crate::lanes::decide::prune::{Left, Location};
+use crate::lanes::decide::prune::Left;
 use crate::lanes::decide::recovery::Evidence;
 use crate::lanes::history::Trees;
 use crate::lanes::ids::{CopyId, GenId, TreeId};
@@ -171,7 +172,7 @@ impl CopyBackend for DiskBackend {
         self.generation_holders(generation)
     }
 
-    fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<(Location, String)> {
+    fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<Located> {
         self.locate_retired(place, retired)
     }
 
@@ -186,28 +187,30 @@ impl CopyBackend for DiskBackend {
     fn capture_for_prune(
         &mut self,
         trees: &mut dyn Trees,
-        generation: &Gen,
+        root: &PruneRoot,
+        _generation: &Gen,
         since: &TreeId,
         mode: Capture,
     ) -> Result<PruneCapture> {
-        self.capture_retired(trees, generation, since, mode)
+        self.capture_retired(trees, root.held()?, since, mode)
     }
 
     fn remove_captured(
         &mut self,
         trees: &dyn Trees,
-        generation: &Gen,
+        root: &PruneRoot,
+        _generation: &Gen,
         committed: &PruneCapture,
     ) -> Result<Vec<(String, Left)>> {
-        self.remove_saved(trees, generation, committed)
+        Self::remove_saved(trees, root.held()?, committed)
     }
 
-    fn root_in_place(&mut self, place: &Binding, generation: &Gen) -> Result<bool> {
-        self.root_still_in_place(place, generation)
+    fn root_in_place(&mut self, place: &Binding, root: &PruneRoot) -> Result<bool> {
+        self.root_still_in_place(place, root.held()?)
     }
 
-    fn remove_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval> {
-        self.remove_retired_root(place, generation)
+    fn remove_root(&mut self, place: &Binding, root: PruneRoot, generation: &Gen) -> Result<RootRemoval> {
+        self.remove_retired_root(place, root.held()?, generation)
     }
 
     fn size(&mut self, generation: &Gen) -> Result<Size> {

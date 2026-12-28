@@ -13,6 +13,8 @@ pub const BUILD_FILE: &str = "disk.build.file";
 pub const BUILD_WRITTEN: &str = "disk.build.written";
 /// A read is about to open one file whose stat moved since the last.
 pub const CAPTURE_FILE: &str = "disk.capture.file";
+/// A prune has looked at every process for holders of a generation and not yet checked where its root is.
+pub const PRUNE_SCANNED: &str = "disk.prune.scanned";
 /// A prune has moved a slot into the prune area and not yet checked what it moved.
 pub const PRUNE_MOVED: &str = "disk.prune.moved";
 /// A prune's read has read one file whole and not yet taken the file's stat again.
@@ -29,12 +31,13 @@ pub const PRUNE_RMDIR_ROOT: &str = "disk.prune.rmdir_root";
 pub const PRUNE_ROOT: &str = "disk.prune.root";
 
 /// Every point, in the order a run that builds, reads and prunes meets them.
-pub const ALL: [&str; 12] = [
+pub const ALL: [&str; 13] = [
     BUILD_LOGGED,
     BUILD_SLOT,
     BUILD_FILE,
     BUILD_WRITTEN,
     CAPTURE_FILE,
+    PRUNE_SCANNED,
     PRUNE_MOVED,
     PRUNE_READ,
     PRUNE_UNLINK,

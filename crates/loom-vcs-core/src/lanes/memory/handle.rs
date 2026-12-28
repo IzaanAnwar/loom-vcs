@@ -7,10 +7,11 @@ use std::rc::Rc;
 use super::world::{Act, AreaView, During, State};
 use crate::Result;
 use crate::lanes::backend::{
-    AreaItem, Capture, CopyBackend, CopyLock, Epoch, HeldBy, Holders, Moved, PruneCapture, RootRemoval, Size,
+    AreaItem, Capture, CopyBackend, CopyLock, Epoch, HeldBy, Holders, Located, Moved, PruneCapture, PruneRoot,
+    RootRemoval, Size,
 };
 use crate::lanes::decide::Found;
-use crate::lanes::decide::prune::{Left, Location};
+use crate::lanes::decide::prune::Left;
 use crate::lanes::decide::recovery::Evidence;
 use crate::lanes::history::{FileBytes, Trees};
 use crate::lanes::ids::{CopyId, GenId, TreeId};
@@ -257,7 +258,7 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().holders(generation)
     }
 
-    fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<(Location, String)> {
+    fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<Located> {
         self.state.borrow_mut().locate(place, retired)
     }
 
@@ -272,28 +273,30 @@ impl CopyBackend for MemoryBackend {
     fn capture_for_prune(
         &mut self,
         trees: &mut dyn Trees,
+        root: &PruneRoot,
         generation: &Gen,
         since: &TreeId,
         mode: Capture,
     ) -> Result<PruneCapture> {
-        self.state.borrow_mut().capture_for_prune(trees, generation, since, mode)
+        self.state.borrow_mut().capture_for_prune(trees, root, generation, since, mode)
     }
 
     fn remove_captured(
         &mut self,
         trees: &dyn Trees,
+        root: &PruneRoot,
         generation: &Gen,
         committed: &PruneCapture,
     ) -> Result<Vec<(String, Left)>> {
-        self.state.borrow_mut().remove_captured(trees, generation, committed)
+        self.state.borrow_mut().remove_captured(trees, root, generation, committed)
     }
 
-    fn root_in_place(&mut self, place: &Binding, generation: &Gen) -> Result<bool> {
-        self.state.borrow_mut().root_in_place(place, generation)
+    fn root_in_place(&mut self, place: &Binding, root: &PruneRoot) -> Result<bool> {
+        self.state.borrow_mut().root_in_place(place, root)
     }
 
-    fn remove_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval> {
-        self.state.borrow_mut().remove_root(place, generation)
+    fn remove_root(&mut self, place: &Binding, root: PruneRoot, generation: &Gen) -> Result<RootRemoval> {
+        self.state.borrow_mut().remove_root(place, root, generation)
     }
 
     fn forget_build(&mut self, place: &Binding, generation: &Gen) -> Result<()> {

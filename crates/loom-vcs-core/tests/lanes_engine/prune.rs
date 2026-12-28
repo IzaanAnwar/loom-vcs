@@ -2,7 +2,7 @@
 //! changed since is removed, every run resumes from what it finds, and a close never prunes a copy it did not mean.
 
 use loom_vcs_core::Error;
-use loom_vcs_core::lanes::backend::{Capture, CopyBackend, HeldBy, Measure, PruneCapture};
+use loom_vcs_core::lanes::backend::{Capture, CopyBackend, HeldBy, Measure, Moved, PruneCapture};
 use loom_vcs_core::lanes::decide::Obstruction;
 use loom_vcs_core::lanes::decide::area::AreaEntry;
 use loom_vcs_core::lanes::decide::prune::{Left, Location, State as PruneState};
@@ -321,6 +321,60 @@ fn a_generation_moved_out_during_the_run_is_kept_and_never_reported_freed<D: Dis
     }
 }
 
+/// A run lets go of a generation's root when it is done with it, however it ended, and loom is never a holder of what
+/// it opened: after a run that left the generation partly removed, the same process sees no process holding it, and
+/// the next run frees it.
+fn a_later_look_in_the_same_process_sees_no_holder_of_a_root_an_earlier_run_kept<D: Disk>() {
+    let (mut store, copy, old) = retired_one::<D>();
+    let paused = prune_to(&mut store, copy, PruneStep::Remove);
+    store.outside.write(&old, "new.txt", Some(b"new")).unwrap();
+    let report = resume(&mut store, paused).finish().unwrap();
+    assert_eq!(left_paths(&report.generations[0].disposition), vec![("new.txt".to_string(), Left::UnknownIdentity)]);
+
+    let generation = store.retired(copy).remove(0).generation;
+    assert_eq!(store.backend.holders(&generation).unwrap().seen, vec![], "loom holds nothing of it");
+    assert_eq!(one(&mut store, copy).disposition, Disposition::Freed);
+    assert_eq!(store.change_file("new.txt").as_deref(), Some("new"));
+}
+
+/// The holder scan names processes by path, so the root is looked for at its name only once the scan is done: a root
+/// another process moves during the scan, into a free slot or to the copy's name, is kept, and nothing is removed from
+/// where it went.
+#[cfg(all(unix, feature = "test-fault"))]
+#[test]
+fn a_root_moved_during_the_holder_scan_is_kept_and_nothing_is_removed_where_it_went() {
+    use loom_vcs_core::wc::disk::{DiskBackend, points};
+    for to_the_name in [false, true] {
+        let (mut store, copy, _) = retired_one::<crate::on_disk::Directory>();
+        let place = store.lane(copy).place;
+        let paused = prune_to(&mut store, copy, PruneStep::Remove);
+        let root = std::fs::read_dir(DiskBackend::prune_path(&place).unwrap()).unwrap().next().unwrap().unwrap().path();
+        let to = if to_the_name {
+            let name = DiskBackend::path_of(&place).unwrap();
+            std::fs::rename(&name, name.with_extension("taken")).unwrap();
+            name
+        } else {
+            DiskBackend::slot_path(&place, GenId(99)).unwrap()
+        };
+        let mut moving = Some((root, to.clone()));
+        let act = move |_: &str| {
+            if let Some((root, to)) = moving.take() {
+                std::fs::rename(root, to).unwrap();
+            }
+        };
+        let mut pruning = resume(&mut store, paused);
+        points::acting_at(points::PRUNE_SCANNED, act, || pruning.step().unwrap());
+        let disposition = pruning.report().generations[0].disposition.clone();
+        drop(pruning);
+
+        assert_eq!(disposition, Disposition::Kept(Kept::MovedOut), "moved to the name: {to_the_name}");
+        for (path, text) in [("a.txt", "1"), ("b.txt", "b"), ("late.txt", "late")] {
+            let kept = std::fs::read_to_string(to.join(path)).ok();
+            assert_eq!(kept.as_deref(), Some(text), "{path}, moved to the name: {to_the_name}");
+        }
+    }
+}
+
 /// A generation that leaves its slot between the look and the move is looked for again by the next run.
 #[test]
 fn a_generation_that_leaves_its_slot_during_the_run_is_kept_for_the_next_run() {
@@ -459,14 +513,15 @@ fn a_file_the_committed_trees_do_not_hold_is_left_in_place<D: Disk>() {
         store.outside.write(&old, "notes/n.txt", Some(b"mine")).unwrap();
         let retired = store.retired(copy).remove(0);
         let since = &retired.last_capture;
-        let honest = store
-            .backend
-            .capture_for_prune(store.history.trees_mut(), &retired.generation, since, Capture::Whole)
-            .unwrap();
+        let place = store.lane(copy).place;
+        let Moved::Moved { root, .. } = store.backend.move_to_prune(&place, &retired).unwrap() else { panic!("moved") };
+        let trees = store.history.trees_mut();
+        let honest = store.backend.capture_for_prune(trees, &root, &retired.generation, since, Capture::Whole).unwrap();
         assert!(honest.set.left.is_empty(), "every read was admitted: {honest:?}");
         let committed = tamper(&mut store, since, honest);
 
-        let left = store.backend.remove_captured(store.history.trees(), &retired.generation, &committed).unwrap();
+        let trees = store.history.trees();
+        let left = store.backend.remove_captured(trees, &root, &retired.generation, &committed).unwrap();
         assert_eq!(left, vec![(path.to_string(), Left::NotSaved)], "only {path} is not held");
         let kept = if path == "late.txt" { "late" } else { "mine" };
         assert_eq!(store.read_generation(&old, path).as_deref(), Some(kept), "{path} is still in place");
@@ -888,6 +943,7 @@ on_both_backends!(
     a_generation_moved_away_is_reported_missing_and_its_record_removed,
     a_generation_moved_out_during_the_run_is_kept_and_never_reported_freed,
     a_generation_pruned_as_missing_that_comes_back_is_foreign,
+    a_later_look_in_the_same_process_sees_no_holder_of_a_root_an_earlier_run_kept,
     an_entry_of_the_prune_area_no_record_names_is_reported_by_every_run_and_never_touched,
     ignored_files_are_backed_up_and_caches_are_not_read,
     a_lane_operation_runs_while_a_prune_holds_its_lock,
