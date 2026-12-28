@@ -62,8 +62,9 @@ pub struct Report {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Saved {
     Done(Report),
-    /// The copy or the store stayed busy for the whole budget. Nothing is lost: the copy's journal keeps what was
-    /// written, for the next save.
+    /// The copy, its journal or the store stayed busy for the whole budget, or the save met a publish an earlier run
+    /// left pending: one that needs acting on is left for the next update, and one that only needs recording is
+    /// recorded first. Nothing is lost: the copy's journal keeps what was written, for the next save.
     Deferred {
         why: String,
     },

@@ -109,11 +109,12 @@ fn cleanup(w: &mut World, weak: Weakening) -> Option<Step> {
     Some(if recovering { Step::Recover } else { Step::Ready })
 }
 
-/// A publish is over. After recovering an earlier run's publish, the operation itself runs, unless it is obstructed.
+/// A publish is over. After recovering an earlier run's publish, the operation itself runs, unless it is obstructed
+/// or is a save, which defers.
 fn finished(w: &mut World) -> Option<Step> {
     let obstructed = w.lane.obstruction.is_some();
     let process = w.process.as_mut().expect("running");
-    if !process.recovering || obstructed {
+    if !process.recovering || obstructed || process.op == Op::Save {
         return None;
     }
     *process =
@@ -149,6 +150,17 @@ fn observe(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
         _ if p.at == Step::Check && weak == Weakening::NoIdentityCheck => Recovery::Finish(None),
         decision => decision,
     };
+    // A save only records: a recovery that acts on the copy is left for the next update, and the save defers.
+    let acts = matches!(
+        decision,
+        Recovery::PublishAgain
+            | Recovery::RenameAgain
+            | Recovery::SwapBackThenRetireNext(_)
+            | Recovery::RenameForeignBack
+    );
+    if p.op == Op::Save && acts {
+        return None;
+    }
     let process = w.process.as_mut().expect("running");
     process.kind = Some(pending.kind);
     process.building = pending.slot;
@@ -320,11 +332,11 @@ fn finish(w: &mut World, p: &Process) -> Option<Step> {
 }
 
 /// Captures the retired generations once more: writes that landed during the publish window go into the change, and
-/// the operation publishes once more, at most once.
+/// the operation publishes once more, at most once; a save, which builds nothing, never does.
 fn window_capture(w: &mut World) -> Option<Step> {
     let carried = capture_retired(w);
     let process = w.process.as_mut().expect("running");
-    if !carried || process.chained || w.lane.obstruction.is_some() {
+    if !carried || process.chained || w.lane.obstruction.is_some() || process.op == Op::Save {
         return finished(w);
     }
     process.chained = true;
@@ -364,9 +376,13 @@ fn retire_next(w: &mut World, p: &Process) -> Option<Step> {
     finished(w)
 }
 
-/// The build left loom's area before the act: the publish is dropped, and the operation runs from the start.
+/// The build left loom's area before the act: the publish is dropped, and the operation runs from the start; a save
+/// defers.
 fn drop_next(w: &mut World, p: &Process) -> Option<Step> {
     w.lane.pending = None;
+    if p.op == Op::Save {
+        return None;
+    }
     let process = w.process.as_mut().expect("running");
     process.kind = kind_of(p.op);
     process.building = 0;

@@ -6,8 +6,7 @@ use crate::lanes::backend::Capture;
 use crate::lanes::decide::Obstruction;
 use crate::lanes::decide::prune::State as PruneState;
 use crate::lanes::decide::publish::{BUILD_ATTEMPTS, LOST_BEFORE_LOCK};
-use crate::lanes::engine::Chain;
-use crate::lanes::engine::{retired, transact, wanted_tree};
+use crate::lanes::engine::{Chain, Op, retired, transact, wanted_tree};
 use crate::lanes::history::ChangeTree;
 use crate::lanes::ids::{GenId, TreeId};
 use crate::lanes::lane::{Gen, Lane, LaneState, Pending, PendingKind, Retired};
@@ -55,8 +54,10 @@ impl Run<'_> {
     /// the change cannot take it. Returns the capture, and whether it became the base of the next one: not while
     /// the change is divergent.
     fn carry_live(&mut self, lane: &Lane, live: &Gen) -> Result<(TreeId, bool)> {
+        // Only a save reads less than the whole generation: what its journal and its caller name.
+        let reads = if self.state.kind.is_none() { self.state.reads.paths_in(live.id) } else { None };
         let trees = self.history.trees_mut();
-        let captured = match self.state.reads.paths_in(live.id) {
+        let captured = match reads {
             None => self.backend.capture(trees, live, &live.seen, Capture::Whole)?,
             Some(paths) if paths.is_empty() => live.seen.clone(),
             Some(paths) => self.backend.capture_paths(trees, live, &live.seen, &paths)?,
@@ -181,22 +182,25 @@ impl Run<'_> {
         })?;
         self.state.report.published |= kind != PendingKind::Archive;
         self.state.report.obstruction = self.state.finish_with.take();
-        Ok(if kind == PendingKind::Update { Some(Step::WindowCapture) } else { self.done() })
+        if kind == PendingKind::Update {
+            return Ok(Some(Step::WindowCapture));
+        }
+        self.done()
     }
 
     /// Captures each retired generation once more, so writes that landed in the publish window reach the change. If
-    /// any did, one more update publishes them, at most once per operation.
+    /// any did, one more update publishes them, at most once per operation; never in a save, which builds nothing.
     pub(super) fn window_capture(&mut self) -> Result<Option<Step>> {
         let place = self.lane()?.place;
         let written = self.backend.written(&place)?;
         let (carried, backups) = retired::capture_written(self.history, self.backend, self.state.copy, &written)?;
         self.state.report.backups.extend(backups);
-        if !carried || self.state.report.obstruction.is_some() {
-            return Ok(self.done());
+        if !carried || self.state.report.obstruction.is_some() || self.state.op == Op::Save {
+            return self.done();
         }
         if self.state.report.chain == Chain::Published {
             self.state.report.chain = Chain::LimitReached;
-            return Ok(self.done());
+            return self.done();
         }
         self.state.report.chain = Chain::Published;
         self.state.kind = Some(PendingKind::Update);
@@ -214,19 +218,23 @@ impl Run<'_> {
             c.put(&lane)
         })?;
         self.state.report.obstruction = self.state.finish_with.take();
-        Ok(self.done())
+        self.done()
     }
 
     /// The build left loom's area before the act, so nothing was published and no record names it: if it comes back,
-    /// the sweep finds it in the build log and records it as abandoned. The operation then runs from the start.
+    /// the sweep finds it in the build log and records it as abandoned. The operation then runs from the start; a
+    /// save, which reaches this only recovering an earlier run's publish, defers.
     pub(super) fn drop_next(&mut self) -> Result<Option<Step>> {
         self.save_lane(|c, mut lane| {
             lane.pending = None;
             c.put(&lane)
         })?;
+        self.state.building = None;
+        if self.state.op == Op::Save {
+            return self.done();
+        }
         self.state.recovering = false;
         self.state.kind = kind_of(self.state.op);
-        self.state.building = None;
         Ok(Some(Step::Cleanup))
     }
 }

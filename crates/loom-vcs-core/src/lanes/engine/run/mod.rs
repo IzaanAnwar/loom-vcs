@@ -221,14 +221,20 @@ impl<'a> Run<'a> {
         None
     }
 
-    /// The end of a publish. After a recovered one, the op itself starts over from the cleanup.
-    fn done(&mut self) -> Option<Step> {
+    /// The end of a publish. After a recovered one, the op itself starts over from the cleanup; a save defers
+    /// instead, so a hook never waits on more than recording what an earlier run left.
+    fn done(&mut self) -> Result<Option<Step>> {
         if !self.state.recovering || self.state.report.obstruction.is_some() {
-            return None;
+            return Ok(None);
+        }
+        if self.state.op == Op::Save {
+            return Err(Error::Busy(
+                "a publish an earlier run left pending was recorded; what was written waits for the next save".into(),
+            ));
         }
         self.state.recovering = false;
         self.state.kind = kind_of(self.state.op);
-        Some(Step::Cleanup)
+        Ok(Some(Step::Cleanup))
     }
 
     /// Sweeps the copy's area and reports what it found that loom did not make.
@@ -251,7 +257,8 @@ impl<'a> Run<'a> {
         Ok(Some(if self.state.recovering { Step::Recover } else { Step::Ready }))
     }
 
-    /// Matches what is at the name and the pending publish's slot, and goes where the recovery table says.
+    /// Matches what is at the name and the pending publish's slot, and goes where the recovery table says. A save
+    /// only records: a recovery that must act on the copy is left for the next update, and the save defers.
     fn observe(&mut self) -> Result<Option<Step>> {
         let lane = self.lane()?;
         let pending = lane.pending.ok_or_else(|| Error::Refused("no publish is pending".into()))?;
@@ -259,6 +266,16 @@ impl<'a> Run<'a> {
         self.state.kind = Some(pending.kind);
         self.state.building = pending.next.clone();
         Ok(match recovery::decide(pending.kind, evidence) {
+            Recovery::PublishAgain
+            | Recovery::RenameAgain
+            | Recovery::SwapBackThenRetireNext(_)
+            | Recovery::RenameForeignBack
+                if self.state.op == Op::Save =>
+            {
+                return Err(Error::Busy(
+                    "a publish an earlier run left pending needs an update to finish it; the save defers".into(),
+                ));
+            }
             Recovery::Finish(obstruction) => {
                 self.state.finish_with = obstruction;
                 Some(Step::Finish)
