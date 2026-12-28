@@ -10,7 +10,7 @@ mod history;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use loom_vcs_core::fault::KILLED_AT;
 use loom_vcs_core::lanes::backend::CopyBackend;
@@ -169,9 +169,18 @@ impl Scratch {
     }
 }
 
+/// What each lease probe answered, by the area it was asked about, for the report of a failed check.
+static PROBED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(vec![]);
+
 fn settings(scratch: &Path) -> Settings {
     let mut settings = Settings::new(scratch.join("copies"), scratch.join("areas"));
     settings.now = Arc::new(|| FAR_FUTURE);
+    let probe = settings.leases.clone();
+    settings.leases = Arc::new(move |area: &Path| {
+        let answer = probe(area);
+        PROBED.lock().unwrap().push((area.to_path_buf(), format!("{answer:?}")));
+        answer
+    });
     settings
 }
 
@@ -203,34 +212,65 @@ fn kill_everywhere(
 /// The leases and the processes holding each entry of `dir`, for a failure to show why a lease was refused.
 fn who_holds(dir: &Path) -> String {
     use std::os::unix::fs::MetadataExt;
-    let entries: Vec<(PathBuf, u64)> = std::fs::read_dir(dir)
+    let entries: Vec<(PathBuf, u64, u64, u64)> = std::fs::read_dir(dir)
         .unwrap()
         .flatten()
-        .map(|e| (e.path(), e.metadata().map(|m| m.ino()).unwrap_or(0)))
+        .filter_map(|e| e.metadata().ok().map(|m| (e.path(), m.dev(), m.ino(), m.nlink())))
         .collect();
-    let mut out = format!("entries: {entries:?}\n");
+    let mut out = format!("entries (path, dev, ino, links): {entries:?}\n");
+    for (area, answer) in PROBED.lock().unwrap().iter().filter(|(area, _)| dir.starts_with(area)) {
+        out.push_str(&format!("lease probe on {area:?}: {answer}\n"));
+    }
+    let held = |dev: u64, ino: u64| entries.iter().any(|(_, d, i, _)| *d == dev && *i == ino);
+    #[cfg(target_os = "linux")]
+    for (path, ..) in &entries {
+        out.push_str(&format!("lease now on {path:?}: {}\n", lease_now(path)));
+    }
     let locks = std::fs::read_to_string("/proc/locks").unwrap_or_default();
     for line in locks.lines() {
-        if entries.iter().any(|(_, ino)| line.contains(&format!(":{ino} "))) {
+        if entries.iter().any(|(_, _, ino, _)| line.contains(&format!(":{ino} "))) {
             out.push_str(&format!("lock: {line}\n"));
         }
     }
+    // Matched by inode, so a descriptor or mapping opened through another of the file's names shows too.
     for proc in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let comm = std::fs::read_to_string(proc.path().join("comm")).unwrap_or_default();
         for fd in std::fs::read_dir(proc.path().join("fd")).into_iter().flatten().flatten() {
-            if let Ok(target) = std::fs::read_link(fd.path())
-                && target.starts_with(dir)
+            if let Ok(meta) = std::fs::metadata(fd.path())
+                && held(meta.dev(), meta.ino())
             {
+                let target = std::fs::read_link(fd.path()).unwrap_or_default();
                 out.push_str(&format!("open: {:?} {} {target:?}\n", proc.file_name(), comm.trim()));
             }
         }
         if let Ok(maps) = std::fs::read_to_string(proc.path().join("maps")) {
-            for line in maps.lines().filter(|line| line.contains(dir.to_str().unwrap_or("\0"))) {
-                out.push_str(&format!("mapped: {:?} {} {line}\n", proc.file_name(), comm.trim()));
+            for line in maps.lines() {
+                let ino = line.split_whitespace().nth(4).and_then(|i| i.parse::<u64>().ok());
+                if ino.is_some_and(|ino| entries.iter().any(|(_, _, i, _)| *i == ino)) {
+                    out.push_str(&format!("mapped: {:?} {} {line}\n", proc.file_name(), comm.trim()));
+                }
             }
         }
     }
     out
+}
+
+/// Whether the kernel gives a write lease on `path` now, which tells a holder that has gone from one still there.
+#[cfg(target_os = "linux")]
+fn lease_now(path: &Path) -> String {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
+        Ok(file) => file,
+        Err(e) => return format!("open: {e}"),
+    };
+    match unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) } {
+        0 => {
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
+            "granted".into()
+        }
+        _ => format!("refused: {}", std::io::Error::last_os_error()),
+    }
 }
 
 fn assert_passed(killed: &BTreeSet<String>, expected: &[&str]) {
@@ -357,9 +397,10 @@ fn a_prune_killed_anywhere_while_it_frees_what_was_set_aside_is_finished_by_the_
         let copy = s.copy_with_a_file();
         s.move_change("2");
         assert!(s.lanes().update(copy).unwrap().published);
-        prune(&mut s.history, &mut s.backend, copy, PruneOptions::default()).unwrap();
+        let report = prune(&mut s.history, &mut s.backend, copy, PruneOptions::default()).unwrap();
         let freeing = DiskBackend::freeing_path(&s.lane(copy).place).unwrap();
-        assert_ne!(std::fs::read_dir(&freeing).unwrap().count(), 0, "the first run set files aside");
+        let set_aside = std::fs::read_dir(&freeing).unwrap().count();
+        assert_ne!(set_aside, 0, "the first run set files aside: {report:?}\n{}", who_holds(&freeing));
         copy
     };
     let finish = |s: &mut Scratch, copy: CopyId, at: &str| {
