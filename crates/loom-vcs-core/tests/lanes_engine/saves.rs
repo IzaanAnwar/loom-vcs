@@ -1,14 +1,14 @@
 //! Saves: what a hook's save reads, what it publishes, and what its journal keeps (tests 14, 21 to 24).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use loom_vcs_core::lanes::backend::CopyBackend as _;
 use loom_vcs_core::lanes::dirty::{Dirty, Touched};
-use loom_vcs_core::lanes::engine::{Op, Report, Saved, Why};
+use loom_vcs_core::lanes::engine::{Op, Report, Saved, Step, Why};
 use loom_vcs_core::lanes::history::ChangeTree;
 use loom_vcs_core::lanes::ids::CopyId;
 
-use super::fixture::{Store, TestHistory};
+use super::fixture::{MemoryStore, Store, TestHistory, run_to, text};
 
 const BUDGET: Duration = Duration::from_secs(2);
 
@@ -123,10 +123,108 @@ fn a_save_into_an_immutable_change_is_backed_up_and_then_the_journal_clears<H: T
     assert!(journal(&mut store, copy).is_nothing());
 }
 
+/// While the change has several visible commits, a hinted save keeps what it read open in the journal, since its
+/// capture is kept whole and the next capture starts from the same base: the next save's backup holds every edit
+/// since the last carry, and once a person picks a commit, a save with no hint carries them all.
+fn hinted_saves_during_divergence_keep_their_paths_until_the_change_takes_them<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1"), ("b.txt", "1")]);
+    let copy = store.create("main");
+    let head = store.history.head().unwrap();
+    let original = store.history.change_tree(&head, &store.change).unwrap();
+    let change = store.change.clone();
+    store.history.set_change(&change, ChangeTree::Divergent);
+    store.write(copy, "a.txt", "2");
+    let a = written(&mut store, copy, &["a.txt"]);
+    store.lanes().save(copy, &a, BUDGET).unwrap();
+    store.write(copy, "b.txt", "2");
+    let b = written(&mut store, copy, &["b.txt"]);
+    let Saved::Done(second) = store.lanes().save(copy, &b, BUDGET).unwrap() else { panic!("the save deferred") };
+    let backup = second.backups.iter().rfind(|backup| backup.why == Why::ChangeDivergent).expect("a backup");
+    let in_backup = store.history.trees().file(&backup.tree, "a.txt").unwrap().map(|file| text(file.bytes));
+    assert_eq!(in_backup.as_deref(), Some("2"), "the second backup holds the first save's edit");
+
+    store.history.set_change(&change, original);
+    store.lanes().save(copy, &Dirty::nothing(), BUDGET).unwrap();
+    assert_eq!(store.change_file("a.txt").as_deref(), Some("2"));
+    assert_eq!(store.change_file("b.txt").as_deref(), Some("2"));
+}
+
+/// A save that meets a publish an earlier run left pending builds and swaps no generation: a publish that still
+/// needs its act is left for the next update, and one that only needs recording is recorded, with what was
+/// written into the generation it retired carried into the change. Either way the save defers, and the copy
+/// stays where the next update finds it.
+fn a_save_that_meets_a_pending_publish_builds_nothing_and_defers<H: TestHistory>() {
+    for stop_at in [Step::Act, Step::Check] {
+        let mut store = Store::<H>::with(&[("a.txt", "1")]);
+        let copy = store.create("main");
+        let old = store.lane(copy).live.unwrap();
+        store.move_change(&[("a.txt", "2")]);
+        let built = {
+            let mut lanes = store.lanes();
+            let mut run = lanes.start(copy, Op::Update).unwrap();
+            run_to(&mut run, stop_at);
+            drop(run);
+            lanes.lane(copy).unwrap().pending.unwrap().next.unwrap()
+        };
+        store.outside.write(&old.binding, "late.txt", Some(b"late")).unwrap();
+
+        let outcome = store.lanes().save(copy, &Dirty::nothing(), BUDGET).unwrap();
+        let lane = store.lane(copy);
+        let live = lane.live.unwrap().id;
+        let after = if stop_at == Step::Act { old.id } else { built.id };
+        assert_eq!(live, after, "stopped before {stop_at:?}: the save built no generation of its own");
+        assert_eq!(lane.pending.is_some(), stop_at == Step::Act, "stopped before {stop_at:?}");
+        assert!(matches!(outcome, Saved::Deferred { .. }), "stopped before {stop_at:?}: {outcome:?}");
+        assert_eq!(store.read(copy, "late.txt"), None, "stopped before {stop_at:?}");
+
+        let report = store.lanes().update(copy).unwrap();
+        assert_eq!(report.obstruction, None, "stopped before {stop_at:?}");
+        assert_eq!(store.change_file("late.txt").as_deref(), Some("late"), "stopped before {stop_at:?}");
+        assert_eq!(store.read(copy, "late.txt").as_deref(), Some("late"), "stopped before {stop_at:?}");
+    }
+}
+
+/// A save waits for its journal's lock within its budget, then defers. What its caller said was written is not
+/// lost: the next save walks the copy.
+#[test]
+fn a_held_journal_lock_defers_a_save_within_its_budget() {
+    let journals = tempfile::tempdir().unwrap();
+    let mut store = MemoryStore::with(&[("a.txt", "1"), ("b.txt", "1")]);
+    store.backend.journals_in(journals.path());
+    let copy = store.create("main");
+    saved(&mut store, copy, &Dirty::nothing());
+    let dir = std::fs::read_dir(journals.path()).unwrap().next().unwrap().unwrap().path();
+    store.write(copy, "a.txt", "2");
+    store.write(copy, "b.txt", "2");
+    let hint = written(&mut store, copy, &["a.txt"]);
+
+    let lock = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join("journal.lock"));
+    let lock = lock.unwrap();
+    lock.lock().unwrap();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        drop(lock);
+    });
+    let started = Instant::now();
+    let outcome = store.lanes().save(copy, &hint, Duration::from_millis(200)).unwrap();
+    let waited = started.elapsed();
+    holder.join().unwrap();
+    assert!(matches!(outcome, Saved::Deferred { .. }), "{outcome:?}");
+    assert!(waited < Duration::from_secs(2), "a save with a budget of 200 ms waited {waited:?}");
+
+    let reads = store.backend.reads();
+    saved(&mut store, copy, &Dirty::nothing());
+    assert_eq!(store.backend.reads() - reads, 2, "the next save walked the copy");
+    assert_eq!(store.change_file("a.txt").as_deref(), Some("2"));
+    assert_eq!(store.change_file("b.txt").as_deref(), Some("2"));
+}
+
 crate::on_both_histories!(
     a_hinted_save_reads_only_its_paths_and_the_journals,
     a_save_that_finds_nothing_new_publishes_nothing_and_empties_the_journal,
     deferred_and_killed_saves_leave_their_paths_for_the_next_save,
     a_save_after_a_tool_that_names_no_paths_walks_the_copy,
     a_save_into_an_immutable_change_is_backed_up_and_then_the_journal_clears,
+    hinted_saves_during_divergence_keep_their_paths_until_the_change_takes_them,
+    a_save_that_meets_a_pending_publish_builds_nothing_and_defers,
 );
