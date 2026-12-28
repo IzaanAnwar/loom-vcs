@@ -160,6 +160,31 @@ fn create_with_its_name_taken(store: &mut Store) -> CopyId {
     copy
 }
 
+/// An update killed after its exchange, whose replaced generation another process then removes from the slot: no
+/// operation records the publish without the generation it retires, and a person's abandon keeps the published
+/// generation live.
+#[test]
+fn a_prior_generation_removed_after_the_exchange_stops_the_copy_until_a_person_abandons() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let place = store.lane(copy).place;
+    let old = store.lane(copy).live.unwrap().binding;
+    store.move_change(&[("a.txt", "2")]);
+    run_to(&mut store.lanes().start(copy, Op::Update).unwrap(), Step::Check);
+    let next = store.lane(copy).pending.unwrap().next.unwrap();
+    assert!(store.outside.move_away(&place, &old).unwrap());
+
+    let report = store.lanes().update(copy).unwrap();
+    assert_eq!(report.obstruction, Some(Obstruction::PriorMissing), "{report:?}");
+    assert!(store.lane(copy).pending.is_some(), "nothing is recorded");
+
+    store.lanes().abandon(copy).unwrap();
+    let lane = store.lane(copy);
+    assert_eq!((lane.state, lane.live.map(|g| g.id), lane.pending), (LaneState::Active, Some(next.id), None));
+    assert_eq!(store.read(copy, "a.txt").as_deref(), Some("2"));
+    assert_eq!(store.lanes().update(copy).unwrap().obstruction, None);
+}
+
 /// A name taken during a create's rename: the build retires, and the copy reports the name. Each retry while the name
 /// stays taken looks at the name before it builds, so it builds nothing.
 #[test]

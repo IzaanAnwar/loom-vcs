@@ -32,6 +32,10 @@ pub enum Obstruction {
     RootMissing,
     /// The places hold a combination no step of loom's can leave.
     Unrecognised,
+    /// An update's exchange happened, and the generation it replaced is gone from the slot: another process removed
+    /// it. No operation records a publish whose replaced generation it cannot retire; `Lanes::abandon` keeps the
+    /// published generation live.
+    PriorMissing,
     /// Something loom did not make took each slot loom tried for a new generation.
     SlotTaken,
     /// A publish is still pending; recovery runs first.

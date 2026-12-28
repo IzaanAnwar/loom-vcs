@@ -65,6 +65,9 @@ pub fn decide(kind: PendingKind, found: Evidence) -> Recovery {
         (PendingKind::Update, Absent, Next) => Recovery::RetireNext(Obstruction::RootMissing),
         (PendingKind::Update, Absent, Prior) => Recovery::Finish(Some(Obstruction::RootMissing)),
         (PendingKind::Update, Prior, Absent | Foreign) => Recovery::DropNext,
+        // The exchange happened, then another process removed the replaced generation from the slot. A finish would
+        // record it as retired where it is not; a person abandons, which keeps the published generation live.
+        (PendingKind::Update, Next, Absent) => Recovery::Refuse(Obstruction::PriorMissing),
         (PendingKind::Update, Foreign, Prior) => Recovery::Finish(Some(Obstruction::ForeignAtName)),
 
         (PendingKind::Archive, Absent, Prior) => Recovery::Finish(None),
