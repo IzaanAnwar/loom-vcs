@@ -120,6 +120,11 @@ impl Outside {
         self.state.borrow_mut().move_away(place, generation)
     }
 
+    /// Another process moves a generation it holds into a slot path, never over anything.
+    pub fn put_in_slot(&self, place: &Binding, slot: GenId, generation: &Binding) -> Result<()> {
+        self.state.borrow_mut().put_in_slot(place, slot, generation)
+    }
+
     /// Another process exchanges what is at the copy's name with what is in a slot, as a second publisher would.
     pub fn exchange(&self, place: &Binding, generation: GenId) -> Result<()> {
         self.state.borrow_mut().exchange(place, generation)
@@ -162,6 +167,12 @@ impl Outside {
 
     pub fn hold(&self, generation: &Binding, how: HeldBy) -> Result<()> {
         self.state.borrow_mut().hold(generation, how)
+    }
+
+    /// From now on a look at the generation's holders cannot inspect every process, as for a user who may not read
+    /// other users' processes.
+    pub fn hide_holders(&self, generation: &Binding) -> Result<()> {
+        self.state.borrow_mut().hide_holders(generation)
     }
 
     pub fn release(&self, generation: &Binding) -> Result<()> {
@@ -306,6 +317,10 @@ impl CopyBackend for MemoryBackend {
 
     fn remove_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval> {
         self.state.borrow_mut().remove_root(place, generation)
+    }
+
+    fn forget_build(&mut self, place: &Binding, generation: &Gen) -> Result<()> {
+        self.state.borrow_mut().forget_build(place, generation)
     }
 
     fn size(&mut self, generation: &Gen) -> Result<Size> {

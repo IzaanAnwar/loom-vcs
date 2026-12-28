@@ -134,8 +134,6 @@ fn a_name_taken_during_the_publish_is_swapped_back_and_the_built_generation_reti
     store.assert_no_leak(copy);
 }
 
-/// A name taken during a create's rename: the build retires, and the copy reports the name. Each retry while the name
-/// stays taken looks at the name before it builds, so it builds nothing.
 /// A create whose name another process takes just before its rename: the build retires, and the copy stays reserved.
 fn create_with_its_name_taken<H: TestHistory>(store: &mut Store<H>) -> CopyId {
     let change = store.change.clone();
@@ -155,6 +153,32 @@ fn create_with_its_name_taken<H: TestHistory>(store: &mut Store<H>) -> CopyId {
     copy
 }
 
+/// An update killed after its exchange, whose replaced generation another process then removes from the slot: no
+/// operation records the publish without the generation it retires, and a person's abandon keeps the published
+/// generation live.
+fn a_prior_generation_removed_after_the_exchange_stops_the_copy_until_a_person_abandons<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let place = store.lane(copy).place;
+    let old = store.lane(copy).live.unwrap().binding;
+    store.move_change(&[("a.txt", "2")]);
+    run_to(&mut store.lanes().start(copy, Op::Update).unwrap(), Step::Check);
+    let next = store.lane(copy).pending.unwrap().next.unwrap();
+    assert!(store.outside.move_away(&place, &old).unwrap());
+
+    let report = store.lanes().update(copy).unwrap();
+    assert_eq!(report.obstruction, Some(Obstruction::PriorMissing), "{report:?}");
+    assert!(store.lane(copy).pending.is_some(), "nothing is recorded");
+
+    store.lanes().abandon(copy).unwrap();
+    let lane = store.lane(copy);
+    assert_eq!((lane.state, lane.live.map(|g| g.id), lane.pending), (LaneState::Active, Some(next.id), None));
+    assert_eq!(store.read(copy, "a.txt").as_deref(), Some("2"));
+    assert_eq!(store.lanes().update(copy).unwrap().obstruction, None);
+}
+
+/// A name taken during a create's rename: the build retires, and the copy reports the name. Each retry while the name
+/// stays taken looks at the name before it builds, so it builds nothing.
 fn a_create_retried_while_its_name_is_taken_builds_nothing<H: TestHistory>() {
     let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = create_with_its_name_taken(&mut store);
@@ -244,9 +268,9 @@ fn entries_planted_in_the_area_are_kept_backed_up_and_never_reused_as_a_slot<H: 
     assert_eq!(held.count(), report.found.len(), "each planted entry is backed up");
 }
 
-/// Another process plants an entry in the slot a create's rename just left: the create finishes and reports it. Nothing
-/// stores that obstruction, so the next update observes the copy again and publishes, and the entry stays in its slot.
-fn an_update_after_a_create_that_met_a_planted_slot_publishes<H: TestHistory>() {
+/// A create killed after its rename, with an entry another process then planted in the slot the rename left. Returns
+/// the copy, its area and that slot.
+fn create_killed_after_its_rename_then_slot_planted<H: TestHistory>() -> (Store<H>, CopyId, Binding, GenId) {
     let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let change = store.change.clone();
     let copy = store.lanes().reserve("main", &change).unwrap();
@@ -254,13 +278,31 @@ fn an_update_after_a_create_that_met_a_planted_slot_publishes<H: TestHistory>() 
     run_to(&mut store.lanes().start(copy, Op::Create).unwrap(), Step::Check);
     let slot = store.lane(copy).pending.expect("killed after the act").slot;
     store.outside.plant_slot(&place, slot, &[("theirs.txt", b"theirs")]).unwrap();
-    let report = store.lanes().start(copy, Op::Create).unwrap().finish().unwrap();
-    assert_eq!(report.obstruction, Some(Obstruction::ForeignInSlot), "{report:?}");
+    (store, copy, place, slot)
+}
 
+/// A create killed after its rename, then another process plants an entry in the slot the rename left. Finishing the
+/// create finds the plant, which is a finding and not a stop: the update that recovers the create publishes in the
+/// same call, and the entry stays in its slot.
+fn an_update_after_a_create_that_met_a_planted_slot_publishes_in_one_call<H: TestHistory>() {
+    let (mut store, copy, place, slot) = create_killed_after_its_rename_then_slot_planted::<H>();
     store.move_change(&[("a.txt", "2")]);
     let report = store.lanes().update(copy).unwrap();
-    assert!(report.published && report.obstruction.is_none(), "{report:?}");
+    assert_eq!((report.recovered, report.obstruction), (Some(Obstruction::ForeignInSlot), None), "{report:?}");
+    assert!(report.published, "{report:?}");
     assert_eq!(store.read(copy, "a.txt").as_deref(), Some("2"));
+    let theirs = store.outside.area_view(&place).unwrap().slots[&slot].clone();
+    assert_eq!(store.read_generation(&theirs, "theirs.txt").as_deref(), Some("theirs"), "kept in its slot");
+    store.assert_no_leak(copy);
+}
+
+/// The same plant met by an archive: the archive recovers the create, reports the plant as a finding, and archives
+/// the copy in the same call.
+fn an_archive_after_a_create_that_met_a_planted_slot_archives_in_one_call<H: TestHistory>() {
+    let (mut store, copy, place, slot) = create_killed_after_its_rename_then_slot_planted::<H>();
+    let report = store.lanes().archive(copy).unwrap();
+    assert_eq!((report.recovered, report.obstruction), (Some(Obstruction::ForeignInSlot), None), "{report:?}");
+    assert_eq!(store.lane(copy).state, LaneState::Archived);
     let theirs = store.outside.area_view(&place).unwrap().slots[&slot].clone();
     assert_eq!(store.read_generation(&theirs, "theirs.txt").as_deref(), Some("theirs"), "kept in its slot");
     store.assert_no_leak(copy);
@@ -419,10 +461,12 @@ crate::on_both_histories!(
 
 crate::on_memory_history!(
     the_operation_runs_after_a_recovered_publish_whose_chained_update_finds_nothing_new,
+    a_prior_generation_removed_after_the_exchange_stops_the_copy_until_a_person_abandons,
     a_create_retried_while_its_name_is_taken_builds_nothing,
     a_copy_whose_create_never_published_is_archived_and_its_name_freed,
     a_publish_another_process_keeps_undoing_is_left_pending_after_one_more_act,
-    an_update_after_a_create_that_met_a_planted_slot_publishes,
+    an_update_after_a_create_that_met_a_planted_slot_publishes_in_one_call,
+    an_archive_after_a_create_that_met_a_planted_slot_archives_in_one_call,
     an_entry_that_cannot_be_read_is_an_error_and_never_an_empty_backup,
     a_create_whose_build_vanished_before_the_act_builds_again,
 );

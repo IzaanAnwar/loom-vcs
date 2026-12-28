@@ -43,8 +43,8 @@ pub enum Next {
     RemoveRoot,
     /// The root is gone: fence the prune area, then clear the record.
     Clear,
-    /// It is nowhere loom keeps generations: report it, then clear the record. If it comes back, the area sweep finds
-    /// a foreign entry and backs it up.
+    /// It is nowhere loom keeps generations: report it, forget its build, then clear the record. If it comes back, the
+    /// area sweep finds a foreign entry and backs it up.
     Missing,
 }
 
@@ -184,23 +184,53 @@ mod tests {
         admit(&Read { before, opened, after, started: 10 * SECOND, granule: SECOND })
     }
 
+    const STATES: [State; 3] = [State::Retired, State::Removing, State::RootRemoving];
+    const LOCATIONS: [Location; 4] =
+        [Location::Slot, Location::Prune { empty: false }, Location::Prune { empty: true }, Location::Nowhere];
+
+    /// Wherever the generation is found with files in it, a run moves it into the prune area or captures it there, so
+    /// its bytes are saved before anything is removed.
     #[test]
-    fn every_resume_row_is_decided_as_written() {
-        use Location::{Nowhere, Prune, Slot};
-        use State::{Removing, Retired, RootRemoving};
-        let (whole, after) = (Capture::Whole, Capture::AfterRemovalBegan);
-        assert_eq!(next(Retired, Slot), Next::Move(whole));
-        assert_eq!(next(Retired, Prune { empty: false }), Next::Capture(whole));
-        assert_eq!(next(Retired, Prune { empty: true }), Next::Capture(whole));
-        assert_eq!(next(Retired, Nowhere), Next::Missing);
-        assert_eq!(next(Removing, Slot), Next::Move(after));
-        assert_eq!(next(Removing, Prune { empty: false }), Next::Capture(after));
-        assert_eq!(next(Removing, Prune { empty: true }), Next::Capture(after));
-        assert_eq!(next(Removing, Nowhere), Next::Missing);
-        assert_eq!(next(RootRemoving, Slot), Next::Move(after));
-        assert_eq!(next(RootRemoving, Prune { empty: false }), Next::Capture(after));
-        assert_eq!(next(RootRemoving, Prune { empty: true }), Next::RemoveRoot);
-        assert_eq!(next(RootRemoving, Nowhere), Next::Clear);
+    fn a_generation_found_with_files_is_saved_first() {
+        for state in STATES {
+            assert!(matches!(next(state, Location::Slot), Next::Move(_)), "{state:?}");
+            assert!(matches!(next(state, Location::Prune { empty: false }), Next::Capture(_)), "{state:?}");
+        }
+    }
+
+    /// Before removal began every file is still there, so a capture reads what is absent as deleted.
+    #[test]
+    fn a_run_before_removal_began_captures_whole() {
+        for at in [Location::Slot, Location::Prune { empty: false }, Location::Prune { empty: true }] {
+            assert!(matches!(next(State::Retired, at), Next::Move(Capture::Whole) | Next::Capture(Capture::Whole)));
+        }
+    }
+
+    /// Only a walk that finished goes on to the root, or clears the record of a root that is gone.
+    #[test]
+    fn only_a_finished_walk_removes_the_root_or_clears_the_record() {
+        for (state, at) in STATES.into_iter().flat_map(|s| LOCATIONS.map(|at| (s, at))) {
+            if matches!(next(state, at), Next::RemoveRoot | Next::Clear) {
+                assert_eq!(state, State::RootRemoving, "{at:?}");
+            }
+        }
+    }
+
+    /// The rows the properties above leave open, each with why.
+    #[test]
+    fn the_rows_for_an_empty_root_and_a_vanished_generation() {
+        // The walk finished and left the root empty: only its removal remains.
+        assert_eq!(next(State::RootRemoving, Location::Prune { empty: true }), Next::RemoveRoot);
+        // An empty root before the walk finished is captured, never removed: only the walk's finish says all was saved.
+        for state in [State::Retired, State::Removing] {
+            assert!(matches!(next(state, Location::Prune { empty: true }), Next::Capture(_)), "{state:?}");
+        }
+        // The root is gone after the walk finished: its removal happened before a stop, so the record is cleared.
+        assert_eq!(next(State::RootRemoving, Location::Nowhere), Next::Clear);
+        // Gone before the walk finished: another process moved it, and the run reports it missing.
+        for state in [State::Retired, State::Removing] {
+            assert_eq!(next(state, Location::Nowhere), Next::Missing, "{state:?}");
+        }
     }
 
     /// Once removal began the generation may be missing files, so no later capture may read an absent file as deleted.

@@ -59,6 +59,8 @@ pub enum Weakening {
     NoAbandonFence,
     /// The pending record is written without checking that the change still resolves to the built tree.
     NoTargetCheck,
+    /// A foreign entry the area sweep finds stops the operation as an entry in its slot, though it blocks nothing.
+    FindingsStop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -306,7 +308,7 @@ impl PublishModel {
                 w.faults_left == 0 && is_done(w) && settled(w) && w.lane.obstruction.is_none()
             }),
             Property::sometimes("obstructed by the outside world", |_, w: &World| {
-                is_done(w) && w.lane.obstruction.is_some_and(|o| excused(w, o))
+                is_done(w) && w.lane.obstruction.is_some() && w.excused
             }),
             Property::sometimes("obstructed by a taken name", |_, w: &World| {
                 w.took_name && w.lane.obstruction == Some(Obstruction::ForeignAtName)
@@ -330,6 +332,10 @@ impl PublishModel {
                 is_done(w) && w.closed_reserved && w.lane.state == LaneState::Archived
             }),
             Property::sometimes("abandoned", |_, w: &World| is_done(w) && w.abandoned),
+            // A recovered publish's finding does not stop the operation asked for.
+            Property::sometimes("a finding, then the operation", |_, w: &World| {
+                is_done(w) && w.recovered.is_some() && w.lane.obstruction.is_none() && settled(w)
+            }),
         ]
     }
 
@@ -384,17 +390,19 @@ impl PublishModel {
             replaced: Default::default(),
             foreign_removed: false,
             took_name: false,
+            taken_since_look: false,
+            excused: false,
             undone: false,
             closed_reserved: false,
             abandoned: false,
+            recovered: None,
         }
     }
 
     /// Once the copy is obstructed by what the outside world did, a person moves that aside and puts the copy's
     /// generation back at its name; a fresh run of the same operation then completes it.
     fn cleared(&self, w: &World) -> bool {
-        let Some(obstruction) = w.lane.obstruction.filter(|_| is_done(w)) else { return true };
-        if !excused(w, obstruction) {
+        if !is_done(w) || w.lane.obstruction.is_none() || !w.excused {
             return true;
         }
         let mut w = w.clone();
@@ -456,7 +464,9 @@ fn clear(w: &mut World) {
     }
     w.names.commit();
     w.took_name = false;
+    w.taken_since_look = false;
     w.lane.obstruction = None;
+    w.excused = false;
 }
 
 /// Another process makes an entry of its own in the slot `n`.
@@ -469,6 +479,7 @@ fn plant(w: &mut World, n: Num) -> Num {
 }
 
 fn start(w: &mut World) {
+    w.recovered = None;
     let op = w.queue[0];
     let kind = steps::kind_of(op);
     w.process = Some(Process {
@@ -526,6 +537,7 @@ fn take_name(w: &mut World) {
     w.names.commit();
     w.foreign_home.insert(foreign, Place::Name);
     w.took_name = true;
+    w.taken_since_look = true;
     w.undone |= w.lane.pending.is_some();
 }
 
@@ -580,15 +592,17 @@ fn retired_in_place(w: &World) -> bool {
     w.lane.retired.iter().all(|(g, r)| w.names.at(Place::Slot(r.slot)) == Some(Entry::Gen(*g)))
 }
 
-/// What the outside world did excuses only the obstruction it causes: a taken name, or an entry planted where loom
-/// builds or archives. It never excuses a pending publish left without an obstruction, a lane behind its change, a
-/// foreign entry loom moved, or a written byte no capture will find.
+/// What the outside world did excuses only the obstruction it causes, judged at the look that found it: an entry at
+/// the name, or in the slot loom builds or archives into, put there before that look. A lane that settled with another
+/// entry at its name is excused only by a take after the run's last look. It never excuses a pending publish left
+/// without an obstruction, a lane behind its change, a foreign entry loom moved, or a written byte no capture will
+/// find.
 fn settled(w: &World) -> bool {
     if !w.foreign_at_home() || !writes_reachable(w) {
         return false;
     }
-    if let Some(obstruction) = w.lane.obstruction {
-        return excused(w, obstruction);
+    if w.lane.obstruction.is_some() {
+        return w.excused;
     }
     if w.lane.pending.is_some() {
         return false;
@@ -597,21 +611,9 @@ fn settled(w: &World) -> bool {
     let caught_up = |seen: u8| w.abandoned || seen == w.asked.unwrap_or(w.lane.tree);
     match (w.lane.state, w.lane.live) {
         (LaneState::Active, Some((g, seen))) => {
-            caught_up(seen) && (w.took_name || w.names.at(Place::Name) == Some(Entry::Gen(g)))
+            caught_up(seen) && (w.taken_since_look || w.names.at(Place::Name) == Some(Entry::Gen(g)))
         }
-        (LaneState::Archived, None) => w.took_name || !matches!(w.names.at(Place::Name), Some(Entry::Gen(_))),
-        _ => false,
-    }
-}
-
-fn excused(w: &World, obstruction: Obstruction) -> bool {
-    let planted = w.foreign_home.values().any(|home| matches!(home, Place::Slot(_)));
-    match obstruction {
-        Obstruction::ForeignAtName => w.took_name || w.replaced.iter().any(|n| w.replaced_at_name(*n)),
-        Obstruction::RootMissing => w.took_name,
-        Obstruction::ForeignInSlot | Obstruction::SlotTaken => planted,
-        // Only an act undone at the name or in the pending record's slot since the record was written.
-        Obstruction::Contended => w.undone,
+        (LaneState::Archived, None) => w.taken_since_look || !matches!(w.names.at(Place::Name), Some(Entry::Gen(_))),
         _ => false,
     }
 }

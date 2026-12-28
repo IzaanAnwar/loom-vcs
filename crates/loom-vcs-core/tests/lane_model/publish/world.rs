@@ -147,12 +147,19 @@ pub struct World {
     pub replaced: BTreeSet<Num>,
     pub foreign_removed: bool,
     pub took_name: bool,
+    /// The name was taken after the run's last look at it, so no run could have seen it.
+    pub taken_since_look: bool,
+    /// Whether the obstruction recorded, or the finding about to be, was caused by what the outside world had done by
+    /// the look that found it, at the place it names.
+    pub excused: bool,
     /// Another process moved an entry at the name or in the pending record's slot since the record was written.
     pub undone: bool,
     /// An archive closed the copy while it was still reserved.
     pub closed_reserved: bool,
     /// A person abandoned what no operation could finish.
     pub abandoned: bool,
+    /// What finishing an earlier run's publish found in the current operation: a finding, not a stop.
+    pub recovered: Option<Obstruction>,
 }
 
 impl World {

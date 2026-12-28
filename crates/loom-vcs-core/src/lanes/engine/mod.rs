@@ -41,9 +41,12 @@ pub use self::run::{Paused, Run, Step};
 pub struct Report {
     /// A generation was published at the copy's name.
     pub published: bool,
-    /// What stopped this operation, or what a finished publish found. Nothing stores it: the next operation observes
-    /// the copy again, and `Lanes::abandon` ends what no operation can finish.
+    /// What stopped this operation, or what its own publish found as it finished. Nothing stores it: the next
+    /// operation observes the copy again, and `Lanes::abandon` ends what no operation can finish.
     pub obstruction: Option<Obstruction>,
+    /// What finishing an earlier run's publish found, such as an entry another process put in a slot loom left. It is
+    /// a finding, not a stop: the operation asked for runs after it, and stops only on what blocks it.
+    pub recovered: Option<Obstruction>,
     /// Entries loom did not make, found in the copy's area: kept, captured into backups and recorded.
     pub found: Vec<Found>,
     /// What became of writes that landed in a retired generation during the publish.

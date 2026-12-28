@@ -71,6 +71,22 @@ fn a_deletion_made_before_the_prune_is_recorded() {
     assert_eq!(store.change_file("b.txt"), None);
 }
 
+/// A look that could not inspect every process is never taken as "nobody holds it": the generation is kept and its
+/// holders reported as unknown, unless held is given.
+#[test]
+fn a_generation_whose_holders_could_not_all_be_seen_is_kept_unless_held_is_given() {
+    let (mut store, copy, old) = retired_one();
+    store.outside.hide_holders(&old).unwrap();
+    let report = one(&mut store, copy);
+    assert_eq!(report.disposition, Disposition::Kept(Kept::HoldersUnknown));
+    assert!(report.holders.seen.is_empty() && !report.holders.complete, "{report:?}");
+    assert_eq!(store.retired(copy).len(), 1);
+
+    let report = run(&mut store, copy, true);
+    assert_eq!(report.generations[0].disposition, Disposition::Freed, "{report:?}");
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
+}
+
 #[test]
 fn a_generation_a_process_uses_is_skipped_unless_held_is_given() {
     let (mut store, copy, old) = retired_one();
@@ -249,6 +265,24 @@ fn a_generation_moved_away_is_reported_missing_and_its_record_removed() {
     assert_eq!(report.disposition, Disposition::Missing { state: PruneState::Retired });
     assert!(store.retired(copy).is_empty());
     assert_eq!(store.read_generation(&old, "late.txt").as_deref(), Some("late"), "loom touched nothing of it");
+}
+
+/// A generation pruned as missing that comes back into the slot it was built in is no longer loom's: the next
+/// operation backs it up and records it as foreign, and nothing records it as a build of loom's.
+#[test]
+fn a_generation_pruned_as_missing_that_comes_back_is_foreign() {
+    let (mut store, copy, old) = retired_one();
+    let place = store.lane(copy).place;
+    let built_in = store.retired(copy)[0].generation.id;
+    assert!(store.outside.move_away(&place, &old).unwrap());
+    assert!(matches!(one(&mut store, copy).disposition, Disposition::Missing { .. }));
+
+    store.outside.put_in_slot(&place, built_in, &old).unwrap();
+    let report = store.lanes().update(copy).unwrap();
+    let found = report.found.iter().find(|f| f.binding == old);
+    assert!(found.is_some_and(|f| f.backup.is_some()), "{report:?}");
+    assert!(report.backups.iter().any(|b| b.why == Why::Foreign), "{report:?}");
+    assert!(store.retired(copy).is_empty(), "never recorded as loom's: {:?}", store.retired(copy));
 }
 
 /// A generation that leaves its slot between the look and the move is looked for again by the next run.
@@ -497,8 +531,7 @@ fn an_archived_generation_in_a_slot_no_build_named_is_saved_and_freed() {
     assert!(store.retired(copy).is_empty());
 }
 
-/// A close whose archive is stopped reports why and prunes nothing; once the obstruction is gone, closing again
-/// finishes.
+/// A close whose archive stops before it is recorded says so, and prunes nothing.
 #[test]
 fn close_prunes_nothing_until_the_archive_is_durable() {
     let (mut store, copy, old) = retired_one();
@@ -506,9 +539,26 @@ fn close_prunes_nothing_until_the_archive_is_durable() {
     store.outside.take_name(&place, &[("theirs.txt", b"theirs")]).unwrap();
 
     let report = close(&mut store.history, &mut store.backend, copy, PruneOptions::default()).unwrap();
-    assert_eq!(report.archive, Some(ArchiveOutcome::Pending(Obstruction::ForeignAtName)));
+    assert_eq!(report.archive, Some(ArchiveOutcome::NotArchived(Obstruction::ForeignAtName)));
+    assert_eq!(store.lane(copy).pending, None, "no archive was recorded");
     assert!(report.generations.is_empty());
     assert_eq!(store.read_generation(&old, "late.txt").as_deref(), Some("late"));
+    assert_eq!(store.retired(copy).len(), 1);
+}
+
+/// A close whose archive is recorded but cannot finish, because another process took the slot it names, reports the
+/// archive as pending and prunes nothing.
+#[test]
+fn close_reports_a_recorded_archive_that_cannot_finish_as_pending() {
+    let (mut store, copy, _) = retired_one();
+    let place = store.lane(copy).place;
+    run_to(&mut store.lanes().start(copy, Op::Archive).unwrap(), Step::Act);
+    let slot = store.lane(copy).pending.expect("the archive is recorded").slot;
+    store.outside.plant_slot(&place, slot, &[("theirs.txt", b"theirs")]).unwrap();
+
+    let report = close(&mut store.history, &mut store.backend, copy, PruneOptions::default()).unwrap();
+    assert_eq!(report.archive, Some(ArchiveOutcome::Pending(Obstruction::ForeignInSlot)));
+    assert!(report.generations.is_empty());
     assert_eq!(store.retired(copy).len(), 1);
 }
 

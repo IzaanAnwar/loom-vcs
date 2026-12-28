@@ -224,8 +224,9 @@ impl<'a> Run<'a> {
         None
     }
 
-    /// The end of a publish. After a recovered one, the op itself starts over from the cleanup; a save defers
-    /// instead, so a hook never waits on more than recording what an earlier run left.
+    /// The end of a publish. After a recovered one, the op itself starts over from the cleanup, with nothing of the
+    /// recovered publish's build, slot or chained update; a save defers instead, so a hook never waits on more than
+    /// recording what an earlier run left.
     fn done(&mut self) -> Result<Option<Step>> {
         if !self.state.recovering || self.state.report.obstruction.is_some() {
             return Ok(None);
@@ -237,7 +238,22 @@ impl<'a> Run<'a> {
         }
         self.state.recovering = false;
         self.state.kind = kind_of(self.state.op);
+        self.state.target = None;
+        self.state.building = None;
+        self.state.archive_slot = None;
+        self.state.report.chain = Chain::None;
         Ok(Some(Step::Cleanup))
+    }
+
+    /// What a publish found as it finished. For a recovered publish it is a finding, and the operation still runs;
+    /// for the operation's own publish it is the operation's outcome.
+    fn finish_with_found(&mut self) {
+        let found = self.state.finish_with.take();
+        if self.state.recovering {
+            self.state.report.recovered = found;
+        } else {
+            self.state.report.obstruction = found;
+        }
     }
 
     /// Sweeps the copy's area and reports what it found that loom did not make.

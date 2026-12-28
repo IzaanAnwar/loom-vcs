@@ -169,6 +169,20 @@ fn retired_with_a_late_write<H: TestHistory>() -> (Store<H>, CopyId, Binding) {
     (store, copy, old)
 }
 
+/// A write into the live generation is listed for the operation that saves it into the change, and never again.
+fn a_saved_write_into_the_live_generation_is_not_listed_again<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let place = store.lane(copy).place;
+    store.write(copy, "a.txt", "mine");
+    assert_eq!(store.backend.written(&place).unwrap().len(), 1);
+
+    let report = store.lanes().update(copy).unwrap();
+    assert!(!report.published, "the edit is saved into the change, and nothing is left to publish: {report:?}");
+    assert_eq!(store.change_file("a.txt").as_deref(), Some("mine"));
+    assert_eq!(store.backend.written(&place).unwrap(), vec![], "saved, so not listed again");
+}
+
 /// The process stops after a capture is saved and before the backend is told: the generation stays listed, and the
 /// next operation reads it again and saves nothing twice.
 fn a_capture_saved_but_not_acknowledged_is_read_again_and_saved_once<H: TestHistory>() {
@@ -206,6 +220,7 @@ crate::on_both_histories!(
     an_archive_carries_late_writes_into_retired_generations,
     a_capture_saved_but_not_acknowledged_is_read_again_and_saved_once,
     a_write_after_the_epoch_was_sampled_is_carried_and_not_lost,
+    a_saved_write_into_the_live_generation_is_not_listed_again,
 );
 
 crate::on_memory_history!(

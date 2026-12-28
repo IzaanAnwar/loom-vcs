@@ -74,6 +74,9 @@ fn done(w: &mut World) {
 
 fn cleanup(w: &mut World, weak: Weakening) -> Option<Step> {
     sweep(w, weak);
+    if weak == Weakening::FindingsStop && !w.lane.foreign_found.is_empty() {
+        return obstruct(w, Obstruction::ForeignInSlot);
+    }
     let recovering = w.lane.pending.is_some();
     w.process.as_mut().expect("running").recovering = recovering;
     Some(if recovering { Step::Recover } else { Step::Ready })
@@ -123,8 +126,15 @@ fn finished(w: &mut World) -> Option<Step> {
     if !process.recovering || obstructed || process.op == Op::Save {
         return None;
     }
-    *process =
-        Process { kind: kind_of(process.op), building: 0, build_attempts: 0, recovering: false, ..process.clone() };
+    *process = Process {
+        kind: kind_of(process.op),
+        building: 0,
+        build_attempts: 0,
+        recovering: false,
+        chained: false,
+        finish_with: None,
+        ..process.clone()
+    };
     Some(Step::Cleanup)
 }
 
@@ -138,9 +148,30 @@ fn found(entry: Option<Entry>, next: Option<Num>, prior: Option<Num>) -> Found {
 }
 
 /// Every decision rests on flushed names: a power cut after it cannot undo what it saw.
-fn flush_before_observing(w: &mut World, weak: Weakening) {
+fn look(w: &mut World, weak: Weakening) {
     if weak != Weakening::NoFlushBeforeObserve {
         w.names.commit();
+    }
+}
+
+/// What is at the copy's name, read for a decision: that read sees every take so far.
+fn read_name(w: &mut World) -> Option<Entry> {
+    w.taken_since_look = false;
+    w.names.at(Place::Name)
+}
+
+/// Whether what the outside world had done by this look causes `obstruction`, at the place it names: a foreign entry
+/// at the name, a take that left no generation of loom's there, a foreign entry in the pending record's slot or in
+/// the slot being built, or an act undone since the record was written.
+fn outside_caused(w: &World, obstruction: Obstruction) -> bool {
+    let foreign_at = |place| matches!(w.names.at(place), Some(Entry::Foreign(_)));
+    match obstruction {
+        Obstruction::ForeignAtName => foreign_at(Place::Name),
+        Obstruction::RootMissing => w.took_name && !matches!(w.names.at(Place::Name), Some(Entry::Gen(_))),
+        Obstruction::ForeignInSlot => w.lane.pending.as_ref().is_some_and(|p| foreign_at(Place::Slot(p.slot))),
+        Obstruction::SlotTaken => w.process.as_ref().is_some_and(|p| foreign_at(Place::Slot(p.building))),
+        Obstruction::Contended => w.undone,
+        _ => false,
     }
 }
 
@@ -154,7 +185,8 @@ fn evidence(w: &World, pending: &Pending) -> Evidence {
 }
 
 fn observe(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
-    flush_before_observing(w, weak);
+    look(w, weak);
+    read_name(w);
     let pending = w.lane.pending.clone().expect("a pending publish");
     let evidence = evidence(w, &pending);
     let decision = match recovery::decide(pending.kind, evidence) {
@@ -178,11 +210,13 @@ fn observe(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
     Some(match decision {
         Recovery::Finish(obstruction) => {
             process.finish_with = obstruction;
+            w.excused = obstruction.is_some_and(|o| outside_caused(w, o));
             Step::Finish
         }
         Recovery::PublishAgain | Recovery::RenameAgain => return act_again(w, Step::Act),
         Recovery::RetireNext(o) => {
             process.finish_with = Some(o);
+            w.excused = outside_caused(w, o);
             Step::RetireNext
         }
         Recovery::DropNext => Step::DropNext,
@@ -203,7 +237,9 @@ fn act_again(w: &mut World, step: Step) -> Option<Step> {
     Some(step)
 }
 
+/// Records what stops the operation, judged at the look that found it.
 fn obstruct(w: &mut World, obstruction: Obstruction) -> Option<Step> {
+    w.excused = outside_caused(w, obstruction);
     w.lane.obstruction = Some(obstruction);
     None
 }
@@ -213,10 +249,10 @@ fn ready(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
     if p.kind.is_none() {
         return Some(Step::Save);
     }
-    flush_before_observing(w, weak);
+    look(w, weak);
     match (p.op, w.lane.state) {
         // A create's rename never replaces: a build made while the name is taken would only retire again.
-        (Op::Create, LaneState::Reserved) if w.names.at(Place::Name).is_some() => {
+        (Op::Create, LaneState::Reserved) if read_name(w).is_some() => {
             return obstruct(w, Obstruction::ForeignAtName);
         }
         (Op::Create, LaneState::Reserved) => return Some(Step::LogBuild),
@@ -228,14 +264,13 @@ fn ready(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
             w.closed_reserved = true;
             return finished(w);
         }
-        (Op::Update, state) if state != LaneState::Active => return None,
+        (Op::Update, state) if state != LaneState::Active => return obstruct(w, Obstruction::NotActive),
         _ => {}
     }
     let live = w.lane.live.map(|(g, _)| g);
-    let at_name = found(w.names.at(Place::Name), None, live);
+    let at_name = found(read_name(w), None, live);
     if let Err(o) = publish::check_ready(&as_lane(&w.lane), at_name) {
-        w.lane.obstruction = Some(o);
-        return None;
+        return obstruct(w, o);
     }
     Some(Step::Save)
 }
@@ -288,8 +323,7 @@ fn make_build(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
         let process = w.process.as_mut().expect("running");
         process.build_attempts += 1;
         if process.build_attempts == BUILD_ATTEMPTS {
-            w.lane.obstruction = Some(Obstruction::SlotTaken);
-            return None;
+            return obstruct(w, Obstruction::SlotTaken);
         }
         return Some(Step::LogBuild);
     }
@@ -344,7 +378,7 @@ fn act(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
 fn finish(w: &mut World, p: &Process) -> Option<Step> {
     let pending = w.lane.pending.take().expect("pending");
     w.process.as_mut().expect("running").reacted.clear();
-    w.lane.obstruction = p.finish_with;
+    found_at_finish(w, p);
     if let Some((g, seen)) = pending.prior {
         w.lane.retired.insert(g, RetiredAt { seen, slot: pending.slot, carry: true });
     }
@@ -408,8 +442,18 @@ fn retire_next(w: &mut World, p: &Process) -> Option<Step> {
     if let Some((g, seen)) = pending.next {
         w.lane.retired.insert(g, RetiredAt { seen, slot: pending.slot, carry: true });
     }
-    w.lane.obstruction = p.finish_with;
+    found_at_finish(w, p);
     finished(w)
+}
+
+/// What a publish found as it finished: a finding when it was recovered, the operation's outcome otherwise.
+fn found_at_finish(w: &mut World, p: &Process) {
+    if p.recovering {
+        w.recovered = p.finish_with;
+    } else {
+        // Judged at the look that decided the finish.
+        w.lane.obstruction = p.finish_with;
+    }
 }
 
 /// The build left loom's area before the act: the publish is dropped, and the operation runs from the start; a save

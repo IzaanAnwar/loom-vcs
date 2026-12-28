@@ -7,10 +7,10 @@
 //! the guards, the move and the commits. The prune lock is held for the whole run, so lane operations on the copy go
 //! on during the long reads and removals.
 //!
-//! The prune model (`tests/lane_model/prune`) proves the protocol one system call at a time, and the paths of its
-//! replay mode run again through this engine over the memory backend. Paths that need a power cut, a swapped identity,
-//! a mount, a second name or a racy timestamp are not replayed, since the memory backend cannot make them: the model
-//! proves those, and the directory backend's tests meet them on a real file system.
+//! The prune model (`tests/lane_model/prune`) is its own copy of these steps. It checks the shared decisions one
+//! system call at a time, and the paths of its replay mode run again on this engine over the memory backend. Paths the
+//! memory backend cannot make (power cuts, swapped identities, mounts, second names, racy timestamps) are covered only
+//! by that model, until a backend for real directories brings tests of its own.
 
 use super::area::{self, Found};
 use super::transact::{self, Stored};
@@ -38,6 +38,8 @@ pub enum ArchiveOutcome {
     Archived,
     /// The archive is recorded but could not finish; nothing is pruned until it does.
     Pending(crate::lanes::decide::Obstruction),
+    /// The archive stopped before it was recorded, for the reason given; nothing is pruned.
+    NotArchived(crate::lanes::decide::Obstruction),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +76,8 @@ pub enum Disposition {
 pub enum Kept {
     /// A process was seen using it; `--held` frees it anyway.
     HeldBy,
+    /// Some processes could not be inspected, so one of them may be using it; `--held` frees it anyway.
+    HoldersUnknown,
     /// Something else was in its slot, and was put back.
     IdentityMismatch {
         found: Binding,
@@ -97,7 +101,7 @@ pub enum Kept {
 /// What a prune may override.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PruneOptions {
-    /// Frees generations a process was seen using.
+    /// Frees generations a process was seen using, or that a process loom could not inspect may be using.
     pub held: bool,
 }
 
@@ -332,6 +336,9 @@ impl<'a> Pruning<'a> {
             }
             Stage::RemoveRoot => self.remove_root(flight)?,
             Stage::Clear(disposition) => {
+                if let Disposition::Missing { .. } = disposition {
+                    self.backend.forget_build(&self.state.place, &flight.retired.generation)?;
+                }
                 let (copy, generation) = (self.state.copy, flight.retired.generation.id);
                 transact::save(self.history, |c| c.lanes.remove_retired(c.nodes, copy, generation))?;
                 Done::Finished(disposition)
@@ -350,8 +357,16 @@ impl<'a> Pruning<'a> {
         let next = prune::next(flight.retired.prune, location);
         if let Next::Move(_) | Next::Capture(_) = next {
             flight.report.holders = self.backend.holders(&flight.retired.generation)?;
-            if !flight.report.holders.seen.is_empty() && !self.state.options.held {
-                return Ok(Done::Finished(Disposition::Kept(Kept::HeldBy)));
+            // A view that missed some processes is never taken as "nobody holds it".
+            let holders = &flight.report.holders;
+            let kept = match (holders.seen.is_empty(), holders.complete) {
+                _ if self.state.options.held => None,
+                (false, _) => Some(Kept::HeldBy),
+                (true, false) => Some(Kept::HoldersUnknown),
+                (true, true) => None,
+            };
+            if let Some(kept) = kept {
+                return Ok(Done::Finished(Disposition::Kept(kept)));
             }
             flight.report.size_before = Some(self.backend.size(&flight.retired.generation)?);
         }

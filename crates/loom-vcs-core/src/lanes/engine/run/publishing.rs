@@ -2,7 +2,7 @@
 //! observation after the act decided.
 
 use super::{Run, Step, kind_of};
-use crate::lanes::backend::Capture;
+use crate::lanes::backend::{Capture, Epoch};
 use crate::lanes::decide::Obstruction;
 use crate::lanes::decide::prune::State as PruneState;
 use crate::lanes::decide::publish::{BUILD_ATTEMPTS, LOST_BEFORE_LOCK};
@@ -22,7 +22,7 @@ impl Run<'_> {
         let written = self.backend.written(&lane.place)?;
         let (captured, advanced) = match &lane.live {
             Some(live) => {
-                let (captured, advanced) = self.carry_live(&lane, live)?;
+                let (captured, advanced) = self.carry_live(&lane, live, &written)?;
                 (Some(captured), advanced)
             }
             None if saving => (None, true),
@@ -53,15 +53,16 @@ impl Run<'_> {
 
     /// Captures what the save reads of the live generation and carries it into the change, or into a backup when
     /// the change cannot take it. Returns the capture, and whether it became the base of the next one: not while
-    /// the change is divergent.
-    fn carry_live(&mut self, lane: &Lane, live: &Gen) -> Result<(TreeId, bool)> {
+    /// the change is divergent. A whole capture that did is acknowledged up to the epoch `written` listed, so the
+    /// backend need not list those writes again; a capture of some paths acknowledges nothing.
+    fn carry_live(&mut self, lane: &Lane, live: &Gen, written: &[(GenId, Epoch)]) -> Result<(TreeId, bool)> {
         // Only a save reads less than the whole generation: what its journal and its caller name.
         let reads = if self.state.kind.is_none() { self.state.reads.paths_in(live.id) } else { None };
         let trees = self.history.trees_mut();
-        let captured = match reads {
+        let captured = match &reads {
             None => self.backend.capture(trees, live, &live.seen, Capture::Whole)?,
             Some(paths) if paths.is_empty() => live.seen.clone(),
-            Some(paths) => self.backend.capture_paths(trees, live, &live.seen, &paths)?,
+            Some(paths) => self.backend.capture_paths(trees, live, &live.seen, paths)?,
         };
         let copy = self.state.copy;
         let (advanced, _, backups) = transact::save_keeping(self.history, Some(&lane.change), |c| {
@@ -74,6 +75,12 @@ impl Run<'_> {
             Ok(advanced)
         })?;
         self.state.report.backups.extend(backups);
+        if advanced
+            && reads.is_none()
+            && let Some((_, epoch)) = written.iter().find(|(id, _)| *id == live.id)
+        {
+            self.backend.captured(live, *epoch)?;
+        }
         Ok((captured, advanced))
     }
 
@@ -184,7 +191,7 @@ impl Run<'_> {
         })?;
         self.state.reacted.clear();
         self.state.report.published |= kind != PendingKind::Archive;
-        self.state.report.obstruction = self.state.finish_with.take();
+        self.finish_with_found();
         if kind == PendingKind::Update {
             return Ok(Some(Step::WindowCapture));
         }
@@ -221,7 +228,7 @@ impl Run<'_> {
             c.put(&lane)
         })?;
         self.state.reacted.clear();
-        self.state.report.obstruction = self.state.finish_with.take();
+        self.finish_with_found();
         self.done()
     }
 

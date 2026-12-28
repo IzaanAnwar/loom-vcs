@@ -25,6 +25,8 @@ struct Population {
     retired: usize,
     /// Entries another process put in the updated copy's area, recorded as foreign.
     foreign: usize,
+    /// Other copies made and written into, whose writes no operation has saved yet.
+    written: usize,
 }
 
 /// A slot number no build reaches in these tests.
@@ -44,6 +46,10 @@ fn cost_of_one_update(population: &Population) -> (Costs, u64) {
         let tree = store.history.trees_mut().edit(&base, &edit).unwrap();
         store.history.set_change(&other, ChangeTree::One(tree));
         store.lanes().reserve(&format!("copy-{n}"), &other).unwrap();
+    }
+    for n in 0..population.written {
+        let other = store.create(&format!("written-{n}"));
+        store.write(other, "src/003/3.rs", &format!("written {n}"));
     }
     let busy = store.create("busy");
     let place = store.lane(busy).place;
@@ -91,12 +97,14 @@ fn prune_written_generations(store: &mut MemoryStore, count: usize) {
 /// times the entries lengthens by log16(1000), about 2.5 levels; three times the small store's reads and writes leaves
 /// room for that and for nothing that grows with the store. An update captures only the retired generations written
 /// since the last one, and its sweep looks only at what changed in the area: the same entries with 3 or 300 retired
-/// generations, with 3 or 300 pruned after being written, and with 0 or 1,000 foreign ones. Counted on the memory
-/// history, the reference cost model; a real store's costs are measured by its benchmark.
+/// generations, with 3 or 300 pruned after being written, with 0 or 1,000 foreign ones, and beside 0 or 100 other
+/// copies written into. Counted on the memory history, the reference cost model; a real store's costs are measured
+/// by its benchmark.
 #[test]
 fn an_update_costs_the_same_in_a_store_a_thousand_times_larger() {
-    let (small, small_visits) = cost_of_one_update(&Population { files: 1_000, copies: 10, retired: 3, foreign: 0 });
-    let large_population = Population { files: 1_000_000, copies: 10_000, retired: 300, foreign: 1_000 };
+    let small_population = Population { files: 1_000, copies: 10, retired: 3, foreign: 0, written: 0 };
+    let (small, small_visits) = cost_of_one_update(&small_population);
+    let large_population = Population { files: 1_000_000, copies: 10_000, retired: 300, foreign: 1_000, written: 100 };
     let (large, large_visits) = cost_of_one_update(&large_population);
     println!("one update, 1k files and 10 copies: {small:?}; 1M files and 10k copies: {large:?}");
     println!("backend visits: {small_visits} then {large_visits}");

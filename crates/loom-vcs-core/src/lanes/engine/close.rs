@@ -6,7 +6,7 @@ use super::{Lanes, lane_at, transact};
 use crate::lanes::backend::CopyBackend;
 use crate::lanes::history::{Head, History};
 use crate::lanes::ids::CopyId;
-use crate::lanes::lane::LaneState;
+use crate::lanes::lane::{LaneState, PendingKind};
 use crate::lanes::name_key::NameKey;
 use crate::{Error, Result};
 
@@ -58,8 +58,8 @@ fn target_at(history: &dyn History, head: &Head, key: &NameKey, name: &str) -> R
     })
 }
 
-/// Archives the copy, then prunes it once the archive is durable. An archive that cannot finish is reported and
-/// nothing is pruned; running close again carries on from where it stopped.
+/// Archives the copy, then prunes it once the archive is durable. An archive that stops is reported, as recorded but
+/// pending or as never recorded, and nothing is pruned; running close again carries on from where it stopped.
 pub fn close(
     history: &mut dyn History,
     backend: &mut dyn CopyBackend,
@@ -67,11 +67,17 @@ pub fn close(
     options: PruneOptions,
 ) -> Result<PruneReport> {
     let report = Lanes::new(history, backend).archive(copy)?;
-    if lane_at(history, copy)?.state != LaneState::Archived {
+    let lane = lane_at(history, copy)?;
+    if lane.state != LaneState::Archived {
         let Some(obstruction) = report.obstruction else {
             return Err(Error::Refused(format!("the archive of copy {copy} ended with the copy not archived")));
         };
-        let archive = Some(ArchiveOutcome::Pending(obstruction));
+        let recorded = lane.pending.as_ref().is_some_and(|p| p.kind == PendingKind::Archive);
+        let archive = Some(if recorded {
+            ArchiveOutcome::Pending(obstruction)
+        } else {
+            ArchiveOutcome::NotArchived(obstruction)
+        });
         return Ok(PruneReport { copy, archive, found: report.found, generations: vec![] });
     }
     let mut pruned = prune(history, backend, copy, options)?;
