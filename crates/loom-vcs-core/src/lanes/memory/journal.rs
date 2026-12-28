@@ -40,3 +40,22 @@ impl Journal for MemoryJournal {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lanes::dirty::Touched;
+    use crate::lanes::ids::GenId;
+
+    /// As in the file journal: a path appended again after a save read it stays open after that save clears.
+    #[test]
+    fn a_path_appended_again_after_a_save_read_it_stays_open_after_that_save_clears() {
+        let mut journal = MemoryJournal(Rc::default());
+        let a = Dirty::Paths([Touched { generation: GenId(1), path: "a.txt".into() }].into());
+        journal.append(&a).unwrap();
+        let read = journal.open().unwrap();
+        journal.append(&a).unwrap();
+        journal.clear_through(read.through).unwrap();
+        assert_eq!(journal.open().unwrap().dirty, a);
+    }
+}

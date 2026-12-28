@@ -56,6 +56,34 @@ fn appends_racing_clears_lose_nothing() {
     assert_eq!(saved, names.into_iter().collect::<BTreeSet<_>>());
 }
 
+/// A path appended again after a save read it stays open after that save clears: the save captured the path before
+/// the second write, so only the second entry tells the next save to read it again.
+#[test]
+fn a_path_appended_again_after_a_save_read_it_stays_open_after_that_save_clears() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = FileJournal::make(dir.path()).unwrap();
+    journal.append(&paths(1, &["a.txt"])).unwrap();
+    let read = journal.open().unwrap();
+    journal.append(&paths(1, &["a.txt"])).unwrap();
+    journal.clear_through(read.through).unwrap();
+    assert_eq!(journal.open().unwrap().dirty, paths(1, &["a.txt"]));
+}
+
+/// A tear after a save read the journal reads as `Unknown` after that save clears: the entry it cut may name a path
+/// the save never read.
+#[test]
+fn a_tear_after_a_save_read_the_journal_reads_as_unknown_after_its_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = FileJournal::make(dir.path()).unwrap();
+    journal.append(&paths(1, &["a.txt"])).unwrap();
+    let read = journal.open().unwrap();
+    journal.append(&paths(1, &["b.txt"])).unwrap();
+    let file = OpenOptions::new().write(true).open(dir.path().join(JOURNAL)).unwrap();
+    file.set_len(file_len(dir.path()) - 3).unwrap();
+    journal.clear_through(read.through).unwrap();
+    assert_eq!(journal.open().unwrap().dirty, Dirty::Unknown);
+}
+
 /// Entry numbers keep growing across clears, so a clear never drops an entry appended after the read it clears for.
 #[test]
 fn entry_numbers_keep_growing_across_clears() {
