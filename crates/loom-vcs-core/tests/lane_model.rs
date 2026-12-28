@@ -165,10 +165,16 @@ fn each_publish_guard_removed_gives_a_counterexample() {
         (Weakening::NoAbandonFence, Scenario::Update, "retired in place"),
         (Weakening::NoTargetCheck, Scenario::Update, "settles"),
         (Weakening::NoTargetCheck, Scenario::Create, "settles"),
+        (Weakening::FindingsStop, Scenario::Update, "settles"),
     ];
     for (weakening, scenario, property) in cases {
         path_to(PublishModel { scenario, weakening, ..FULL }, property);
     }
+    // An outside act excuses only what the run saw of it: a name taken before the run's last look, which the check
+    // the weakening removes would have seen, never excuses a lane that settled with another entry at its name.
+    let taken_before_the_look =
+        PublishModel { weakening: Weakening::NoIdentityCheck, faults: 0, plants: 0, takes: 1, cuts: false, ..FULL };
+    path_to(taken_before_the_look, "settles");
 }
 
 /// The path to each example, from models whose faults are kills only, run again through the engine: the model and
