@@ -20,14 +20,17 @@ impl Run<'_> {
         let lane = self.lane()?;
         let saving = self.state.kind.is_none();
         let written = self.backend.written(&lane.place)?;
-        let captured = match &lane.live {
-            Some(live) => Some(self.carry_live(&lane, live)?),
-            None if saving => None,
+        let (captured, advanced) = match &lane.live {
+            Some(live) => {
+                let (captured, advanced) = self.carry_live(&lane, live)?;
+                (Some(captured), advanced)
+            }
+            None if saving => (None, true),
             None => return Err(Error::Refused("the copy has no live generation".into())),
         };
         let (_, backups) = retired::capture_written(self.history, self.backend, self.state.copy, &written)?;
         self.state.report.backups.extend(backups);
-        self.state.report.saved = true;
+        self.state.report.in_history = advanced;
         if saving {
             return Ok(None);
         }
@@ -49,8 +52,9 @@ impl Run<'_> {
     }
 
     /// Captures what the save reads of the live generation and carries it into the change, or into a backup when
-    /// the change cannot take it. Returns the capture.
-    fn carry_live(&mut self, lane: &Lane, live: &Gen) -> Result<TreeId> {
+    /// the change cannot take it. Returns the capture, and whether it became the base of the next one: not while
+    /// the change is divergent.
+    fn carry_live(&mut self, lane: &Lane, live: &Gen) -> Result<(TreeId, bool)> {
         let trees = self.history.trees_mut();
         let captured = match self.state.reads.paths_in(live.id) {
             None => self.backend.capture(trees, live, &live.seen, Capture::Whole)?,
@@ -58,16 +62,17 @@ impl Run<'_> {
             Some(paths) => self.backend.capture_paths(trees, live, &live.seen, &paths)?,
         };
         let copy = self.state.copy;
-        let (backups, _) = transact::save_following(self.history, Some(&lane.change), |c| {
-            if c.keep(&live.seen, &captured)?.advances_base() && captured != live.seen {
+        let ((backups, advanced), _) = transact::save_following(self.history, Some(&lane.change), |c| {
+            let advanced = c.keep(&live.seen, &captured)?.advances_base();
+            if advanced && captured != live.seen {
                 let mut lane = c.lane(copy)?;
                 lane.live = Some(Gen { seen: captured.clone(), ..live.clone() });
                 c.put(&lane)?;
             }
-            Ok(c.backups.clone())
+            Ok((c.backups.clone(), advanced))
         })?;
         self.state.report.backups.extend(backups);
-        Ok(captured)
+        Ok((captured, advanced))
     }
 
     /// Builds the target under a number never used before, in its own slot. A slot something else took costs one

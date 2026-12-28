@@ -630,7 +630,7 @@ fn a_sweep_that_fails_after_a_command_is_reported_and_the_command_stands() {
 }
 
 /// On the real store, a save waits for the store lock at most its budget and defers. The journal keeps what
-/// was written, so the next save carries it, and only that save's publish lets the journal go of it.
+/// was written, so the next save carries it, and only that save's publish lets the journal drop it.
 #[test]
 fn a_save_that_cannot_take_the_store_lock_in_its_budget_defers_and_its_paths_are_saved_later() {
     let (dir, mut history) = history();
@@ -653,7 +653,7 @@ fn a_save_that_cannot_take_the_store_lock_in_its_budget_defers_and_its_paths_are
     drop(held);
 
     let saved = Lanes::new(&mut history, &mut backend).save(copy, &Dirty::nothing(), Duration::from_secs(2)).unwrap();
-    assert!(matches!(&saved, Saved::Done(report) if report.saved), "{saved:?}");
+    assert!(matches!(&saved, Saved::Done(report) if report.in_history), "{saved:?}");
     assert_eq!(saved_a(&history).as_deref(), Some(b"edited\n".as_slice()));
     assert!(backend.journal(&place, None).unwrap().open().unwrap().dirty.is_nothing());
 }

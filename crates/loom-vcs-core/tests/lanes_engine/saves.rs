@@ -21,7 +21,7 @@ fn written<H: TestHistory>(store: &mut Store<H>, copy: CopyId, paths: &[&str]) -
 fn saved<H: TestHistory>(store: &mut Store<H>, copy: CopyId, dirty: &Dirty) -> Report {
     match store.lanes().save(copy, dirty, BUDGET).unwrap() {
         Saved::Done(report) => {
-            assert!(report.saved && report.obstruction.is_none(), "{report:?}");
+            assert!(report.in_history && report.obstruction.is_none(), "{report:?}");
             report
         }
         deferred => panic!("{deferred:?}"),

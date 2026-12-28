@@ -112,7 +112,7 @@ impl<'a> Run<'a> {
     }
 
     /// Has the save step read only what `dirty` says was written.
-    pub(super) fn reading(&mut self, dirty: Dirty) {
+    pub(super) fn read_only(&mut self, dirty: Dirty) {
         self.state.reads = dirty;
     }
 

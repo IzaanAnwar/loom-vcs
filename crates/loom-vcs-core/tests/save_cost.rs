@@ -208,7 +208,7 @@ fn lane_saves(env: &Env, change: &str, p: &Provenance) -> Vec<Duration> {
             let started = Instant::now();
             let saved = lanes.save(copy, &dirty, BUDGET).unwrap();
             let took = started.elapsed();
-            assert!(matches!(&saved, Saved::Done(report) if report.saved), "{saved:?}");
+            assert!(matches!(&saved, Saved::Done(report) if report.in_history), "{saved:?}");
             took
         })
         .collect()
