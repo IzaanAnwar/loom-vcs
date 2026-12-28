@@ -75,13 +75,14 @@ jobs:
   swap:
     name: Swap gate on this repository's tree (macos-latest)
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain
-      # The release build leaves a real target folder beside the tree, which every swap carries.
+      # The test builds fill target/ to a working developer's size, and every swap carries it.
+      - run: cargo test --locked --workspace --features loom-vcs-core/test-fault --no-run
       - run: cargo build --locked --release -p loom-vcs-core --example swap_bench
       - name: Updates of a copy of this tree with its target folder, and of the synthetic copy
         run: |
