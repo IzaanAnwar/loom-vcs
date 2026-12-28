@@ -1,4 +1,4 @@
-//! Test 25: the normaliser's cases.
+//! The normaliser's cases.
 
 use std::path::PathBuf;
 

@@ -1,5 +1,5 @@
 //! The publisher: the one path every write takes, under the store lock. It compares the store's head with the one the
-//! write was built on, checks I1 and I2 on the transaction before anything of it is written, writes the operation, and
+//! write was built on, checks the invariants on the transaction before anything of it is written, writes the operation, and
 //! hands it with the records to the commit point, which makes it current with one barrier.
 
 use std::ops::Deref;
@@ -36,7 +36,7 @@ impl Deref for Hold<'_> {
     }
 }
 
-/// An operation written after the I1 and I2 check passed on its transaction: the only kind `publish` takes, so a
+/// An operation written after the invariants check passed on its transaction: the only kind `publish` takes, so a
 /// write path that would publish an operation the check never saw does not compile.
 pub(in crate::engine) struct Checked(UnpublishedOperation);
 
@@ -102,7 +102,7 @@ impl Writer<'_> {
     }
 
     /// Writes a transaction's operation without publishing it: nothing sees it until `publish`. A transaction that
-    /// would break I1 or I2 is refused before anything of it is written.
+    /// would break an invariant is refused before anything of it is written.
     pub(in crate::engine) fn write_operation(&self, mut tx: Transaction, description: &str) -> Result<Checked> {
         // The check compares the transaction with the head, so one built on anything else is refused before it.
         if tx.base_repo().op_id() != self.head.op_id() {

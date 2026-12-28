@@ -1,8 +1,8 @@
 //! What no publish may break, checked on a transaction before anything of it is written:
 //!
-//! - **I1:** each change of ours has exactly one visible commit, and no version of it that a later one replaced is
+//! - **One version:** each change of ours has exactly one visible commit, and no version of it that a later one replaced is
 //!   visible again.
-//! - **I2:** no commit outside ours is rewritten.
+//! - **Theirs untouched:** no commit outside ours is rewritten.
 //!
 //! The walk covers every commit the transaction makes visible, whether or not the store held it before: a write that
 //! names a hidden commit by its id is caught as surely as one that writes a new commit. A commit is *ours* when this
@@ -66,7 +66,7 @@ pub(in crate::engine) struct Walked {
     pub hidden: usize,
 }
 
-/// Refuses `tx`, built on `base`, when publishing it would break I1 or I2: `Superseded` for an old version of a
+/// Refuses `tx`, built on `base`, when publishing it would break either: `Superseded` for an old version of a
 /// change of ours made visible again, `Immutable` for a commit outside ours rewritten or dropped, `Bug` for a change
 /// of ours left with two visible commits.
 pub(in crate::engine) fn check(base: &ReadonlyRepo, tx: &MutableRepo, store: &GitStore) -> Result<Walked> {
@@ -125,7 +125,7 @@ pub(in crate::engine) fn visible_commits(repo: &dyn Repo, change: &ChangeId) -> 
 }
 
 /// The one commit `repo`'s view shows of a change lane code follows, `None` once it is abandoned. Two is a bug: the
-/// publisher never lets a change of ours have them (I1).
+/// publisher never lets a change of ours have them.
 pub(in crate::engine) fn only_commit(repo: &dyn Repo, change: &ChangeId) -> Result<Option<CommitId>> {
     match visible_commits(repo, change)?.as_slice() {
         [] => Ok(None),

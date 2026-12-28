@@ -1,4 +1,4 @@
-//! Test 26 across a power cut: a path a hook appended to a save journal is never lost silently. After the cut it is
+//! Across a power cut, a path a hook appended to a save journal is never lost silently. After the cut it is
 //! still open, or the journal reads as `Unknown` and the next save walks the copy.
 //!
 //! The power model keeps only what an `order` or a `barrier` made durable, as macOS does with a plain `fsync`, which is

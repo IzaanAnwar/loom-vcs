@@ -346,7 +346,7 @@ fn predecessors(f: &Fixture, commit: &CommitId) -> Vec<CommitId> {
     head.operation().predecessors_for_commit(commit).unwrap().to_vec()
 }
 
-// Test 15: no change's own diff holds trunk or parent content, and a merged commit keeps both versions.
+// No change's own diff holds trunk or parent content, and a merged commit keeps both versions.
 
 /// Undoing a sync after trunk moved returns the change to the trunk commit it was on, and a save made since stays.
 #[test]
@@ -555,7 +555,7 @@ fn check_owned(f: &Fixture, owned: &[(ChangeId, String)], context: &str) {
     }
 }
 
-// Test 16: parent edges.
+// Parent edges.
 
 /// Both sides moved a change to different parents: it keeps the parents it has, and the note names both options.
 #[test]
@@ -592,7 +592,7 @@ fn a_merge_that_would_make_a_cycle_is_a_parent_conflict() {
     assert_eq!((f.own(&a), f.own(&b)), (paths(&["a.txt"]), paths(&["b.txt"])));
 }
 
-/// A parent abandoned since stands in by its own parents (D86), and so does one squashed into its own parent.
+/// A parent abandoned since stands in by its own parents, and so does one squashed into its own parent.
 #[test]
 fn a_parent_abandoned_or_squashed_away_since_resolves_through_its_parents() {
     let f = Fixture::new();
@@ -616,7 +616,7 @@ fn a_parent_abandoned_or_squashed_away_since_resolves_through_its_parents() {
     assert_eq!(f.own(&r), paths(&["r.txt"]));
 }
 
-/// A parent split since stands in by its top half (D87).
+/// A parent split since stands in by its top half.
 #[test]
 fn a_parent_split_since_resolves_to_its_top_half() {
     let f = Fixture::new();
@@ -634,7 +634,7 @@ fn a_parent_split_since_resolves_to_its_top_half() {
 }
 
 /// One side abandoned a change, the other edited it with a child above: the edit outlives the abandon, and the
-/// child's move off the abandoned change counts as no move, so it stays on the edited change (D93).
+/// child's move off the abandoned change counts as no move, so it stays on the edited change.
 #[test]
 fn an_abandon_against_an_edit_with_a_child_above_keeps_the_edit_and_the_child_on_it() {
     let f = Fixture::new();
@@ -653,7 +653,7 @@ fn an_abandon_against_an_edit_with_a_child_above_keeps_the_edit_and_the_child_on
     assert_eq!((f.own(&a), f.own(&b)), (paths(&["a.txt"]), paths(&["b.txt"])));
 }
 
-// Test 17: undoing `commit`, `new` and `split` (D90).
+// Undoing `commit`, `new` and `split`.
 
 /// A copy of `change` in `backend`.
 fn copy_of(f: &mut Fixture, backend: &mut MemoryBackend, name: &str, change: &ChangeId) -> CopyId {
@@ -747,7 +747,7 @@ fn undoing_a_split_folds_the_top_half_back() {
     assert_eq!(f.own(&a), paths(&["a1.txt", "a2.txt"]));
 }
 
-// Test 18: walking back, redo, abandoned targets and `--to` (D80, D81, D89).
+// Walking back, redo, abandoned targets and `--to`.
 
 /// Plain `undo` reverts the actor's newest operation, the next one the operation before it, past the first undo;
 /// undoing that second undo redoes what it undid.
@@ -807,7 +807,7 @@ fn going_back_to_an_operation_takes_the_actors_changes_only_and_shows_no_old_com
     assert_eq!(f.read(&q, "q.txt").as_deref(), Some("1\n"), "the owner's form takes every actor's changes");
 }
 
-// Test 19: landings and descriptions (D91, D92, D95).
+// Landings and descriptions.
 
 /// Undoing an edit that landed changes nothing and says so: only a revert takes back what trunk holds.
 #[test]
@@ -879,9 +879,9 @@ fn an_undo_whose_descriptions_conflict_keeps_both_and_nothing_publishes_it() {
     assert!(f.repo().conflicted_in_history(&head, &described).unwrap().is_some());
 }
 
-// Test 20: undo keeps later saves and leaves lane entries alone.
+// Undo keeps later saves and leaves lane entries alone.
 
-/// An undo keeps the saves made after the undone operation, and so does undoing a `--to` after saves (D70); neither
+/// An undo keeps the saves made after the undone operation, and so does undoing a `--to` after saves; neither
 /// changes a lane entry.
 #[test]
 fn undo_keeps_later_saves_and_changes_no_lane_entry() {

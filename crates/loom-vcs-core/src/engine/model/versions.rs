@@ -44,10 +44,10 @@ pub struct Landing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::engine) enum Mode {
     /// Base is what an operation made, theirs what it started from, ours the store now: the operation's inverse. A
-    /// change abandoned since stays abandoned (D81); one the operation abandoned comes back with its old content.
+    /// change abandoned since stays abandoned; one the operation abandoned comes back with its old content.
     Undo,
     /// Base and theirs are the store now and at an earlier operation: each change goes back to theirs, and one
-    /// abandoned since stays abandoned (D81, D89).
+    /// abandoned since stays abandoned.
     To,
     /// Ours and theirs grew from base apart. An edit outlives an abandon on the other side.
     Merge,
@@ -94,14 +94,14 @@ pub(in crate::engine) struct States<'a> {
     pub ours: &'a ReadonlyRepo,
     pub immutable: Immutable<'a>,
     pub landed: &'a dyn Landed,
-    /// The top half of each change split after base, by the change split: what a parent edge on it now means (D87).
+    /// The top half of each change split after base, by the change split: what a parent edge on it now means.
     pub splits: HashMap<ChangeId, ChangeId>,
     /// How each change the undone operation made goes back; empty for any other merge.
     pub made: HashMap<ChangeId, Made>,
 }
 
 /// One parent as the model compares it: a change of ours by its change id, or an immutable commit as itself. `seen`
-/// is the commit the side's edge names, where a change abandoned since is followed to its own parents (D86).
+/// is the commit the side's edge names, where a change abandoned since is followed to its own parents.
 #[derive(Clone, Debug)]
 struct Parent {
     change: Option<ChangeId>,
@@ -264,8 +264,8 @@ impl<'a> ChangeModel<'a> {
         }))
     }
 
-    /// A landed change stays landed (D62). Only what came after `sent` can still change, and it goes into the carry
-    /// (D91); a version trunk already holds is `landed`, and only a revert takes it back (D92).
+    /// A landed change stays landed. Only what came after `sent` can still change, and it goes into the carry;
+    /// a version trunk already holds is `landed`, and only a revert takes it back.
     fn merge_landed(
         &mut self,
         tx: &mut MutableRepo,
@@ -337,7 +337,7 @@ impl<'a> ChangeModel<'a> {
     }
 
     /// A change the undone operation made, or one made since the state `--to` goes back to: folded back where it came
-    /// from (D90), abandoned when nothing was saved into it since and nothing sits on it, or kept with
+    /// from, abandoned when nothing was saved into it since and nothing sits on it, or kept with
     /// `kept-has-saves`.
     fn made(&mut self, tx: &mut MutableRepo, change: &ChangeId, base: &Commit, ours: &Commit) -> Result<()> {
         match self.states.made.get(change).cloned() {
@@ -442,7 +442,7 @@ impl<'a> ChangeModel<'a> {
     }
 
     /// The parents the merged version sits on: the edges merged slot by slot, each resolved in the merged state. Both
-    /// sides moved, or a cycle, keep ours and note `parent-conflict` (D88).
+    /// sides moved, or a cycle, keep ours and note `parent-conflict`.
     fn merged_parents(
         &mut self,
         tx: &mut MutableRepo,
@@ -503,7 +503,7 @@ impl<'a> ChangeModel<'a> {
     }
 
     /// `edge` as `side` would have kept it but for an abandon, split or landing of a parent the other edges still
-    /// name: such a move counts as no move (D86, D87, D93).
+    /// name: such a move counts as no move.
     fn unmoved(&self, side: &ReadonlyRepo, edge: &[Parent], one: &[Parent], other: &[Parent]) -> Result<Vec<Parent>> {
         let mut out = edge.to_vec();
         for (slot, parent) in out.iter_mut().enumerate() {
@@ -565,7 +565,7 @@ impl<'a> ChangeModel<'a> {
 
     /// Where a parent stands in the merged state: an immutable commit stays itself; a landed change is its carry, else
     /// its landed commit; a split change is its top half; a live change is its commit; an abandoned change is where
-    /// its own parents stand (D86).
+    /// its own parents stand.
     fn resolve(&mut self, tx: &mut MutableRepo, parent: &Parent) -> Result<Resolved> {
         let Some(change) = &parent.change else { return Ok(Resolved::At(vec![parent.seen.clone()])) };
         if self.running.contains(change) {
@@ -619,7 +619,7 @@ impl Version {
     }
 }
 
-/// The edges merged slot by slot: a side equal to base takes the other; both moved apart is `None` (D88). A two-parent
+/// The edges merged slot by slot: a side equal to base takes the other; both moved apart is `None`. A two-parent
 /// edge is a set, merged per element when every side has the same number of parents.
 fn merge_edges(base: &[Parent], ours: &[Parent], theirs: &[Parent]) -> Option<Vec<Parent>> {
     if ours == base || ours == theirs {
@@ -640,7 +640,7 @@ fn merge_edges(base: &[Parent], ours: &[Parent], theirs: &[Parent]) -> Option<Ve
 }
 
 /// The merged tree on `onto`: each version's own patch moved onto it, then merged three-way. A side whose patch is
-/// base's (only restacked) adds nothing, so the other side's patch goes on whole (D94).
+/// base's (only restacked) adds nothing, so the other side's patch goes on whole.
 fn patch(onto: &MergedTree, base: Option<&Version>, ours: Option<&Version>, theirs: &Version) -> Result<MergedTree> {
     let Some(ours) = ours else { return rebased(theirs, onto) };
     let Some(base) = base else {
@@ -689,7 +689,7 @@ fn merge_trees(terms: Vec<(MergedTree, &str)>) -> Result<MergedTree> {
     block_on(MergedTree::merge(Merge::from_vec(terms))).ctx("merging trees")
 }
 
-/// The descriptions merged three-way, and whether they conflict: both texts are then kept between markers (D95).
+/// The descriptions merged three-way, and whether they conflict: both texts are then kept between markers.
 pub(in crate::engine) fn description(base: Option<&str>, ours: Option<&str>, theirs: &str) -> (String, bool) {
     let Some(ours) = ours else { return (theirs.to_string(), false) };
     if ours == theirs || base == Some(theirs) {

@@ -10,7 +10,7 @@ fn file_len(dir: &Path) -> u64 {
     std::fs::metadata(dir.join(JOURNAL)).map_or(0, |meta| meta.len())
 }
 
-/// Test 26: a save clears only what it read; an append between its read and its clear stays for the next save.
+/// A save clears only what it read; an append between its read and its clear stays for the next save.
 #[test]
 fn an_append_after_a_save_read_the_journal_stays_open_after_its_clear() {
     let dir = tempfile::tempdir().unwrap();
@@ -24,7 +24,7 @@ fn an_append_after_a_save_read_the_journal_stays_open_after_its_clear() {
     assert_eq!(save.open().unwrap().dirty, paths(1, &["b.txt"]));
 }
 
-/// Test 26: an appender that races clears, which rename a new file in, loses nothing: each appended path is read by
+/// An appender that races clears, which rename a new file in, loses nothing: each appended path is read by
 /// some save before its clear, or is still open at the end.
 #[test]
 fn appends_racing_clears_lose_nothing() {
@@ -85,7 +85,7 @@ fn paths_already_open_append_nothing() {
     assert_eq!(file_len(dir.path()), len, "an open Unknown covers every path");
 }
 
-/// Test 27: a torn tail reads as `Unknown`, since the entry it held may be lost; the next append cuts it and puts an
+/// A torn tail reads as `Unknown`, since the entry it held may be lost; the next append cuts it and puts an
 /// `Unknown` in its place, and the clear after a walk empties the journal.
 #[test]
 fn a_torn_tail_forces_unknown_and_is_cut() {
@@ -106,7 +106,7 @@ fn a_torn_tail_forces_unknown_and_is_cut() {
     assert_eq!(journal.open().unwrap().dirty, paths(1, &["d.txt"]));
 }
 
-/// Test 27: a journal written in another boot reads as `Unknown`, since a plain flush may not have reached the disk
+/// A journal written in another boot reads as `Unknown`, since a plain flush may not have reached the disk
 /// before the power went; the clear after the walk starts it again in this boot.
 #[test]
 fn a_journal_from_another_boot_forces_unknown() {

@@ -1,5 +1,5 @@
 //! What every write through the publisher keeps: no change of ours ever has two visible commits or shows an earlier
-//! version again (I1), and no commit outside ours is rewritten (I2). A write that would break either publishes
+//! version again, and no commit outside ours is rewritten. A write that would break either publishes
 //! nothing and says why.
 
 mod common;

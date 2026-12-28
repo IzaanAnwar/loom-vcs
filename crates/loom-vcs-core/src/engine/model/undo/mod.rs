@@ -1,6 +1,6 @@
 //! Undo, `undo --to` and the merge of two states, each a merge of changes by the change model: an operation is undone
 //! change by change, so what came after it stays. Lane entries, landings and every other record stay outside, except
-//! the one lane an undone `commit` or `new` moved, which goes back with its change (D90).
+//! the one lane an undone `commit` or `new` moved, which goes back with its change.
 //!
 //! Operations say what the model needs to know about them in their attributes: which operation an undo undid, which
 //! copy a `commit` or `new` moved from which change, and which change a split made from which.
@@ -34,7 +34,7 @@ const SPLIT: &str = "loom-vcs.split";
 /// Which operation an undo reverts.
 #[derive(Clone, Copy, Debug)]
 pub enum UndoTarget<'a> {
-    /// The actor's newest operation that is not a save and not undone, walking back past undos (D80).
+    /// The actor's newest operation that is not a save and not undone, walking back past undos.
     Last,
     /// Any operation, an undo among them: undoing an undo is a redo.
     Op(&'a str),
@@ -51,14 +51,14 @@ pub struct ModelReport {
     pub notes: Vec<ChangeNote>,
 }
 
-/// Records on `tx` that a copy moved from one change to another: undoing it folds the new change back (D90).
+/// Records on `tx` that a copy moved from one change to another: undoing it folds the new change back.
 pub(in crate::engine) fn record_follow(tx: &mut Transaction, copy: CopyId, before: &ChangeId, after: &ChangeId) {
     let value = format!("{} {} {}", copy.0, before.reverse_hex(), after.reverse_hex());
     tx.set_attribute(FOLLOWS.into(), value);
 }
 
 impl Repo {
-    /// Reverts one operation change by change, keeping every operation after it (D80).
+    /// Reverts one operation change by change, keeping every operation after it.
     pub fn undo(&self, target: UndoTarget<'_>, landed: &dyn Landed, provenance: &Provenance) -> Result<ModelReport> {
         let writer = self.write(provenance)?;
         let walked = match target {
@@ -89,7 +89,7 @@ impl Repo {
         tx.set_attribute(UNDOES.into(), undone.id().hex());
         let model = ChangeModel::new(states, Mode::Undo, changes).run(tx.repo_mut())?;
         // The copy the undone operation moved goes back with its change: when the change it moved to was folded into
-        // the one it left (D90), or the change it left came back. Recorded like any move, so the undo is undone too.
+        // the one it left, or the change it left came back. Recorded like any move, so the undo is undone too.
         let mut lane = None;
         if let Some((copy, before, after)) = follows(undone)
             && (model.folded.iter().any(|(from, _)| *from == after) || model.revived.contains(&before))
@@ -114,7 +114,7 @@ impl Repo {
     }
 
     /// Sets each of the actor's changes, or every change with `any_actor`, to its parent edge and own patch at
-    /// operation `op_hex`, never to a whole tree or an old commit (D89). Changes abandoned since stay abandoned (D81).
+    /// operation `op_hex`, never to a whole tree or an old commit. Changes abandoned since stay abandoned.
     pub fn undo_to(
         &self,
         op_hex: &str,
@@ -253,7 +253,7 @@ fn mutable(changes: HashMap<ChangeId, Vec<CommitId>>, states: &States<'_>) -> Re
 
 /// How each change `op` made goes back: a split's top half folds into the change split; a `commit` or `new` folds into
 /// the change its copy followed before, when `op` made it on that change and no other copy that is not archived
-/// follows that change now, and the copy has not moved on since (D90). A change made elsewhere, on trunk or on
+/// follows that change now, and the copy has not moved on since. A change made elsewhere, on trunk or on
 /// another actor's change, holds no part of the one the copy left.
 fn made_by(
     op: &Operation,

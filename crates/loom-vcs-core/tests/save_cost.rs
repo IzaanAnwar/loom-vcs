@@ -1,7 +1,7 @@
 //! What a save costs on the real store. Flushes are counted by where they go and asserted; times are printed (run
 //! with `--nocapture`), since they depend on the machine and its load.
 //!
-//! Test 40 times the lane save against the working-copy snapshot it replaces, both measured in the same run on the
+//! Times the lane save against the working-copy snapshot it replaces, both measured in the same run on the
 //! same store, over the three axes: files in the tree, history and refs (a deep trunk, branches into it, push
 //! records), and as a process of its own, as a hook runs it. In this process the lane save is `Lanes::save` on the
 //! real history with the reference copy backend, whose hinted capture reads only the named file, as the disk
@@ -243,7 +243,6 @@ fn a_save_issues_one_barrier_and_a_sweep_step_holds_the_store_lock_briefly() {
     assert!(report.ran && report.steps > 1);
 }
 
-/// Test 40.
 #[test]
 fn a_lane_save_is_timed_against_the_snapshot_over_files_history_and_refs_and_as_a_process() {
     for shape in &SHAPES {

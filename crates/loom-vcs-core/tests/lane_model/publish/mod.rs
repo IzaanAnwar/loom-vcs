@@ -3,9 +3,8 @@
 //! power cut puts at stake only loom's own unflushed changes.
 //!
 //! Properties:
-//! - `honest`: a live generation at the name holds what its lane says it holds, unless the writer changed it (I2).
-//! - `foreign kept`: nothing loom did not make is ever removed, or recorded as a build of loom's that a prune would free
-//!   (I7).
+//! - `honest`: a live generation at the name holds what its lane says it holds, unless the writer changed it.
+//! - `foreign kept`: nothing loom did not make is ever removed, or recorded as a build of loom's that a prune would free.
 //! - `no leak`: once the process is done, every generation in loom's area is in a slot the lane names, so it will be
 //!   freed.
 //! - `retired in place`: once the process is done, every retired generation is in the slot its entry records.
@@ -17,7 +16,7 @@
 //!   both windows of a chained update, and a build replaced in its slot before the act.
 //! - `settles`: once the process is done, the copy is live at its name with the change's tree, or archived, or
 //!   obstructed only by what the outside world did; every foreign entry is where its maker put it; and every byte
-//!   written into a generation is captured or in a generation the lane names, where a later capture finds it (L1, I7).
+//!   written into a generation is captured or in a generation the lane names, where a later capture finds it.
 
 mod real_lane;
 mod replay;

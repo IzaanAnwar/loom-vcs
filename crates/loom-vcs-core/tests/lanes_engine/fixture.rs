@@ -297,7 +297,7 @@ macro_rules! on_both_histories {
 }
 
 /// Runs each named generic test on the memory history alone: what it tests, a change with several visible commits,
-/// a store never lets happen to a change of ours (I1).
+/// a store never lets happen to a change of ours.
 #[macro_export]
 macro_rules! on_memory_history {
     ($($name:ident),* $(,)?) => {

@@ -170,7 +170,7 @@ impl History for JjHistory {
         let id = match visible_commits(repo.as_ref(), &change)?.as_slice() {
             [] => return Ok(ChangeTree::Gone),
             [id] => id.clone(),
-            // Legal only for a change another store rewrote (I1 counts ours): no version is picked.
+            // Legal only for a change another store rewrote (the one-version rule covers ours): no version is picked.
             more => {
                 for id in more {
                     if !immutable.contains(id)? {

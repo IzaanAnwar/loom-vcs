@@ -602,7 +602,7 @@ fn a_sweep_that_fails_after_a_command_is_reported_and_the_command_stands() {
     assert_eq!(saved.as_deref(), Some(b"edited\n".as_slice()));
 }
 
-/// Test 23 on the real store: a save waits for the store lock at most its budget and defers. The journal keeps what
+/// On the real store, a save waits for the store lock at most its budget and defers. The journal keeps what
 /// was written, so the next save carries it, and only that save's publish lets the journal go of it.
 #[test]
 fn a_save_that_cannot_take_the_store_lock_in_its_budget_defers_and_its_paths_are_saved_later() {

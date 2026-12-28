@@ -4,7 +4,7 @@
 //! swap). A save that loses three compares takes the publisher lock and holds it across its rebuild, so no other
 //! publish can move the head under it.
 //!
-//! Property `bounded retries`: no save loses more than three compares in a row (L1 for transactions).
+//! Property `bounded retries`: no save loses more than three compares in a row.
 
 use loom_vcs_core::lanes::decide::publish::LOST_BEFORE_LOCK;
 use stateright::{Model, Property};
