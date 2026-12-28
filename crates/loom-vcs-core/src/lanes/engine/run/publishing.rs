@@ -16,20 +16,20 @@ use crate::{Error, Result};
 impl Run<'_> {
     /// Carries the copy's edits, and what was written into its retired generations, into its change, then decides
     /// whether there is anything to publish. Nothing to publish ends this publish, not the operation: after a
-    /// recovered one, the operation itself still runs. The look at the processes runs beside the save and the build; a
-    /// run that builds nothing waits for it here, and saves again when it saw what the save could not act on: a retired
-    /// generation held, or files a process can write without moving their stamps.
+    /// recovered one, the operation itself still runs. A run that builds nothing saves again when the look found files
+    /// in the live generation that a process can write without moving their stamps, which the live capture beside the
+    /// look could not know to read.
     pub(super) fn save(&mut self) -> Result<Option<Step>> {
         let place = self.lane()?.place;
         self.backend.look(&place)?;
         let (captured, target) = loop {
-            let captured = self.carry()?;
+            let (captured, unseen_writes) = self.carry()?;
             let target = match self.state.kind {
                 PendingKind::Archive => None,
                 _ => Some(wanted_tree(self.history.change_tree(&self.history.head()?, &self.lane()?.change)?)),
             };
             let builds = matches!(&target, Some(Ok(tree)) if *tree != captured);
-            if builds || !self.backend.looked(&place)? {
+            if builds || !unseen_writes {
                 break (captured, target);
             }
         };
@@ -48,12 +48,14 @@ impl Run<'_> {
         }
     }
 
-    /// Captures the live generation and the retired ones written since their last capture into their changes. Returns
-    /// the live generation's capture.
-    fn carry(&mut self) -> Result<TreeId> {
+    /// Captures the live generation beside the look, then, once the look has ended, the retired ones written since
+    /// their last capture, into their changes. Returns the live generation's capture, and whether the look found files
+    /// in it that its capture could not know were written.
+    fn carry(&mut self) -> Result<(TreeId, bool)> {
         let lane = self.lane()?;
         let live = lane.live.clone().ok_or_else(|| Error::Refused("the copy has no live generation".into()))?;
-        let written = self.backend.written(&lane.place)?;
+        // Listed before the live capture, so a write during it leaves a later epoch than the one acknowledged.
+        let live_written = self.backend.written(&lane.place)?;
         let captured = self.backend.capture(self.history.trees_mut(), &live, &live.seen, Capture::Whole)?;
         let copy = self.state.copy;
         let (carried, _, backups) = transact::save_keeping(self.history, Some(&lane.change), |c| {
@@ -67,12 +69,15 @@ impl Run<'_> {
         })?;
         self.state.report.backups.extend(backups);
         // The live generation's writes are in the change now, so the backend need not list them again.
-        if carried && let Some((_, epoch)) = written.iter().find(|(id, _)| *id == live.id) {
+        if carried && let Some((_, epoch)) = live_written.iter().find(|(id, _)| *id == live.id) {
             self.backend.captured(&live, *epoch)?;
         }
+        // Listed again once the look has ended, so what it saw steers the retired generations' captures.
+        let unseen_writes = self.backend.looked(&lane.place)?;
+        let written = self.backend.written(&lane.place)?;
         let (_, backups) = retired::capture_written(self.history, self.backend, copy, &written)?;
         self.state.report.backups.extend(backups);
-        Ok(captured)
+        Ok((captured, unseen_writes))
     }
 
     /// Builds the target under a number never used before, in its own slot. A slot something else took costs one

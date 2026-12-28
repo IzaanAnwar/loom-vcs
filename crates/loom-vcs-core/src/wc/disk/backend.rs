@@ -277,14 +277,17 @@ fn retired_in(copy: &super::Copy) -> Result<Vec<(GenId, Identity, PathBuf)>> {
 
 impl Look {
     /// Waits for a running look and acts on what it saw: each retired generation it saw held is watched again, and the
-    /// files it found writable wait for their generation's next capture. Returns whether it saw either.
+    /// files it found writable wait for their generation's next capture. Returns whether it found any in the live
+    /// generation.
     pub(super) fn end(&mut self) -> Result<bool> {
         let Some(Running { scan, copy, under }) = self.running.take() else { return Ok(false) };
         let scan = scan.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         let watches = copy.area.watches();
+        let mut live_writable = false;
         for looked in &under {
             let writable = scan.writable(&looked.path);
             if !writable.is_empty() {
+                live_writable |= looked.retired.is_none();
                 self.writable.insert(looked.identity, writable);
             }
             let Some(generation) = looked.retired else { continue };
@@ -295,7 +298,7 @@ impl Look {
             watches.set(generation, watches.of(generation).map_err(io)?.unwrap_or(0) + 1).map_err(io)?;
             self.held.insert(generation);
         }
-        Ok(!self.writable.is_empty() || !self.held.is_empty())
+        Ok(live_writable)
     }
 }
 

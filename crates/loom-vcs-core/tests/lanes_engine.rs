@@ -362,8 +362,8 @@ fn a_write_through_a_live_mapping_reaches_the_change_while_the_record_holds() {
     assert_eq!(store.change_file("a.txt").as_deref(), Some("mmmm"));
 }
 
-/// The look at the processes runs beside an update's save and build, so a retired generation only it sees held is
-/// watched once it ends: the capture after the exchange reads it, and what the holder wrote is carried and published.
+/// The look at the processes ends before an update lists its retired generations, so one only that look sees held is
+/// read in the same save, and what the holder wrote is carried and published by that update.
 #[cfg(unix)]
 #[test]
 fn a_generation_the_update_s_look_sees_held_is_read_before_the_update_ends() {
@@ -385,7 +385,7 @@ fn a_generation_the_update_s_look_sees_held_is_read_before_the_update_ends() {
     store.move_change(&[("a.txt", "4")]);
     let report = store.lanes().update(copy).unwrap();
     assert_eq!(store.change_file("late.txt").as_deref(), Some("late"), "{report:?}");
-    assert_eq!(store.read(copy, "late.txt").as_deref(), Some("late"), "published by the chained update");
+    assert_eq!(store.read(copy, "late.txt").as_deref(), Some("late"), "published");
     assert_eq!(store.read(copy, "a.txt").as_deref(), Some("4"));
 }
 
@@ -444,6 +444,35 @@ fn a_save_reads_a_retired_generation_only_while_a_process_holds_it_and_once_afte
     assert_eq!(listed(&mut store), 1, "read once more after its last holder left");
     store.lanes().update(copy).unwrap();
     assert_eq!(listed(&mut store), 0);
+}
+
+/// Loom's own descriptors are never a holder, such as a capture's under a retired generation while the look runs: a
+/// retired generation's watch ends at the first update after its last other holder left, and an update with nothing
+/// new saves once and reads nothing, though loom itself has a live file open for writing.
+#[cfg(all(unix, feature = "test-fault"))]
+#[test]
+fn loom_s_own_descriptors_never_keep_a_generation_watched_or_a_file_read() {
+    use loom_vcs_core::lanes::backend::CopyBackend as _;
+    use loom_vcs_core::wc::disk::DiskBackend;
+    let mut store = Store::<on_disk::Directory>::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let place = store.lane(copy).place;
+    let old = store.lane(copy).live.unwrap().binding;
+    store.move_change(&[("a.txt", "2")]);
+    store.lanes().update(copy).unwrap();
+    store.outside.hold(&old, HeldBy::CurrentDirectory).unwrap();
+    store.move_change(&[("a.txt", "3")]);
+    store.lanes().update(copy).unwrap();
+    assert_eq!(store.backend.written(&place).unwrap().len(), 1, "watched while another process holds it");
+    store.outside.release(&old).unwrap();
+    let slot = store.retired(copy).into_iter().find(|r| r.generation.binding == old).unwrap().slot;
+    let _reading = std::fs::File::open(DiskBackend::slot_path(&place, slot).unwrap().join("a.txt")).unwrap();
+    let live = DiskBackend::path_of(&place).unwrap().join("a.txt");
+    let _writing = std::fs::OpenOptions::new().append(true).open(live).unwrap();
+
+    store.lanes().update(copy).unwrap();
+    assert_eq!(store.backend.written(&place).unwrap(), vec![], "its watch ended at the first update after");
+    assert_eq!(saved_reads(&mut store, copy), 0, "one save, and the record holds");
 }
 
 /// A process that writes into a retired generation and lets go before the next save is not seen by that save: the

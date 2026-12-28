@@ -1,5 +1,6 @@
 //! The processes seen holding a generation. Seeing one keeps the generation and is reported; seeing none proves
-//! nothing, since another user's processes and descriptors in flight cannot be listed.
+//! nothing, since another user's processes and descriptors in flight cannot be listed. Loom's own process is never a
+//! holder: what it has open under a generation, it opened to read or prune that generation.
 //!
 //! The same scan names the files a process can write without moving their stamps: through a shared writable mapping,
 //! or a descriptor opened for writing, which may have asked the kernel not to update the times. A save reads those
@@ -39,11 +40,12 @@ pub struct Scan {
 }
 
 impl Scan {
-    /// Looks at every process of this user once, keeping what lies under any of `roots`.
+    /// Looks at every other process of this user once, keeping what lies under any of `roots`.
     pub fn of(roots: &[PathBuf]) -> Scan {
         let roots: Vec<PathBuf> =
             roots.iter().map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.clone())).collect();
-        let (sightings, complete) = platform::scan(&roots);
+        let (mut sightings, complete) = platform::scan(&roots);
+        sightings.retain(|s| s.pid != std::process::id());
         Scan { roots, sightings, complete }
     }
 
@@ -109,14 +111,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_scan_names_the_files_this_process_can_write_through_a_mapping_or_a_descriptor() {
+    /// Four files under a fresh root: `shared`, `read`, `written` and `opened`.
+    fn generation() -> (tempfile::TempDir, PathBuf) {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().join("generation");
         std::fs::create_dir(&root).unwrap();
         for name in ["shared", "read", "written", "opened"] {
             std::fs::write(root.join(name), b"abcd").unwrap();
         }
+        (scratch, root)
+    }
+
+    #[test]
+    fn a_scan_never_counts_loom_s_own_mappings_and_descriptors() {
+        let (_scratch, root) = generation();
         let open = |name: &str, write: bool| {
             std::fs::OpenOptions::new().read(true).write(write).open(root.join(name)).unwrap()
         };
@@ -126,12 +134,31 @@ mod tests {
         let _opened = open("opened", false);
 
         let scan = Scan::of(std::slice::from_ref(&root));
+        assert_eq!(scan.writable(&root), HashSet::new());
+        assert_eq!(scan.holders(&root).seen, vec![]);
+    }
+
+    #[test]
+    fn a_scan_names_what_another_process_can_write_through_a_descriptor() {
+        let (_scratch, root) = generation();
+        let mut holder = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"exec 3>>"$1/written" 4<"$1/opened"; echo held; read line"#, "sh"])
+            .arg(&root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(holder.stdout.as_mut().unwrap()), &mut said).unwrap();
+        assert_eq!(said, "held\n");
+
+        let scan = Scan::of(std::slice::from_ref(&root));
         let writable = scan.writable(&root);
-        assert_eq!(writable, HashSet::from(["shared".to_string(), "written".to_string()]), "{writable:?}");
         let holders = scan.holders(&root).seen;
-        for how in [HeldBy::Mapping, HeldBy::Descriptor] {
-            assert!(holders.iter().any(|h| h.how == how && h.pid == std::process::id()), "{how:?}: {holders:?}");
-        }
+        drop(holder.stdin.take());
+        holder.wait().unwrap();
+        assert_eq!(writable, HashSet::from(["written".to_string()]), "{writable:?}");
+        assert!(holders.iter().any(|h| h.how == HeldBy::Descriptor && h.pid == holder.id()), "{holders:?}");
         assert_eq!(Scan::of(&[]).writable(&root), HashSet::new(), "a root the scan did not look under");
     }
 }
