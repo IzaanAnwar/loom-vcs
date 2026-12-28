@@ -50,10 +50,9 @@ fn check(model: PublishModel) -> impl Checker<PublishModel> {
     measured(&format!("{model:?}"), || model.checker().threads(2).spawn_bfs().join())
 }
 
-/// A path to `property`'s discovery in `model`: the search stops at the first, so a property a removed guard breaks
-/// early costs that much, not the whole state space.
 /// The path the checker finds first to `property`. One thread, so the path is the same on every run: a replay expects
-/// the engine to part from it at a named step.
+/// the engine to part from it at a named step. The search stops at the first find, so a property a removed guard breaks
+/// early costs that much, not the whole state space.
 fn path_to(model: PublishModel, property: &'static str) -> Path<World, Action> {
     let found = measured(&format!("{model:?} until {property:?}"), || {
         let until = HasDiscoveries::AnyOf(BTreeSet::from([property]));

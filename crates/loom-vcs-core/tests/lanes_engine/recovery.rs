@@ -141,8 +141,6 @@ fn a_name_taken_during_the_publish_is_swapped_back_and_the_built_generation_reti
     store.assert_no_leak(copy);
 }
 
-/// A name taken during a create's rename: the build retires, and the copy reports the name. Each retry while the name
-/// stays taken looks at the name before it builds, so it builds nothing.
 /// A create whose name another process takes just before its rename: the build retires, and the copy stays reserved.
 fn create_with_its_name_taken(store: &mut Store) -> CopyId {
     let change = store.change.clone();
@@ -162,6 +160,8 @@ fn create_with_its_name_taken(store: &mut Store) -> CopyId {
     copy
 }
 
+/// A name taken during a create's rename: the build retires, and the copy reports the name. Each retry while the name
+/// stays taken looks at the name before it builds, so it builds nothing.
 #[test]
 fn a_create_retried_while_its_name_is_taken_builds_nothing() {
     let mut store = Store::with(&[("a.txt", "1")]);
