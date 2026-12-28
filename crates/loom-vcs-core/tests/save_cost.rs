@@ -5,8 +5,8 @@
 //! same store, over the three axes: files in the tree, history and refs (a deep trunk, branches into it, push
 //! records), and as a process of its own, as a hook runs it. In this process the lane save is `Lanes::save` on the
 //! real history with the reference copy backend, whose hinted capture reads only the named file, as the disk
-//! backend's will. As a process it is the carry a hook makes: open the store, read the change, write the tree,
-//! publish.
+//! backend's will, and whose journal is a file, as the disk backend's is. As a process it is what a hook does:
+//! append to the journal and read it, open the store, read the change, write the tree, publish, clear the journal.
 
 #![cfg(feature = "test-fault")]
 
@@ -23,6 +23,7 @@ use loom_vcs_core::lanes::dirty::{Dirty, Touched};
 use loom_vcs_core::lanes::engine::{Lanes, Saved};
 use loom_vcs_core::lanes::history::{Edit, History as _, Published};
 use loom_vcs_core::lanes::ids::ChangeId;
+use loom_vcs_core::lanes::journal::FileJournal;
 use loom_vcs_core::lanes::memory::MemoryBackend;
 use loom_vcs_fixtures::git;
 
@@ -31,14 +32,27 @@ const BUDGET: Duration = Duration::from_secs(2);
 /// No working copy: the child acts on the store alone.
 const NO_COPY: (&str, &str) = ("-", "-");
 
+/// The directory of the hook's journal, beside the store, named to the child as the copy's path.
+fn journal_dir(store: &Path) -> std::path::PathBuf {
+    let dir = store.with_extension("journal");
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir).unwrap();
+        FileJournal::make(&dir).unwrap();
+    }
+    dir
+}
+
 fn percentiles(mut times: Vec<Duration>) -> String {
     times.sort();
     let at = |p: f64| times[((times.len() - 1) as f64 * p).round() as usize].as_secs_f64() * 1000.0;
     format!("p50 {:.1} ms, p99 {:.1} ms over {}", at(0.5), at(0.99), times.len())
 }
 
-/// Where a flush went, by the part of the store it belongs to.
+/// Where a flush went, by the part of the store it belongs to, or the hook's journal.
 fn source(store: &Path, path: &Path) -> String {
+    if path.starts_with(store.with_extension("journal")) {
+        return "journal".into();
+    }
     let rel = path.strip_prefix(store).unwrap_or(path);
     let parts: Vec<&str> = rel.iter().map(|part| part.to_str().unwrap_or("?")).collect();
     match parts.as_slice() {
@@ -54,12 +68,12 @@ fn source(store: &Path, path: &Path) -> String {
 }
 
 /// The flushes one child made, as (kind, source) to count.
-fn flushes(store: &Path, action: &[&str]) -> BTreeMap<(String, String), usize> {
-    let journal = store.with_extension("spike-journal");
-    let _ = std::fs::remove_file(&journal);
-    child(store, NO_COPY, action, Some(&journal));
+fn flushes(store: &Path, copy: (&str, &str), action: &[&str]) -> BTreeMap<(String, String), usize> {
+    let log = store.with_extension("flush-log");
+    let _ = std::fs::remove_file(&log);
+    child(store, copy, action, Some(&log));
     let mut counted = BTreeMap::new();
-    for line in std::fs::read_to_string(&journal).unwrap_or_default().lines() {
+    for line in std::fs::read_to_string(&log).unwrap_or_default().lines() {
         let mut fields = line.split('\t');
         let (kind, path) = (fields.next().unwrap(), Path::new(fields.next().unwrap()));
         *counted.entry((kind.to_string(), source(store, path))).or_default() += 1;
@@ -67,11 +81,11 @@ fn flushes(store: &Path, action: &[&str]) -> BTreeMap<(String, String), usize> {
     counted
 }
 
-fn child(store: &Path, (copy, copy_path): (&str, &str), action: &[&str], journal: Option<&Path>) -> Duration {
+fn child(store: &Path, (copy, copy_path): (&str, &str), action: &[&str], log: Option<&Path>) -> Duration {
     let mut command = Command::new(env!("CARGO_BIN_EXE_loom-vcs-crash-child"));
     command.args(["git", &store.display().to_string(), copy, copy_path]).args(action);
-    if let Some(journal) = journal {
-        command.env("LOOM_VCS_FLUSH_LOG", journal);
+    if let Some(log) = log {
+        command.env("LOOM_VCS_FLUSH_LOG", log);
     }
     let started = Instant::now();
     let out = command.output().unwrap();
@@ -82,6 +96,15 @@ fn child(store: &Path, (copy, copy_path): (&str, &str), action: &[&str], journal
 
 fn barriers(counted: &BTreeMap<(String, String), usize>) -> usize {
     counted.iter().filter(|((kind, _), _)| kind == "barrier").map(|(_, n)| n).sum()
+}
+
+/// The journal's flushes: none where the system names its boot, as macOS and Linux do; Windows names none, so there
+/// each journal write is flushed.
+fn assert_journal_flushes(counted: &BTreeMap<(String, String), usize>) {
+    let journal: usize = counted.iter().filter(|((_, source), _)| source == "journal").map(|(_, n)| n).sum();
+    if cfg!(any(target_vendor = "apple", target_os = "linux")) {
+        assert_eq!(journal, 0, "the journal flushes nothing where the boot is named: {counted:#?}");
+    }
 }
 
 fn records_write(history: &mut JjHistory) {
@@ -172,6 +195,7 @@ fn build(env: &Env, shape: &Shape, p: &Provenance) -> (String, String) {
 fn lane_saves(env: &Env, change: &str, p: &Provenance) -> Vec<Duration> {
     let mut history = JjHistory::new(env.reopen(), p.clone());
     let mut backend = MemoryBackend::over(history.trees_mut()).unwrap();
+    backend.journals_in(&env.dir.path().join("lane-journals"));
     let outside = backend.outside();
     let mut lanes = Lanes::new(&mut history, &mut backend);
     let (copy, _) = lanes.create("bench", &change_id(change)).unwrap();
@@ -210,11 +234,13 @@ fn a_save_issues_one_barrier_and_a_sweep_step_holds_the_store_lock_briefly() {
     let root = env.store.root().to_path_buf();
     let (_, change) = build(&env, &SHAPES[0], &prov("spike"));
 
-    let content = flushes(&root, &["carry", &change, "saved.txt", "saved\n"]);
-    let records = flushes(&root, &["records", "1"]);
+    let journal = journal_dir(&root).display().to_string();
+    let content = flushes(&root, ("-", &journal), &["hook-save", &change, "saved.txt", "saved\n"]);
+    let records = flushes(&root, NO_COPY, &["records", "1"]);
     println!("flushes of one hook's save: {content:#?}");
     println!("flushes of one records-only write: {records:#?}");
     assert_eq!(barriers(&content), 1, "one barrier per content save");
+    assert_journal_flushes(&content);
     assert_eq!(barriers(&records), 1, "one barrier per records-only write");
     let elsewhere: Vec<_> = records.keys().filter(|(_, source)| source != "head" && source != "records").collect();
     assert!(elsewhere.is_empty(), "a records-only write flushes nothing of git's or jj's: {elsewhere:?}");
@@ -253,14 +279,16 @@ fn a_lane_save_is_timed_against_the_snapshot_over_files_history_and_refs_and_as_
         let (trunk, change) = build(&env, shape, &p);
         println!("{}: built in {:.1} s", shape.name, building.elapsed().as_secs_f64());
 
-        let content = flushes(&root, &["carry", &change, "saved.txt", "counted\n"]);
+        let journal = journal_dir(&root).display().to_string();
+        let content = flushes(&root, ("-", &journal), &["hook-save", &change, "saved.txt", "counted\n"]);
         assert_eq!(barriers(&content), 1, "{}: one barrier per save: {content:#?}", shape.name);
+        assert_journal_flushes(&content);
 
         let lane = lane_saves(&env, &change, &p);
         let snapshot = snapshots(&env, &trunk, &p);
         let copy = env.wc_path("wc").display().to_string();
         let hook: Vec<Duration> = (0..SAVES)
-            .map(|i| child(&root, NO_COPY, &["carry", &change, "saved.txt", &format!("hook {i}\n")], None))
+            .map(|i| child(&root, ("-", &journal), &["hook-save", &change, "saved.txt", &format!("hook {i}\n")], None))
             .collect();
         let snapshot_hook: Vec<Duration> = (0..SAVES)
             .map(|i| child(&root, ("wc", &copy), &["write-snapshot", "saved.txt", &format!("hook {i}\n")], None))

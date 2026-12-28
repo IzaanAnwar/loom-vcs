@@ -218,11 +218,17 @@ impl Repo {
         Self::open(root, opts)
     }
 
-    /// Opens an existing store. A copy of a store's directory replaces the original: both are the same writer to a
-    /// remote, so either may drop what the other pushed.
+    /// Opens an existing store, waiting a couple of seconds while `gc` holds it alone. A copy of a store's directory
+    /// replaces the original: both are the same writer to a remote, so either may drop what the other pushed.
     pub fn open(root: &Path, opts: &StoreOptions) -> Result<Self> {
+        Self::open_within(root, opts, OPEN_WAIT)
+    }
+
+    /// `open`, waiting at most `wait` while `gc` holds the store alone, then refusing as busy. A hook that saves
+    /// passes its save's budget.
+    pub fn open_within(root: &Path, opts: &StoreOptions, wait: std::time::Duration) -> Result<Self> {
         store_git::check_layout(root)?;
-        Self::open_held(root, opts, OpenHold::shared(root, OPEN_WAIT)?)
+        Self::open_held(root, opts, OpenHold::shared(root, wait)?)
     }
 
     /// Opens a store nobody else has open, and keeps it so: refused as busy, naming who has it open, when anyone does.

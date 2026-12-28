@@ -30,12 +30,12 @@ fn saved<H: TestHistory>(store: &mut Store<H>, copy: CopyId, dirty: &Dirty) -> R
 
 fn journal<H: TestHistory>(store: &mut Store<H>, copy: CopyId) -> Dirty {
     let place = store.lane(copy).place;
-    store.backend.journal(&place).unwrap().open().unwrap().dirty
+    store.backend.journal(&place, None).unwrap().open().unwrap().dirty
 }
 
 fn append<H: TestHistory>(store: &mut Store<H>, copy: CopyId, dirty: &Dirty) {
     let place = store.lane(copy).place;
-    store.backend.journal(&place).unwrap().append(dirty).unwrap();
+    store.backend.journal(&place, None).unwrap().append(dirty).unwrap();
 }
 
 /// A hinted save reads its paths and the paths the journal holds open, and nothing else. A file written and

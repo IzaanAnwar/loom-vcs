@@ -29,8 +29,8 @@ pub trait CopyBackend {
     /// the copy's private area if it is not there yet, with its save journal (`FileJournal::make`). Past `until`,
     /// returns `Error::Busy`; with no `until`, waits as long as it takes.
     fn lock_copy(&mut self, place: &Binding, until: Option<Instant>) -> Result<Box<dyn CopyLock>>;
-    /// The copy's save journal, in its private area.
-    fn journal(&mut self, place: &Binding) -> Result<Box<dyn Journal>>;
+    /// The copy's save journal, in its private area. Its lock is waited for until `until` at most (`FileJournal::until`).
+    fn journal(&mut self, place: &Binding, until: Option<Instant>) -> Result<Box<dyn Journal>>;
 
     /// Appends `generation` to the area's build log and flushes it, makes the generation's slot, builds `target` in it
     /// (carrying `from`'s untracked and ignored files), and flushes the build. The generation is never published here.

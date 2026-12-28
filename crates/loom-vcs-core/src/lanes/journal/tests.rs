@@ -20,7 +20,7 @@ fn an_append_after_a_save_read_the_journal_stays_open_after_its_clear() {
     let read = save.open().unwrap();
     assert_eq!(read.dirty, paths(1, &["a.txt"]));
     hook.append(&paths(1, &["b.txt"])).unwrap();
-    save.clear_through(read.through).unwrap();
+    save.clear_through(&read.through).unwrap();
     assert_eq!(save.open().unwrap().dirty, paths(1, &["b.txt"]));
 }
 
@@ -46,7 +46,7 @@ fn appends_racing_clears_lose_nothing() {
         let read = save.open().unwrap();
         let Dirty::Paths(read_paths) = read.dirty else { panic!("a journal no one tore read as Unknown") };
         saved.extend(read_paths.into_iter().map(|touched| touched.path));
-        save.clear_through(read.through).unwrap();
+        save.clear_through(&read.through).unwrap();
     };
     while !appender.is_finished() {
         take(&mut save);
@@ -65,7 +65,7 @@ fn a_path_appended_again_after_a_save_read_it_stays_open_after_that_save_clears(
     journal.append(&paths(1, &["a.txt"])).unwrap();
     let read = journal.open().unwrap();
     journal.append(&paths(1, &["a.txt"])).unwrap();
-    journal.clear_through(read.through).unwrap();
+    journal.clear_through(&read.through).unwrap();
     assert_eq!(journal.open().unwrap().dirty, paths(1, &["a.txt"]));
 }
 
@@ -80,7 +80,7 @@ fn a_tear_after_a_save_read_the_journal_reads_as_unknown_after_its_clear() {
     journal.append(&paths(1, &["b.txt"])).unwrap();
     let file = OpenOptions::new().write(true).open(dir.path().join(JOURNAL)).unwrap();
     file.set_len(file_len(dir.path()) - 3).unwrap();
-    journal.clear_through(read.through).unwrap();
+    journal.clear_through(&read.through).unwrap();
     assert_eq!(journal.open().unwrap().dirty, Dirty::Unknown);
 }
 
@@ -91,10 +91,12 @@ fn entry_numbers_keep_growing_across_clears() {
     let mut journal = FileJournal::make(dir.path()).unwrap();
     journal.append(&paths(1, &["a.txt"])).unwrap();
     let first = journal.open().unwrap().through;
-    journal.clear_through(first).unwrap();
+    journal.clear_through(&first).unwrap();
     assert!(journal.open().unwrap().dirty.is_nothing());
     journal.append(&paths(1, &["b.txt"])).unwrap();
-    assert!(journal.open().unwrap().through > first);
+    let second = journal.open().unwrap().through;
+    assert_eq!(second.journal, first.journal);
+    assert!(second.below > first.below);
 }
 
 /// An empty set appends nothing; a path already open, and any path under an open `Unknown`, is appended again.
@@ -129,7 +131,7 @@ fn a_torn_tail_forces_unknown_and_is_cut() {
     journal.append(&paths(1, &["c.txt"])).unwrap();
     let read = journal.open().unwrap();
     assert_eq!(read.dirty, Dirty::Unknown, "the lost entry is still walked for");
-    journal.clear_through(read.through).unwrap();
+    journal.clear_through(&read.through).unwrap();
     assert!(journal.open().unwrap().dirty.is_nothing());
     journal.append(&paths(1, &["d.txt"])).unwrap();
     assert_eq!(journal.open().unwrap().dirty, paths(1, &["d.txt"]));
@@ -140,12 +142,12 @@ fn a_torn_tail_forces_unknown_and_is_cut() {
 #[test]
 fn a_journal_from_another_boot_forces_unknown() {
     let dir = tempfile::tempdir().unwrap();
-    durable::write_atomic(&dir.path().join(JOURNAL), &header(0, b"before")).unwrap();
+    std::fs::write(dir.path().join(JOURNAL), header(7, 0, b"before")).unwrap();
     FileJournal::in_boot(dir.path(), b"before").append(&paths(1, &["a.txt"])).unwrap();
     let mut journal = FileJournal::in_boot(dir.path(), b"after");
     let read = journal.open().unwrap();
     assert_eq!(read.dirty, Dirty::Unknown);
-    journal.clear_through(read.through).unwrap();
+    journal.clear_through(&read.through).unwrap();
     assert!(journal.open().unwrap().dirty.is_nothing());
     journal.append(&paths(1, &["b.txt"])).unwrap();
     assert_eq!(journal.open().unwrap().dirty, paths(1, &["b.txt"]));
@@ -159,14 +161,14 @@ fn a_journal_that_is_gone_or_empty_forces_unknown() {
     let mut journal = FileJournal::at(dir.path());
     assert_eq!(journal.open().unwrap().dirty, Dirty::Unknown);
     let read = journal.open().unwrap();
-    journal.clear_through(read.through).unwrap();
+    journal.clear_through(&read.through).unwrap();
     let read = journal.open().unwrap();
     assert_eq!(
         read.dirty,
         Dirty::Unknown,
         "a clear cannot tell a header lost before the save read from one lost after"
     );
-    journal.clear_through(read.through).unwrap();
+    journal.clear_through(&read.through).unwrap();
     assert!(journal.open().unwrap().dirty.is_nothing());
     std::fs::write(dir.path().join(JOURNAL), "").unwrap();
     assert_eq!(journal.open().unwrap().dirty, Dirty::Unknown);
@@ -192,7 +194,7 @@ fn a_damaged_header_forces_unknown() {
 fn entries_read_back() {
     let dir = tempfile::tempdir().unwrap();
     let mut journal = FileJournal::make(dir.path()).unwrap();
-    assert_eq!(journal.open().unwrap(), Open { dirty: Dirty::nothing(), through: 0 });
+    assert!(journal.open().unwrap().dirty.is_nothing());
     journal.append(&paths(3, &["dir/ü.txt", "a b"])).unwrap();
     journal.append(&paths(4, &["a b"])).unwrap();
     let mut both = paths(3, &["dir/ü.txt", "a b"]).with(&paths(4, &["a b"]));
@@ -200,4 +202,63 @@ fn entries_read_back() {
     journal.append(&Dirty::Unknown).unwrap();
     both = Dirty::Unknown;
     assert_eq!(journal.open().unwrap().dirty, both);
+}
+
+/// A clear drops nothing of a journal made again since its save read the old one: the new journal has its own id, so
+/// numbers that start again cannot be mistaken for the entries the save read.
+#[test]
+fn a_clear_drops_nothing_of_a_journal_made_again_since_its_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = FileJournal::make(dir.path()).unwrap();
+    journal.append(&paths(1, &["a.txt"])).unwrap();
+    let read = journal.open().unwrap();
+    std::fs::remove_file(dir.path().join(JOURNAL)).unwrap();
+    journal.append(&paths(1, &["b.txt"])).unwrap();
+    journal.clear_through(&read.through).unwrap();
+    assert_eq!(journal.open().unwrap().dirty, Dirty::Unknown, "the Unknown the lost header left is still open");
+}
+
+/// A boot name longer than a header holds is cut to fit where the journal is made and where it is read, so the
+/// journal still reads as written in this boot.
+#[test]
+fn a_boot_name_longer_than_a_header_holds_still_reads_as_this_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let boot = [b'b'; 300];
+    FileJournal::in_boot(dir.path(), &boot).replace(1, 0, &[]).unwrap();
+    FileJournal::in_boot(dir.path(), &boot).append(&paths(1, &["a.txt"])).unwrap();
+    assert_eq!(FileJournal::in_boot(dir.path(), &boot).open().unwrap().dirty, paths(1, &["a.txt"]));
+}
+
+/// An append that cannot have the lock by its deadline leaves a mark and is busy. The mark reads as `Unknown` until a
+/// save that read it clears; a mark left after that read stays.
+#[test]
+fn an_append_past_its_deadline_leaves_a_mark_that_reads_as_unknown_until_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = FileJournal::make(dir.path()).unwrap();
+    let busy = |dir: &Path| {
+        let lock = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK)).unwrap();
+        lock.lock().unwrap();
+        let soon = Some(std::time::Instant::now() + std::time::Duration::from_millis(50));
+        let appended = FileJournal::at(dir).until(soon).append(&paths(1, &["a.txt"]));
+        assert!(matches!(appended, Err(Error::Busy(_))), "{appended:?}");
+    };
+    busy(dir.path());
+    let read = journal.open().unwrap();
+    assert_eq!(read.dirty, Dirty::Unknown);
+    busy(dir.path());
+    journal.clear_through(&read.through).unwrap();
+    let read = journal.open().unwrap();
+    assert_eq!(read.dirty, Dirty::Unknown, "the mark left after the read stays");
+    journal.clear_through(&read.through).unwrap();
+    assert!(journal.open().unwrap().dirty.is_nothing());
+}
+
+/// Where the system names the boot, a power cut can only leave a journal that reads as `Unknown`, so nothing is
+/// flushed. Where it names none, every write is made durable: on macOS only a barrier does that.
+#[test]
+fn the_journal_flushes_only_where_the_boot_is_not_named() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(FileJournal::in_boot(dir.path(), b"a boot").flush(), Flush::Nothing);
+    let unnamed = if cfg!(target_vendor = "apple") { Flush::Barrier } else { Flush::Sync };
+    assert_eq!(FileJournal::in_boot(dir.path(), b"").flush(), unnamed);
 }

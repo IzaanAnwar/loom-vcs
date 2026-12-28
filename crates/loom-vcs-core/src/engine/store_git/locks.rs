@@ -20,8 +20,8 @@ const OPEN_FILE: &str = "open";
 const OPEN_DIR: &str = "open.d";
 const STORE_LOCK: &str = "lock";
 
-/// How long opening the store waits while `gc` holds it alone. A hook's save has a second or two; a person told the
-/// store is busy runs the command again once `gc` ends.
+/// How long a person's command waits to open the store while `gc` holds it alone; told the store is busy, they run it
+/// again once `gc` ends. A hook's save waits its own budget instead (`Repo::open_within`).
 pub(crate) const OPEN_WAIT: Duration = Duration::from_secs(2);
 
 fn lock_file(path: &Path) -> Result<File> {
@@ -46,7 +46,7 @@ fn wait_lock(file: &File, exclusive: bool, path: &Path) -> Result<()> {
 
 /// Takes the lock on `file` by `until`, or returns `busy()`: tries again with a pause that doubles up to 100 ms. With
 /// no `until`, waits as long as it takes.
-fn lock_until(
+pub(crate) fn lock_until(
     file: &File,
     exclusive: bool,
     path: &Path,

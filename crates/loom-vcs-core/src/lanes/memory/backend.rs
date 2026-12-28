@@ -41,15 +41,15 @@ impl CopyBackend for State {
         }
     }
 
-    fn journal(&mut self, place: &Binding) -> Result<Box<dyn Journal>> {
+    fn journal(&mut self, place: &Binding, until: Option<Instant>) -> Result<Box<dyn Journal>> {
         let number = number_of(place)?;
         if let Some(files) = &self.journal_files {
             let dir = files.join(number.to_string());
-            if dir.exists() {
-                return Ok(Box::new(FileJournal::at(&dir)));
+            if !dir.exists() {
+                std::fs::create_dir_all(&dir).map_err(Error::io(dir.display()))?;
+                FileJournal::make(&dir)?;
             }
-            std::fs::create_dir_all(&dir).map_err(Error::io(dir.display()))?;
-            return Ok(Box::new(FileJournal::make(&dir)?));
+            return Ok(Box::new(FileJournal::at(&dir).until(until)));
         }
         let entries = self.journals.entry(number).or_default().clone();
         Ok(Box::new(MemoryJournal(entries)))

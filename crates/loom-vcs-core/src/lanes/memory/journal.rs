@@ -5,12 +5,12 @@ use std::rc::Rc;
 
 use crate::Result;
 use crate::lanes::dirty::Dirty;
-use crate::lanes::journal::{Journal, Open};
+use crate::lanes::journal::{Journal, OpenEntries, Through};
 
-/// The open entries, numbered as the file journal numbers them.
+/// The open entries, numbered as the file journal numbers them, and the number the next one takes.
 #[derive(Default)]
 pub(super) struct Entries {
-    last: u64,
+    next: u64,
     open: Vec<(u64, Dirty)>,
 }
 
@@ -23,20 +23,20 @@ impl Journal for MemoryJournal {
             return Ok(());
         }
         let mut entries = self.0.borrow_mut();
-        entries.last += 1;
-        let number = entries.last;
+        let number = entries.next;
+        entries.next += 1;
         entries.open.push((number, dirty.clone()));
         Ok(())
     }
 
-    fn open(&mut self) -> Result<Open> {
+    fn open(&mut self) -> Result<OpenEntries> {
         let entries = self.0.borrow();
         let dirty = entries.open.iter().fold(Dirty::nothing(), |all, (_, dirty)| all.with(dirty));
-        Ok(Open { dirty, through: entries.open.last().map_or(0, |(number, _)| *number) })
+        Ok(OpenEntries { dirty, through: Through { journal: Some(0), below: entries.next, marks: vec![] } })
     }
 
-    fn clear_through(&mut self, through: u64) -> Result<()> {
-        self.0.borrow_mut().open.retain(|(number, _)| *number > through);
+    fn clear_through(&mut self, through: &Through) -> Result<()> {
+        self.0.borrow_mut().open.retain(|(number, _)| *number >= through.below);
         Ok(())
     }
 }
@@ -55,7 +55,7 @@ mod tests {
         journal.append(&a).unwrap();
         let read = journal.open().unwrap();
         journal.append(&a).unwrap();
-        journal.clear_through(read.through).unwrap();
+        journal.clear_through(&read.through).unwrap();
         assert_eq!(journal.open().unwrap().dirty, a);
     }
 }

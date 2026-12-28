@@ -163,8 +163,11 @@ impl<'a> Lanes<'a> {
     /// Saves what was written in the copy since its last save: the paths `dirty` names, with every path its journal
     /// holds, or the whole live generation when either says `Unknown`. `dirty` goes into the journal first, so a save
     /// that defers or dies leaves it for the next one; the journal lets go of what this save read only once that is
-    /// in the history. Waits at most `budget` for the copy and the store, then defers. Never sweeps: a hook's reply
-    /// must not wait on it.
+    /// in the history. Never sweeps: a hook's reply must not wait on it.
+    ///
+    /// Each wait is bounded by `budget`: for the journal's lock, the copy's lock and the store lock. Past it the save
+    /// defers, and nothing is lost. Opening the store before the save is the caller's wait: a hook opens it with
+    /// `Repo::open_within` and the same budget.
     pub fn save(&mut self, copy: CopyId, dirty: &Dirty, budget: Duration) -> Result<Saved> {
         let until = Instant::now() + budget;
         self.history.bound_waits(Some(until));
@@ -177,7 +180,7 @@ impl<'a> Lanes<'a> {
     }
 
     fn save_by(&mut self, copy: CopyId, dirty: &Dirty, until: Instant) -> Result<Report> {
-        let mut journal = self.backend.journal(&lane_at(self.history, copy)?.place)?;
+        let mut journal = self.backend.journal(&lane_at(self.history, copy)?.place, Some(until))?;
         journal.append(dirty)?;
         let mut run = Run::start(self.history, self.backend, copy, Op::Save, Some(until))?;
         // Read under the copy's lock: what any save before this one left open is here. `dirty` is read too, so a save
@@ -186,7 +189,11 @@ impl<'a> Lanes<'a> {
         run.reading(open.dirty.with(dirty));
         let report = run.finish()?;
         if report.saved {
-            journal.clear_through(open.through)?;
+            match journal.clear_through(&open.through) {
+                // What stays open is read again by the next save, which finds it saved.
+                Err(Error::Busy(_)) => {}
+                cleared => cleared?,
+            }
         }
         Ok(report)
     }
