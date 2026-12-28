@@ -122,8 +122,15 @@ fn finished(w: &mut World) -> Option<Step> {
     if !process.recovering || obstructed {
         return None;
     }
-    *process =
-        Process { kind: kind_of(process.op), building: 0, build_attempts: 0, recovering: false, ..process.clone() };
+    *process = Process {
+        kind: kind_of(process.op),
+        building: 0,
+        build_attempts: 0,
+        recovering: false,
+        chained: false,
+        finish_with: None,
+        ..process.clone()
+    };
     Some(Step::Cleanup)
 }
 

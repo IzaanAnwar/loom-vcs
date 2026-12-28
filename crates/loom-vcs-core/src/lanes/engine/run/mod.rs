@@ -199,7 +199,7 @@ impl<'a> Run<'a> {
     }
 
     /// The end of a publish. After a recovered one, the op itself starts over from the cleanup, with nothing of the
-    /// recovered publish's build or slot.
+    /// recovered publish's build, slot or chained update.
     fn done(&mut self) -> Option<Step> {
         if !self.state.recovering || self.state.report.obstruction.is_some() {
             return None;
@@ -209,6 +209,7 @@ impl<'a> Run<'a> {
         self.state.target = None;
         self.state.building = None;
         self.state.archive_slot = None;
+        self.state.report.chain = Chain::None;
         Some(Step::Cleanup)
     }
 
