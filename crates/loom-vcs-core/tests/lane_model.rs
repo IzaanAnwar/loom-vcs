@@ -396,18 +396,32 @@ crate::on_both_histories!(
     the_engine_parts_from_a_prune_counterexample_where_the_guard_acts,
 );
 
-/// Writes, appends whole, torn and past the lock, a loss, a power cut, two saves that may overlap and a killed save,
-/// in every order.
+/// Writes, appends whole, torn and past the lock, a lost journal, a lost marks directory, a power cut back to any
+/// earlier journal, two saves that may overlap and a killed save, in every order.
 const JOURNAL: JournalModel = JournalModel {
     weakening: JournalWeakening::None,
-    left: Left { writes: 3, tears: 1, marks: 1, losses: 1, cuts: 1, kills: 1, saves: 2 },
+    left: Left { writes: 3, tears: 1, marks: 1, losses: 1, marks_dir_losses: 1, cuts: 1, kills: 1, saves: 2 },
 };
-const JOURNAL_EXAMPLES: [&str; 5] = [
+const JOURNAL_EXAMPLES: [&str; 7] = [
     "an append between a save's read and its clear",
     "a tear after a save's read",
     "a loss during a save",
     "a mark after a save's read",
     "a save reads while another is left to clear",
+    "a power cut brings back an older journal",
+    "a mark lost with its directory",
+];
+const JOURNAL_WEAKENINGS: [JournalWeakening; 10] = [
+    JournalWeakening::DedupAtAppend,
+    JournalWeakening::ClearDropsTear,
+    JournalWeakening::NoJournalId,
+    JournalWeakening::NoBootCheck,
+    JournalWeakening::MarksIgnored,
+    JournalWeakening::ClearDropsEveryMark,
+    JournalWeakening::NoUnknownFirst,
+    JournalWeakening::MarksDirLossIgnored,
+    JournalWeakening::AnyClearMakesMarksDir,
+    JournalWeakening::RemakeOnMissing,
 ];
 
 /// The path the checker finds first to `property` in the journal model, on one thread so it is the same every run.
@@ -431,8 +445,7 @@ fn nothing_a_hook_put_in_the_journal_is_lost_to_a_save_that_read_before_it() {
 /// Each guard of the file journal is needed: without it a save that read before a hook's append loses that edit.
 #[test]
 fn each_journal_guard_is_needed() {
-    for weakening in [JournalWeakening::DedupAtAppend, JournalWeakening::ClearDropsTear, JournalWeakening::NoJournalId]
-    {
+    for weakening in JOURNAL_WEAKENINGS {
         journal_path_to(JournalModel { weakening, ..JOURNAL }, "nothing hooked is lost");
     }
 }
@@ -443,11 +456,11 @@ fn each_journal_guard_is_needed() {
 fn the_journal_model_reads_as_the_file_journal_does() {
     for example in JOURNAL_EXAMPLES {
         let path = journal_path_to(JOURNAL, example);
-        journal::replay(&path).unwrap_or_else(|parted| panic!("{example:?}: {parted}\n{path:#?}"));
+        journal::replay(&path, JournalWeakening::None)
+            .unwrap_or_else(|parted| panic!("{example:?}: {parted}\n{path:#?}"));
     }
-    for weakening in [JournalWeakening::DedupAtAppend, JournalWeakening::ClearDropsTear, JournalWeakening::NoJournalId]
-    {
+    for weakening in JOURNAL_WEAKENINGS {
         let path = journal_path_to(JournalModel { weakening, ..JOURNAL }, "nothing hooked is lost");
-        assert!(journal::replay(&path).is_err(), "the file journal followed {weakening:?}:\n{path:#?}");
+        assert!(journal::replay(&path, weakening).is_err(), "the file journal followed {weakening:?}:\n{path:#?}");
     }
 }

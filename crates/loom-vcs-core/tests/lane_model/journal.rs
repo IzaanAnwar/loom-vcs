@@ -4,7 +4,8 @@
 //! crash part way, or, when the lock stays busy past the hook's budget, a mark. A save reads the journal under its
 //! lock, captures the files it names (every file when it reads `Unknown`), publishes, and clears what it read. Two
 //! saves run at once as the copy's lock lets them: one reads only once the other has published and is left to
-//! clear. Any save may be killed between its steps; the journal file may be lost, and a power cut starts a new boot.
+//! clear. Any save may be killed between its steps; the journal file or the marks directory may be lost, and a power
+//! cut starts a new boot with the journal as it was at any earlier whole state, or with none.
 //!
 //! Property `nothing hooked is lost`: whenever no save is running, a save that ran now, reading only the journal,
 //! would leave every file in the history at least at the version its hook appended. Each weakening removes one
@@ -35,6 +36,20 @@ pub enum Weakening {
     ClearDropsTear,
     /// A clear drops entries by number alone, whatever journal the save read.
     NoJournalId,
+    /// A journal from another boot is trusted, as if a power cut could only leave what was written last.
+    NoBootCheck,
+    /// A read ignores the marks left by appends past the lock.
+    MarksIgnored,
+    /// A clear drops every mark, not only those its save read.
+    ClearDropsEveryMark,
+    /// An append to a journal that is torn, gone or from another boot writes its entry with no `Unknown` first.
+    NoUnknownFirst,
+    /// A read takes a missing marks directory for one with no marks.
+    MarksDirLossIgnored,
+    /// Every clear makes the marks directory again, not only that of a save that read it gone and walked.
+    AnyClearMakesMarksDir,
+    /// A journal found missing is made again, empty, before it is appended to or read.
+    RemakeOnMissing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -91,6 +106,7 @@ pub struct Through {
     id: Option<u8>,
     below: u8,
     marks: Vec<u8>,
+    marks_lost: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -118,6 +134,7 @@ pub struct Left {
     pub tears: u8,
     pub marks: u8,
     pub losses: u8,
+    pub marks_dir_losses: u8,
     pub cuts: u8,
     pub kills: u8,
     pub saves: u8,
@@ -130,7 +147,10 @@ pub struct World {
     history: [u8; FILES],
     hooked: [u8; FILES],
     file: JournalFile,
+    /// Each whole state the journal file has had, in order, while a power cut may still bring one back.
+    past: Vec<JournalFile>,
     marks: Vec<u8>,
+    marks_dir: bool,
     boot: u8,
     /// Journals made so far: the next one takes this id.
     made: u8,
@@ -150,7 +170,9 @@ pub enum Action {
     TornAppend,
     MarkAppend,
     Loss,
-    PowerCut,
+    MarksDirLost,
+    /// A power cut that leaves the journal as it was at that earlier whole state, or with none.
+    PowerCut(Option<usize>),
     Kill(usize),
     StartSave,
     SaveStep(usize),
@@ -163,23 +185,25 @@ pub struct JournalModel {
 }
 
 impl World {
-    fn parse(&self) -> Parsed {
+    fn parse(&self, weak: Weakening) -> Parsed {
         match self.file.header {
             None => Parsed { id: None, next: 0, entries: vec![], this_boot: false, torn: true },
             Some(header) => Parsed {
                 id: Some(header.id),
                 next: self.file.entries.iter().map(|(number, _)| number + 1).fold(header.next, u8::max),
                 entries: self.file.entries.clone(),
-                this_boot: header.boot == self.boot,
+                this_boot: header.boot == self.boot || weak == Weakening::NoBootCheck,
                 torn: self.file.torn,
             },
         }
     }
 
     /// What a save reading the journal now would read.
-    pub fn read(&self) -> Reads {
-        let parsed = self.parse();
-        if !self.marks.is_empty() || !parsed.trusted() {
+    pub fn read(&self, weak: Weakening) -> Reads {
+        let parsed = self.parse(weak);
+        let marks = !self.marks.is_empty() && weak != Weakening::MarksIgnored;
+        let marks_lost = !self.marks_dir && weak != Weakening::MarksDirLossIgnored;
+        if marks || marks_lost || !parsed.trusted() {
             return Reads { unknown: true, ..Reads::default() };
         }
         let mut reads = Reads::default();
@@ -201,13 +225,24 @@ impl World {
         self.file = JournalFile { header: Some(Header { id, boot: self.boot, next }), entries, torn: false };
     }
 
+    /// The weakening that makes a journal found missing again, empty and trusted.
+    fn remake_if_missing(&mut self, weak: Weakening) {
+        if weak == Weakening::RemakeOnMissing && self.file.header.is_none() {
+            let id = self.fresh_id();
+            self.write_whole(id, 0, vec![]);
+        }
+    }
+
     fn append(&mut self, file: usize, weak: Weakening) {
-        let parsed = self.parse();
+        self.remake_if_missing(weak);
+        let parsed = self.parse(weak);
         let number = parsed.next;
         if !parsed.trusted() {
             let id = parsed.id.unwrap_or_else(|| self.fresh_id());
             let mut entries = parsed.entries;
-            entries.push((number, Entry::Unknown));
+            if weak != Weakening::NoUnknownFirst {
+                entries.push((number, Entry::Unknown));
+            }
             entries.push((number + 1, Entry::File(file)));
             self.write_whole(id, number + 2, entries);
             return;
@@ -221,11 +256,17 @@ impl World {
     }
 
     fn clear(&mut self, through: &Through, weak: Weakening) {
-        let parsed = self.parse();
+        if through.marks_lost || weak == Weakening::AnyClearMakesMarksDir {
+            self.marks_dir = true;
+        }
+        let parsed = self.parse(weak);
         let read_this = weak == Weakening::NoJournalId || (parsed.id.is_some() && parsed.id == through.id);
         let count = parsed.entries.len();
         let mut kept: Vec<(u8, Entry)> =
             parsed.entries.into_iter().filter(|(number, _)| !read_this || *number >= through.below).collect();
+        if weak == Weakening::ClearDropsEveryMark {
+            self.marks.clear();
+        }
         self.marks.retain(|mark| !through.marks.contains(mark));
         if kept.len() == count && parsed.this_boot && !parsed.torn {
             return;
@@ -240,8 +281,8 @@ impl World {
     }
 
     /// The history after a save that runs now, alone, reading only the journal.
-    fn saved_now(&self) -> [u8; FILES] {
-        let reads = self.read();
+    fn saved_now(&self, weak: Weakening) -> [u8; FILES] {
+        let reads = self.read(weak);
         let mut history = self.history;
         for (file, version) in history.iter_mut().enumerate() {
             if reads.covers(file) {
@@ -256,6 +297,16 @@ impl World {
         self.hooked[file] = self.disk[file];
         Some(file)
     }
+
+    /// Keeps the file's state for a power cut to bring back: each whole state once, in the order first seen, and
+    /// none once no cut is left.
+    fn remember(&mut self) {
+        if self.left.cuts == 0 {
+            self.past.clear();
+        } else if self.file.header.is_some() && !self.file.torn && !self.past.contains(&self.file) {
+            self.past.push(self.file.clone());
+        }
+    }
 }
 
 impl Model for JournalModel {
@@ -268,8 +319,10 @@ impl Model for JournalModel {
             disk: [0; FILES],
             history: [0; FILES],
             hooked: [0; FILES],
+            past: vec![file.clone()],
             file,
             marks: vec![],
+            marks_dir: true,
             boot: 0,
             made: 1,
             marked: 0,
@@ -286,7 +339,7 @@ impl Model for JournalModel {
             None => {}
             Some(_) => {
                 actions.push(Action::Append);
-                if left.tears > 0 && w.parse().trusted() {
+                if left.tears > 0 && w.parse(self.weakening).trusted() {
                     actions.push(Action::TornAppend);
                 }
                 if left.marks > 0 {
@@ -297,8 +350,12 @@ impl Model for JournalModel {
         if left.losses > 0 && w.file.header.is_some() {
             actions.push(Action::Loss);
         }
+        if left.marks_dir_losses > 0 && w.marks_dir {
+            actions.push(Action::MarksDirLost);
+        }
         if left.cuts > 0 {
-            actions.push(Action::PowerCut);
+            actions.push(Action::PowerCut(None));
+            actions.extend((0..w.past.len()).map(|state| Action::PowerCut(Some(state))));
         }
         for running in 0..w.saves.len() {
             actions.push(Action::SaveStep(running));
@@ -334,6 +391,8 @@ impl Model for JournalModel {
             Action::MarkAppend => {
                 w.left.marks -= 1;
                 w.hooked()?;
+                // A mark makes its directory if it is gone: a mark only adds `Unknown`.
+                w.marks_dir = true;
                 w.marks.push(w.marked);
                 w.marked += 1;
             }
@@ -341,8 +400,14 @@ impl Model for JournalModel {
                 w.left.losses -= 1;
                 w.file = JournalFile::default();
             }
-            Action::PowerCut => {
+            Action::MarksDirLost => {
+                w.left.marks_dir_losses -= 1;
+                w.marks_dir = false;
+                w.marks.clear();
+            }
+            Action::PowerCut(state) => {
                 w.left.cuts -= 1;
+                w.file = state.map(|state| w.past[state].clone()).unwrap_or_default();
                 w.boot += 1;
                 w.hook = None;
                 w.saves.clear();
@@ -353,9 +418,11 @@ impl Model for JournalModel {
             }
             Action::StartSave => {
                 w.left.saves -= 1;
-                let parsed = w.parse();
-                let through = Through { id: parsed.id, below: parsed.next, marks: w.marks.clone() };
-                w.saves.push(Save { at: SaveAt::Capture, reads: w.read(), through, captured: [None; FILES] });
+                w.remake_if_missing(weak);
+                let parsed = w.parse(weak);
+                let through =
+                    Through { id: parsed.id, below: parsed.next, marks: w.marks.clone(), marks_lost: !w.marks_dir };
+                w.saves.push(Save { at: SaveAt::Capture, reads: w.read(weak), through, captured: [None; FILES] });
             }
             Action::SaveStep(running) => {
                 let mut save = w.saves.remove(running);
@@ -378,13 +445,15 @@ impl Model for JournalModel {
                 }
             }
         }
+        w.remember();
         Some(w)
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
-            Property::always("nothing hooked is lost", |_, w: &World| {
-                !w.saves.is_empty() || w.saved_now().iter().zip(w.hooked).all(|(saved, hooked)| *saved >= hooked)
+            Property::always("nothing hooked is lost", |model: &Self, w: &World| {
+                !w.saves.is_empty()
+                    || w.saved_now(model.weakening).iter().zip(w.hooked).all(|(saved, hooked)| *saved >= hooked)
             }),
             Property::sometimes("an append between a save's read and its clear", |_, w: &World| {
                 w.saves.iter().any(|save| {
@@ -401,6 +470,10 @@ impl Model for JournalModel {
                 w.saves.iter().any(|save| w.marks.iter().any(|mark| !save.through.marks.contains(mark)))
             }),
             Property::sometimes("a save reads while another is left to clear", |_, w: &World| w.saves.len() == AT_ONCE),
+            Property::sometimes("a power cut brings back an older journal", |_, w: &World| {
+                w.file.header.is_some_and(|header| header.boot < w.boot) && w.hooked.iter().any(|hooked| *hooked > 0)
+            }),
+            Property::sometimes("a mark lost with its directory", |_, w: &World| !w.marks_dir && w.marked > 0),
         ]
     }
 }
@@ -424,13 +497,15 @@ fn reads_of(dirty: &Dirty) -> Reads {
     }
 }
 
-/// Runs `path` on a real file journal and compares, after every step, what a read of it names with what the model's
-/// does. `Err` names the first step where they part.
-pub fn replay(path: &[(World, Option<Action>)]) -> Result<(), String> {
+/// Runs `path`, found in the model with `weak`, on a real file journal and compares, after every step, what a read of
+/// it names with what the model's does. `Err` names the first step where they part.
+pub fn replay(path: &[(World, Option<Action>)], weak: Weakening) -> Result<(), String> {
     let dir = tempfile::tempdir().unwrap();
     let journal_at = |boot: u8| FileJournal::in_boot(dir.path(), format!("boot{boot}").as_bytes());
     journal_at(0).made().unwrap();
     let journal_file = dir.path().join("journal");
+    // The real file's bytes at each whole state the model keeps for a power cut, in the same order.
+    let mut past = vec![std::fs::read(&journal_file).unwrap()];
     // Where each running save's read ended, in the model's order.
     let mut throughs: Vec<RealThrough> = vec![];
     for (step, pair) in path.windows(2).enumerate() {
@@ -454,7 +529,20 @@ pub fn replay(path: &[(World, Option<Action>)]) -> Result<(), String> {
             Action::Loss => {
                 let _ = std::fs::remove_file(&journal_file);
             }
-            Action::PowerCut => throughs.clear(),
+            Action::MarksDirLost => match std::fs::remove_dir_all(dir.path().join("journal.unknown")) {
+                // A weakened model may have made the directory where the file journal did not; the reads part below.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                removed => removed.unwrap(),
+            },
+            Action::PowerCut(state) => {
+                match state {
+                    Some(state) => std::fs::write(&journal_file, &past[state]).unwrap(),
+                    None => {
+                        let _ = std::fs::remove_file(&journal_file);
+                    }
+                }
+                throughs.clear();
+            }
             Action::Kill(running) => {
                 throughs.remove(running);
             }
@@ -465,15 +553,23 @@ pub fn replay(path: &[(World, Option<Action>)]) -> Result<(), String> {
                 }
             }
         }
-        let real = reads_of(&journal_at(after.boot).open().unwrap().dirty);
-        if real != after.read() {
-            return Err(format!(
-                "after step {step}, {action:?}: the journal reads {real:?}, the model {:?}",
-                after.read()
-            ));
+        if after.past.len() > past.len() {
+            // A weakened model may have made a journal the file journal did not: an empty file stands for none.
+            past.push(std::fs::read(&journal_file).or_else(|e| missing(e, vec![])).unwrap());
+        } else if after.past.is_empty() {
+            past.clear();
+        }
+        let (real, model) = (reads_of(&journal_at(after.boot).open().unwrap().dirty), after.read(weak));
+        if real != model {
+            return Err(format!("after step {step}, {action:?}: the journal reads {real:?}, the model {model:?}"));
         }
     }
     Ok(())
+}
+
+/// `value` where the file is missing; any other error stands.
+fn missing<T>(e: std::io::Error, value: T) -> std::io::Result<T> {
+    if e.kind() == std::io::ErrorKind::NotFound { Ok(value) } else { Err(e) }
 }
 
 fn hold_lock(dir: &Path) -> std::fs::File {
