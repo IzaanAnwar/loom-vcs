@@ -1,11 +1,12 @@
 //! Runs stopped between steps, and other processes acting between them.
 
+use loom_vcs_core::lanes::backend::CopyBackend;
 use loom_vcs_core::lanes::decide::area::{AreaEntry, Logged};
 use loom_vcs_core::lanes::decide::{Found, Obstruction};
 use loom_vcs_core::lanes::engine::{Op, Step};
 use loom_vcs_core::lanes::history::History;
 use loom_vcs_core::lanes::ids::{CopyId, GenId};
-use loom_vcs_core::lanes::lane::LaneState;
+use loom_vcs_core::lanes::lane::{BackendKind, Binding, LaneState};
 
 use super::fixture::{Store, run_to, text};
 
@@ -275,6 +276,21 @@ fn an_update_after_a_create_that_met_a_planted_slot_publishes() {
     let theirs = store.outside.area_view(&place).unwrap().slots[&slot].clone();
     assert_eq!(store.read_generation(&theirs, "theirs.txt").as_deref(), Some("theirs"), "kept in its slot");
     store.assert_no_leak(copy);
+}
+
+/// A backup stands for an entry's bytes: an entry that cannot be read is an error, never an empty backup. Only one gone
+/// since it was listed backs up empty.
+#[test]
+fn an_entry_that_cannot_be_read_is_an_error_and_never_an_empty_backup() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let malformed = Binding { backend: BackendKind::Directory, version: 1, bytes: Box::new([1]) };
+    assert!(store.backend.capture_entry(store.history.trees_mut(), &malformed).is_err());
+
+    let mut gone = store.lane(copy).place;
+    gone.bytes = u64::MAX.to_be_bytes().into();
+    let empty = store.history.trees_mut().empty_tree().unwrap();
+    assert_eq!(store.backend.capture_entry(store.history.trees_mut(), &gone).unwrap(), empty);
 }
 
 /// Another process takes the fresh slot an archive recorded, before the archive's rename: the copy stays at its

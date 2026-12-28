@@ -135,9 +135,14 @@ impl CopyBackend for State {
         Ok(())
     }
 
-    /// A backup keeps every file the entry holds, ignored ones too.
+    /// A backup keeps every file the entry holds, ignored ones too. Only an entry gone since it was listed backs up
+    /// empty; any other failure is returned, never hidden behind an empty backup.
     fn capture_entry(&mut self, trees: &mut dyn Trees, entry: &Binding) -> Result<TreeId> {
-        let Ok(read) = self.generation(entry) else { return trees.empty_tree() };
+        let read = match self.generation(entry) {
+            Ok(read) => read,
+            Err(Error::NotFound(_)) => return trees.empty_tree(),
+            Err(other) => return Err(other),
+        };
         let mut edits = vec![];
         for (path, bytes) in &read.files {
             edits.push((path.clone(), as_written(trees, &read.base, path, bytes)?));
