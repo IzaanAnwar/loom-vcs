@@ -97,9 +97,13 @@ impl FileJournal {
     /// Makes an empty journal in `dir`, for a copy made there. A journal that is not there later, or is empty, was lost
     /// to a power cut, and reads as `Unknown`.
     pub fn make(dir: &Path) -> Result<Self> {
-        let journal = Self::at(dir);
-        journal.replace(random_id(), 0, &[])?;
-        Ok(journal)
+        Self::at(dir).made()
+    }
+
+    /// Writes an empty journal where this one is, as read in its boot.
+    pub fn made(self) -> Result<Self> {
+        self.replace(random_id(), 0, &[])?;
+        Ok(self)
     }
 
     fn path(&self) -> PathBuf {

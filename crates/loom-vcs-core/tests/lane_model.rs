@@ -9,6 +9,8 @@ mod divergence;
 #[path = "lanes_engine/fixture.rs"]
 #[allow(dead_code)]
 mod fixture;
+#[path = "lane_model/journal.rs"]
+mod journal;
 #[path = "lane_model/ns.rs"]
 mod ns;
 #[path = "lane_model/progress.rs"]
@@ -24,6 +26,7 @@ use loom_vcs_core::lanes::engine::{PruneStep, Step as EngineStep};
 use stateright::{Checker, Expectation, HasDiscoveries, Model as _, Path};
 
 use self::fixture::TestHistory;
+use self::journal::{JournalModel, Left, Weakening as JournalWeakening};
 use self::progress::ProgressModel;
 use self::prune::{PruneModel, Scenario as PruneScenario, Weakening as PruneWeakening};
 use self::publish::{Action, PublishModel, Scenario, Weakening, World};
@@ -384,3 +387,57 @@ crate::on_both_histories!(
     the_engine_follows_the_prune_model_on_each_example,
     the_engine_parts_from_a_prune_counterexample_where_the_guard_acts,
 );
+
+/// Writes, appends whole, torn and past the lock, losses, a power cut and a killed save, in every order.
+const JOURNAL: JournalModel = JournalModel {
+    weakening: JournalWeakening::None,
+    left: Left { writes: 3, tears: 1, marks: 1, losses: 1, cuts: 1, kills: 1, saves: 2 },
+};
+const JOURNAL_EXAMPLES: [&str; 4] = [
+    "an append between a save's read and its clear",
+    "a tear after a save's read",
+    "a loss during a save",
+    "a mark after a save's read",
+];
+
+/// The path the checker finds first to `property` in the journal model, on one thread so it is the same every run.
+fn journal_path_to(model: JournalModel, property: &'static str) -> Vec<(journal::World, Option<journal::Action>)> {
+    let found = measured(&format!("{model:?} until {property:?}"), || {
+        let until = HasDiscoveries::AnyOf(BTreeSet::from([property]));
+        model.checker().finish_when(until).spawn_bfs().join()
+    });
+    found.discovery(property).unwrap_or_else(|| panic!("{property:?} not reached in {model:?}")).into_vec()
+}
+
+#[test]
+fn nothing_a_hook_put_in_the_journal_is_lost_to_a_save_that_read_before_it() {
+    let checker = measured(&format!("{JOURNAL:?}"), || JOURNAL.checker().threads(2).spawn_bfs().join());
+    checker.assert_no_discovery("nothing hooked is lost");
+    for example in JOURNAL_EXAMPLES {
+        assert!(checker.discovery(example).is_some(), "{example:?} not reached");
+    }
+}
+
+/// Each guard of the file journal is needed: without it a save that read before a hook's append loses that edit.
+#[test]
+fn each_journal_guard_is_needed() {
+    for weakening in [JournalWeakening::DedupAtAppend, JournalWeakening::ClearDropsTear, JournalWeakening::NoJournalId]
+    {
+        journal_path_to(JournalModel { weakening, ..JOURNAL }, "nothing hooked is lost");
+    }
+}
+
+/// The model's journal reads as the file journal does: on each example path, and on no path a weakening breaks the
+/// property on, since the file journal keeps every guard.
+#[test]
+fn the_journal_model_reads_as_the_file_journal_does() {
+    for example in JOURNAL_EXAMPLES {
+        let path = journal_path_to(JOURNAL, example);
+        journal::replay(&path).unwrap_or_else(|parted| panic!("{example:?}: {parted}\n{path:#?}"));
+    }
+    for weakening in [JournalWeakening::DedupAtAppend, JournalWeakening::ClearDropsTear, JournalWeakening::NoJournalId]
+    {
+        let path = journal_path_to(JournalModel { weakening, ..JOURNAL }, "nothing hooked is lost");
+        assert!(journal::replay(&path).is_err(), "the file journal followed {weakening:?}:\n{path:#?}");
+    }
+}
