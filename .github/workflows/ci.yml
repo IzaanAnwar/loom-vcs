@@ -71,6 +71,15 @@ jobs:
         run: |
           cargo test --locked -p loom-vcs-core --features test-fault --lib wc::
           cargo test --locked -p loom-vcs-core --features test-fault --test lanes_engine --test lane_kills
+      # On tmpfs no write through a mapping ever moves a stamp, so only the bytes freeing reads tell a write apart.
+      - name: Freeing on tmpfs
+        run: |
+          mkdir -p /dev/shm/loom-tmp
+          export TMPDIR=/dev/shm/loom-tmp
+          cargo test --locked -p loom-vcs-core --features test-fault --lib wc::disk::freeing
+          cargo test --locked -p loom-vcs-core --features test-fault --test lanes_engine -- \
+            write_after_the_capture hidden_write written_between embedding_program as_it_is_set_aside \
+            declared_cache cache_only_directory
 
   swap:
     name: Swap gate on this repository's tree (macos-latest)
