@@ -71,3 +71,29 @@ jobs:
         run: |
           cargo test --locked -p loom-vcs-core --features test-fault --lib wc::
           cargo test --locked -p loom-vcs-core --features test-fault --test lanes_engine --test lane_kills
+
+  swap:
+    name: Swap gate on this repository's tree (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      # The release build leaves a real target folder beside the tree, which every swap carries.
+      - run: cargo build --locked --release -p loom-vcs-core --example swap_bench
+      - name: Updates of a copy of this tree with its target folder, and of the synthetic copy
+        run: |
+          bench=target/release/examples/swap_bench
+          {
+            echo '### Swap gate'
+            echo 'This tree, with target/:'
+            echo '```'
+            "$bench" tree "$RUNNER_TEMP/tree" . 15
+            echo '```'
+            echo 'Synthetic, 10,000 files:'
+            echo '```'
+            "$bench" swap "$RUNNER_TEMP/synthetic" 10000 15
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
