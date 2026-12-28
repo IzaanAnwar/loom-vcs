@@ -1,5 +1,6 @@
-//! The memory backend's state, and what the outside world can do to it (see `Outside`): write into a generation through its name or
-//! through a held directory, take a copy's name, plant an entry in loom's area, move a generation away, and hold one.
+//! The memory backend's state, and what the outside world can do to it (see `Outside`): write into a generation through
+//! its name or through a held directory, take a copy's name, plant an entry in loom's area, move a generation away,
+//! and hold one.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};

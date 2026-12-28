@@ -118,6 +118,9 @@ fn open<'a>(bytes: &'a [u8], what: &'static str) -> Result<Reader<'a>> {
     let mut r = Reader::new(bytes, what);
     match r.u8()? {
         LANE_FORMAT => Ok(r),
+        older if older < LANE_FORMAT => Err(Error::Refused(format!(
+            "{what} is in lane format {older}, older than this loom's format {LANE_FORMAT}; it is left unchanged"
+        ))),
         newer => Err(Error::Refused(format!(
             "{what} is in lane format {newer}, and this loom reads only format {LANE_FORMAT}; it is left unchanged"
         ))),

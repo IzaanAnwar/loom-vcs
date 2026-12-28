@@ -2,8 +2,8 @@
 //!
 //! Lanes, name keys, archived names, retired generations, the slots they are in, and foreign entries are separate
 //! tries. Retired generations, slots and foreign entries are kept per copy, and archived copies per name, each in a
-//! trie of their own under the outer key, so listing one copy's retired generations reads only that copy's trie, and a save of one lane rewrites only
-//! that lane's path.
+//! trie of their own under the outer key, so listing one copy's retired generations reads only that copy's trie, and
+//! a save of one lane rewrites only that lane's path.
 
 use super::codec::{self, Reader, Writer};
 use super::ids::{CopyId, GenId};
