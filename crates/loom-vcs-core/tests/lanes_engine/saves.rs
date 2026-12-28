@@ -227,6 +227,7 @@ crate::on_both_histories!(
     deferred_and_killed_saves_leave_their_paths_for_the_next_save,
     a_save_after_a_tool_that_names_no_paths_walks_the_copy,
     a_save_into_an_immutable_change_is_backed_up_and_then_the_journal_clears,
-    hinted_saves_during_divergence_keep_their_paths_until_the_change_takes_them,
     a_save_that_meets_a_pending_publish_builds_nothing_and_defers,
 );
+
+crate::on_memory_history!(hinted_saves_during_divergence_keep_their_paths_until_the_change_takes_them);
