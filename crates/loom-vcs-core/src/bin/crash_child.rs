@@ -23,9 +23,12 @@
 //!                             carry as a hook saves: append to the journal in <wc-path>, read it, open the store
 //!                             within the hook's budget, carry, then clear what was read
 //!   sweep                     sweep the records' nodes
-//!   journal-append <path>     append a path of generation 1 to the save journal in <store>, a plain directory
-//!   journal-open              print where the read ended
-//!   journal-clear <through>   clear what the read that ended at <through> saw
+//!   journal-append <path> [boot]
+//!                             append a path of generation 1 to the save journal in <store>, a plain directory,
+//!                             read in the boot named, or the machine's
+//!   journal-open [boot]       print where the read ended
+//!   journal-clear <through> [boot]
+//!                             clear what the read that ended at <through> saw
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -163,13 +166,18 @@ fn carry(store: Repo, prov: Provenance, change: &str, file: &str, text: &str) {
 
 /// The journal actions, which need no store.
 fn journal(dir: &Path, action: &str, rest: &[String]) -> Option<loom_vcs_core::Result<()>> {
-    let mut journal = FileJournal::at(dir);
+    let in_boot = |boot: &[String]| match boot {
+        [boot] => FileJournal::in_boot(dir, boot.as_bytes()),
+        _ => FileJournal::at(dir),
+    };
     Some(match (action, rest) {
-        ("journal-append", [path]) => {
-            journal.append(&Dirty::Paths([Touched { generation: GenId(1), path: path.clone() }].into()))
+        ("journal-append", [path, boot @ ..]) if boot.len() <= 1 => {
+            in_boot(boot).append(&Dirty::Paths([Touched { generation: GenId(1), path: path.clone() }].into()))
         }
-        ("journal-open", []) => journal.open().map(|open| println!("{}", open.through)),
-        ("journal-clear", [through]) => journal.clear_through(&through.parse().expect("where a read ended")),
+        ("journal-open", boot) if boot.len() <= 1 => in_boot(boot).open().map(|open| println!("{}", open.through)),
+        ("journal-clear", [through, boot @ ..]) if boot.len() <= 1 => {
+            in_boot(boot).clear_through(&through.parse().expect("where a read ended"))
+        }
         _ => return None,
     })
 }

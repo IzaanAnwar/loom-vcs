@@ -27,10 +27,11 @@
 //! for the lock, the directory unreadable, a failed write. The journal read as `Unknown` already; the removal keeps it
 //! so where a power cut could undo the loss that made it untrusted.
 //!
-//! Where the system names its boot, a power cut can only leave a journal that reads as `Unknown`, and a crash of the
-//! process leaves what it wrote in the page cache, so the journal flushes nothing. Where it names none, every write and
-//! removal is made durable. The token holds the journal's id, so a cut that keeps one of a reset's two renames and
-//! loses the other leaves them unmatched.
+//! Every system loom-vcs ships on names its boot: Linux and macOS by a random identifier, Windows by its count of boots
+//! and the identifier its boot loader gives each one. A power cut can then only leave a journal that reads as
+//! `Unknown`, and a crash of the process leaves what it wrote in the page cache, so the journal flushes nothing. Where
+//! no boot can be named, every write and removal is made durable. The token holds the journal's id, so a cut that
+//! keeps one of a reset's two renames and loses the other leaves them unmatched.
 
 mod dir;
 
@@ -42,10 +43,9 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Instant;
 
-use self::dir::{Dir, Flush};
+use self::dir::{Dir, Flush, sync_path};
 use super::dirty::{Dirty, Touched};
 use super::ids::GenId;
-use crate::engine::store_git::durable;
 use crate::fault::kill_point;
 use crate::{Error, Result};
 
@@ -188,11 +188,7 @@ impl FileJournal {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             removed => removed.map_err(Error::io(token.display()))?,
         }
-        match self.flush() {
-            Flush::Nothing => Ok(()),
-            Flush::Sync => durable::sync_dir(&self.dir),
-            Flush::Barrier => durable::sync_dir(&self.dir).and_then(|()| durable::barrier(&self.dir)),
-        }
+        sync_path(&self.dir, self.flush())
     }
 
     /// Reads the journal, or, when it is not trusted, resets it before the save walks: a new journal under an id the
@@ -490,8 +486,70 @@ fn boot_id() -> Vec<u8> {
     std::fs::read("/proc/sys/kernel/random/boot_id").unwrap_or_default().trim_ascii().to_vec()
 }
 
-/// Windows names no boot here, and its flush reaches the disk.
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+/// Windows counts its boots in the registry, and its boot loader gives each boot an identifier. Both name the boot: a
+/// count a power cut early in a boot kept from being stored is told apart by the identifier.
+#[cfg(windows)]
+fn boot_id() -> Vec<u8> {
+    let count = windows_boot::count().map(|count| count.to_string()).unwrap_or_default();
+    let identifier =
+        windows_boot::identifier().map(|id| id.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+    match (count.is_empty(), identifier) {
+        (true, None) => vec![],
+        (_, identifier) => format!("{count}-{}", identifier.unwrap_or_default()).into_bytes(),
+    }
+}
+
+#[cfg(windows)]
+mod windows_boot {
+    use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    /// The count of boots the kernel keeps in the registry.
+    pub(super) fn count() -> Option<u32> {
+        let key = wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters");
+        let name = wide("BootId");
+        let (mut value, mut len) = (0u32, size_of::<u32>() as u32);
+        // SAFETY: both names are NUL-terminated, and `value` holds the `len` bytes the call writes at most.
+        let done = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&raw mut value).cast(),
+                &mut len,
+            )
+        };
+        (done == 0).then_some(value)
+    }
+
+    /// What the kernel keeps of the boot environment, the boot's identifier first.
+    #[repr(C)]
+    struct BootEnvironment {
+        identifier: [u8; 16],
+        _firmware: u32,
+        _flags: u64,
+    }
+
+    /// The identifier the boot loader gave this boot (`SystemBootEnvironmentInformation`).
+    pub(super) fn identifier() -> Option<[u8; 16]> {
+        const BOOT_ENVIRONMENT: i32 = 90;
+        let mut info = BootEnvironment { identifier: [0; 16], _firmware: 0, _flags: 0 };
+        let mut len = 0u32;
+        let size = size_of::<BootEnvironment>() as u32;
+        // SAFETY: `info` is a valid place of `size` bytes, which the call writes at most.
+        let status = unsafe { NtQuerySystemInformation(BOOT_ENVIRONMENT, (&raw mut info).cast(), size, &mut len) };
+        (status == 0 && info.identifier != [0; 16]).then_some(info.identifier)
+    }
+}
+
+/// Elsewhere no boot is named, and every write is made durable.
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
 fn boot_id() -> Vec<u8> {
     vec![]
 }

@@ -497,21 +497,35 @@ fn a_held_lock_pins_the_journal_directory_and_its_parent() {
     assert!(removed.is_err(), "the directory was removed while held");
 }
 
-/// Windows counts its boots in the registry. Read by two processes in one boot, the count is there and the same.
-#[cfg(windows)]
+/// Every system loom-vcs ships on names its boot, the same each time it is asked. On Windows the count in the name is
+/// the one another process reads from the registry, and the boot loader's identifier follows it.
 #[test]
-fn windows_counts_its_boot_the_same_for_every_process() {
-    let read = || {
+fn every_shipped_system_names_its_boot_the_same_each_time() {
+    let boot = boot_id();
+    assert!(!boot.is_empty(), "the boot is not named");
+    assert_eq!(boot, boot_id());
+    #[cfg(windows)]
+    {
         let key = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters";
         let out = std::process::Command::new("reg").args(["query", key, "/v", "BootId"]).output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
-        let line = text.lines().find(|line| line.trim_start().starts_with("BootId"));
-        line.and_then(|line| line.split_whitespace().last()).map(str::to_owned).unwrap_or_else(|| panic!("{text}"))
-    };
-    let first = read();
-    assert_eq!(first, read());
-    eprintln!("BootId {first}");
+        let line =
+            text.lines().find(|line| line.trim_start().starts_with("BootId")).unwrap_or_else(|| panic!("{text}"));
+        let hex = line.split_whitespace().last().unwrap().trim_start_matches("0x");
+        let count = u32::from_str_radix(hex, 16).unwrap();
+        let name = String::from_utf8(boot).unwrap();
+        let (counted, identifier) = name.split_once('-').unwrap();
+        assert_eq!(counted, count.to_string(), "{name}");
+        assert_eq!(identifier.len(), 32, "the boot loader's identifier is missing: {name}");
+    }
+}
+
+/// A directory flush reaches the disk on every platform, and one whose directory is gone flushes the nearest above.
+#[test]
+fn a_directory_flush_works_on_every_platform_even_once_the_directory_is_gone() {
+    let (_root, dir) = journal_dir();
+    Dir::open(&dir).unwrap().sync(Flush::Sync).unwrap();
+    sync_path(&dir.join("gone").join("deeper"), Flush::Sync).unwrap();
 }
 
 /// An append that cannot reach the journal, here for want of permission on its directory or on the file, fails or

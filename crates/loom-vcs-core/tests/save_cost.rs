@@ -98,13 +98,10 @@ fn barriers(counted: &BTreeMap<(String, String), usize>) -> usize {
     counted.iter().filter(|((kind, _), _)| kind == "barrier").map(|(_, n)| n).sum()
 }
 
-/// The journal's flushes: none where the system names its boot, as macOS and Linux do; Windows names none, so there
-/// each journal write is flushed.
+/// The journal's flushes: none, as every system loom-vcs ships on names its boot.
 fn assert_journal_flushes(counted: &BTreeMap<(String, String), usize>) {
     let journal: usize = counted.iter().filter(|((_, source), _)| source == "journal").map(|(_, n)| n).sum();
-    if cfg!(any(target_vendor = "apple", target_os = "linux")) {
-        assert_eq!(journal, 0, "the journal flushes nothing where the boot is named: {counted:#?}");
-    }
+    assert_eq!(journal, 0, "the journal flushes nothing where the boot is named: {counted:#?}");
 }
 
 fn records_write(history: &mut JjHistory) {

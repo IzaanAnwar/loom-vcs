@@ -20,7 +20,7 @@ use crate::{Error, Result};
 pub(super) enum Flush {
     /// Nothing: the journal names the boot, so after a power cut it reads as `Unknown` whatever it lost.
     Nothing,
-    /// A plain flush, which reaches the disk there.
+    /// A plain flush, which reaches the disk there, as a barrier does on macOS.
     Sync,
     /// A barrier: on macOS only that reaches the disk.
     Barrier,
@@ -105,27 +105,46 @@ impl Dir {
             Flush::Barrier => os::sync(file).and_then(|()| os::barrier(file)).map_err(Error::io(path.display()))?,
         }
         journal_flush(Flushed::File, &path);
-        if flush == Flush::Barrier {
-            journal_flush(Flushed::Barrier, &path);
-        }
+        journal_flush(Flushed::Barrier, &path);
         Ok(())
     }
 
     /// Flushes the directory's entries, so files renamed into it or removed from it stay so.
     pub(super) fn sync(&self, flush: Flush) -> Result<()> {
-        match flush {
-            Flush::Nothing => return Ok(()),
-            Flush::Sync => os::sync_dir(&self.handle).map_err(Error::io(self.path.display()))?,
-            Flush::Barrier => os::sync_dir(&self.handle)
-                .and_then(|()| os::barrier(&self.handle))
-                .map_err(Error::io(self.path.display()))?,
-        }
-        journal_flush(Flushed::Dir, &self.path);
-        if flush == Flush::Barrier {
-            journal_flush(Flushed::Barrier, &self.path);
-        }
-        Ok(())
+        flush_dir(&self.handle, &self.path, flush)
     }
+}
+
+/// Flushes the directory at `path`, or the nearest one above it that is there when it is gone, since a removal is an
+/// entry of the directory it was removed from. It takes no lock, so a step that could not take one still flushes
+/// what it removed.
+pub(super) fn sync_path(path: &Path, flush: Flush) -> Result<()> {
+    if flush == Flush::Nothing {
+        return Ok(());
+    }
+    let mut at = path;
+    loop {
+        match os::open_any_dir(at) {
+            Ok(handle) => return flush_dir(&handle, at, flush),
+            Err(e) if e.kind() == ErrorKind::NotFound => match at.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => at = parent,
+                _ => return Ok(()),
+            },
+            Err(e) => return Err(Error::io(at.display())(e)),
+        }
+    }
+}
+
+fn flush_dir(handle: &File, path: &Path, flush: Flush) -> Result<()> {
+    match flush {
+        Flush::Nothing => return Ok(()),
+        Flush::Sync => os::sync_dir(handle, path),
+        Flush::Barrier => os::sync_dir(handle, path).and_then(|()| os::barrier(handle)),
+    }
+    .map_err(Error::io(path.display()))?;
+    journal_flush(Flushed::Dir, path);
+    journal_flush(Flushed::Barrier, path);
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -189,8 +208,13 @@ mod os {
         done(unsafe { libc::fsync(file.as_raw_fd()) }).map(drop)
     }
 
-    pub(super) fn sync_dir(dir: &File) -> io::Result<()> {
+    pub(super) fn sync_dir(dir: &File, _path: &Path) -> io::Result<()> {
         sync(dir)
+    }
+
+    /// A directory, open to be flushed, following links: one above the journal's may be one.
+    pub(super) fn open_any_dir(path: &Path) -> io::Result<File> {
+        File::open(path)
     }
 
     #[cfg(target_vendor = "apple")]
@@ -264,8 +288,12 @@ mod os {
     }
 
     /// Windows flushes a directory only through a handle open for writing; the held one is open for reading.
-    pub(super) fn sync_dir(_dir: &File) -> io::Result<()> {
-        Ok(())
+    pub(super) fn sync_dir(_dir: &File, path: &Path) -> io::Result<()> {
+        OpenOptions::new().write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?.sync_all()
+    }
+
+    pub(super) fn open_any_dir(path: &Path) -> io::Result<File> {
+        OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)
     }
 
     pub(super) fn barrier(_file: &File) -> io::Result<()> {
