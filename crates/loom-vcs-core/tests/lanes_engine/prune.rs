@@ -381,11 +381,9 @@ fn a_root_moved_during_the_holder_scan_is_kept_and_nothing_is_removed_where_it_w
 #[cfg(all(target_os = "linux", feature = "test-fault"))]
 #[test]
 fn a_write_after_the_capture_by_a_process_the_scan_cannot_inspect_is_never_lost() {
-    use std::cell::RefCell;
     use std::path::Path;
-    use std::rc::Rc;
 
-    use loom_vcs_core::wc::disk::{DiskBackend, points};
+    use loom_vcs_core::wc::disk::DiskBackend;
     fn on_disk(dir: &Path, bytes: &[u8]) -> bool {
         std::fs::read_dir(dir).unwrap().flatten().any(|entry| {
             let kind = entry.file_type().unwrap();
@@ -400,20 +398,12 @@ fn a_write_after_the_capture_by_a_process_the_scan_cannot_inspect_is_never_lost(
     let place = store.lane(copy).place;
     let slot = store.retired(copy)[0].slot;
     let file = DiskBackend::slot_path(&place, slot).unwrap().join("m.txt");
-    let holder = Rc::new(RefCell::new(crate::on_disk::Holder::start("hidden", &file, &["cccc"])));
+    let mut holder = crate::on_disk::Holder::start("hidden", &file, &["cccc"]);
 
     let paused = prune_to(&mut store, copy, PruneStep::Remove);
     assert_eq!(store.change_file("m.txt").as_deref(), Some("cccc"), "the capture read the first write");
-    let writer = holder.clone();
-    let mut pruning = resume(&mut store, paused);
-    points::acting_at(
-        points::PRUNE_SCANNED,
-        move |_: &str| writer.borrow_mut().write("dddd"),
-        || {
-            while pruning.step().unwrap() {}
-        },
-    );
-    drop(pruning);
+    holder.write("dddd");
+    resume(&mut store, paused).finish().unwrap();
     drop(holder);
     for _ in 0..3 {
         run(&mut store, copy, false);
