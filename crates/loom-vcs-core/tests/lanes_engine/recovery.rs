@@ -1,13 +1,18 @@
 //! Runs stopped between steps, and other processes acting between them.
 
+use std::time::Duration;
+
 use loom_vcs_core::lanes::backend::CopyBackend;
 use loom_vcs_core::lanes::decide::area::{AreaEntry, Logged};
 use loom_vcs_core::lanes::decide::{Found, Obstruction};
-use loom_vcs_core::lanes::engine::{Op, Step};
+use loom_vcs_core::lanes::dirty::Dirty;
+use loom_vcs_core::lanes::engine::{Op, Saved, Step};
 use loom_vcs_core::lanes::ids::{CopyId, GenId};
 use loom_vcs_core::lanes::lane::{BackendKind, Binding, LaneState};
 
 use super::fixture::{Store, TestHistory, run_to, text};
+
+const BUDGET: Duration = Duration::from_secs(2);
 
 /// Runs `op` for `steps` steps, then stops it as a kill would. Returns whether it ended first.
 fn stop_after<H: TestHistory>(store: &mut Store<H>, copy: CopyId, op: Op, steps: usize) -> bool {
@@ -308,6 +313,23 @@ fn an_archive_after_a_create_that_met_a_planted_slot_archives_in_one_call<H: Tes
     store.assert_no_leak(copy);
 }
 
+/// The same plant met by a save: the save only records the create, and defers with the plant as its finding, since
+/// once recorded the publish is no longer pending and no later operation reports it. The next save saves.
+fn a_save_after_a_create_that_met_a_planted_slot_defers_with_the_plant_as_its_finding<H: TestHistory>() {
+    let (mut store, copy, _, _) = create_killed_after_its_rename_then_slot_planted::<H>();
+    store.write(copy, "a.txt", "2");
+    let saved = store.lanes().save(copy, &Dirty::Unknown, BUDGET).unwrap();
+    assert!(
+        matches!(&saved, Saved::Deferred { recovered: Some(Obstruction::ForeignInSlot), .. }),
+        "the plant is reported: {saved:?}"
+    );
+    assert_eq!(store.lane(copy).pending, None, "recorded");
+
+    let saved = store.lanes().save(copy, &Dirty::nothing(), BUDGET).unwrap();
+    assert!(matches!(&saved, Saved::Done(report) if report.in_history && report.recovered.is_none()), "{saved:?}");
+    assert_eq!(store.change_file("a.txt").as_deref(), Some("2"));
+}
+
 /// A backup stands for an entry's bytes: an entry that cannot be read is an error, never an empty backup. Only one gone
 /// since it was listed backs up empty.
 fn an_entry_that_cannot_be_read_is_an_error_and_never_an_empty_backup<H: TestHistory>() {
@@ -467,6 +489,7 @@ crate::on_memory_history!(
     a_publish_another_process_keeps_undoing_is_left_pending_after_one_more_act,
     an_update_after_a_create_that_met_a_planted_slot_publishes_in_one_call,
     an_archive_after_a_create_that_met_a_planted_slot_archives_in_one_call,
+    a_save_after_a_create_that_met_a_planted_slot_defers_with_the_plant_as_its_finding,
     an_entry_that_cannot_be_read_is_an_error_and_never_an_empty_backup,
     a_create_whose_build_vanished_before_the_act_builds_again,
 );

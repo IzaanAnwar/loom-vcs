@@ -649,7 +649,7 @@ fn a_save_that_cannot_take_the_store_lock_in_its_budget_defers_and_its_paths_are
     let held = other.lock_publisher().unwrap();
     let started = std::time::Instant::now();
     let saved = Lanes::new(&mut history, &mut backend).save(copy, &written, Duration::from_millis(200)).unwrap();
-    assert!(matches!(&saved, Saved::Deferred { why } if why.contains("store lock")), "{saved:?}");
+    assert!(matches!(&saved, Saved::Deferred { why, .. } if why.contains("store lock")), "{saved:?}");
     assert!(started.elapsed() < Duration::from_secs(2), "the wait ends at the budget: {:?}", started.elapsed());
     assert_eq!(saved_a(&history).as_deref(), Some(b"base\n".as_slice()));
     assert_eq!(backend.journal(&place, None).unwrap().open().unwrap().dirty, written, "the journal keeps the paths");

@@ -69,10 +69,14 @@ pub struct Report {
 pub enum Saved {
     Done(Report),
     /// The copy, its journal or the store stayed busy for the whole budget, or the save met a publish an earlier run
-    /// left pending: one that needs acting on is left for the next update, and one that only needs recording is
-    /// recorded first. Nothing is lost: the copy's journal keeps what was written, for the next save.
+    /// left pending: one that needs acting on is left for an update, which `why` tells the person to run, and one
+    /// that only needs recording is recorded first. Nothing is lost: the copy's journal keeps what was written, for
+    /// the next save.
     Deferred {
         why: String,
+        /// What recording an earlier run's publish found, as `Report::recovered`: the publish is no longer pending,
+        /// so no later operation reports it again.
+        recovered: Option<Obstruction>,
     },
 }
 
@@ -182,12 +186,12 @@ impl<'a> Lanes<'a> {
         let saved = bounded.0.save_by(copy, dirty, until);
         drop(bounded);
         match saved {
-            Err(Error::Busy(why)) => Ok(Saved::Deferred { why }),
-            saved => saved.map(Saved::Done),
+            Err(Error::Busy(why)) => Ok(Saved::Deferred { why, recovered: None }),
+            saved => saved,
         }
     }
 
-    fn save_by(&mut self, copy: CopyId, dirty: &Dirty, until: Instant) -> Result<Report> {
+    fn save_by(&mut self, copy: CopyId, dirty: &Dirty, until: Instant) -> Result<Saved> {
         let mut journal = self.backend.journal(&lane_at(self.history, copy)?.place, Some(until))?;
         journal.append(dirty)?;
         let mut run = Run::start(self.history, self.backend, copy, Op::Save, Some(until))?;
@@ -195,15 +199,17 @@ impl<'a> Lanes<'a> {
         // reads what its caller named even when a save that ran since its append took the entry.
         let open = journal.open()?;
         run.read_only(open.dirty.with(dirty));
-        let report = run.finish()?;
-        if report.in_history {
+        let saved = run.finish_save()?;
+        if let Saved::Done(report) = &saved
+            && report.in_history
+        {
             match journal.clear_through(&open.through) {
                 // What stays open is read again by the next save, which finds it saved.
                 Err(Error::Busy(_)) => {}
                 cleared => cleared?,
             }
         }
-        Ok(report)
+        Ok(saved)
     }
 
     /// Runs a due sweep once the operation is done, whatever became of it. The sweep is upkeep: it never fails the

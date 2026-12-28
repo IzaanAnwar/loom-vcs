@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use super::area;
 use super::transact::{self, Change};
-use super::{Backup, Behind, Chain, Op, Report, Why, lane_at, wanted_tree};
+use super::{Backup, Behind, Chain, Op, Report, Saved, Why, lane_at, wanted_tree};
 use crate::lanes::backend::{CopyBackend, CopyLock};
 use crate::lanes::decide::recovery::{self, Recovery};
 use crate::lanes::decide::{Found, Obstruction, publish};
@@ -70,6 +70,8 @@ pub struct Paused {
     rebuilds: u32,
     /// Held after a few rebuilds, until the publish is recorded.
     publisher: Option<Box<dyn PublisherLock>>,
+    /// Why a save ended without saving, because of a publish an earlier run left pending.
+    deferred: Option<String>,
     _lock: Box<dyn CopyLock>,
 }
 
@@ -109,6 +111,7 @@ impl<'a> Run<'a> {
             report: Report::default(),
             rebuilds: 0,
             publisher: None,
+            deferred: None,
             _lock,
         };
         Ok(Self { history, backend, state })
@@ -170,6 +173,20 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// Runs every remaining step of a save: done, or deferred by a publish an earlier run left pending, with what
+    /// recording that publish found.
+    pub(super) fn finish_save(mut self) -> Result<Saved> {
+        let report = loop {
+            if let Some(report) = self.step()? {
+                break report;
+            }
+        };
+        Ok(match self.state.deferred.take() {
+            Some(why) => Saved::Deferred { why, recovered: report.recovered },
+            None => Saved::Done(report),
+        })
+    }
+
     /// Runs every remaining step.
     pub fn finish(mut self) -> Result<Report> {
         loop {
@@ -219,6 +236,12 @@ impl<'a> Run<'a> {
         Ok(value)
     }
 
+    /// Ends a save without saving, keeping its report: what its sweep and any recording found is still reported.
+    fn defer(&mut self, why: &str) -> Option<Step> {
+        self.state.deferred = Some(why.to_string());
+        None
+    }
+
     fn stop(&mut self, obstruction: Obstruction) -> Option<Step> {
         self.state.report.obstruction = Some(obstruction);
         None
@@ -232,8 +255,8 @@ impl<'a> Run<'a> {
             return Ok(None);
         }
         if self.state.op == Op::Save {
-            return Err(Error::Busy(
-                "a publish an earlier run left pending was recorded; what was written waits for the next save".into(),
+            return Ok(self.defer(
+                "a publish an earlier run left pending was recorded; what was written waits for the next save",
             ));
         }
         self.state.recovering = false;
@@ -291,8 +314,9 @@ impl<'a> Run<'a> {
             | Recovery::RenameForeignBack
                 if self.state.op == Op::Save =>
             {
-                return Err(Error::Busy(
-                    "a publish an earlier run left pending needs an update to finish it; the save defers".into(),
+                return Ok(self.defer(
+                    "a publish an earlier run left pending needs an update to finish it: run update on this copy. \
+                     Until then each save defers, and what was written waits in the journal",
                 ));
             }
             Recovery::Finish(obstruction) => {

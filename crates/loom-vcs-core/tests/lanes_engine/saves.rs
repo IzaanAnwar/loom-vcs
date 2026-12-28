@@ -175,7 +175,9 @@ fn a_save_that_meets_a_pending_publish_builds_nothing_and_defers<H: TestHistory>
         let after = if stop_at == Step::Act { old.id } else { built.id };
         assert_eq!(live, after, "stopped before {stop_at:?}: the save built no generation of its own");
         assert_eq!(lane.pending.is_some(), stop_at == Step::Act, "stopped before {stop_at:?}");
-        assert!(matches!(outcome, Saved::Deferred { .. }), "stopped before {stop_at:?}: {outcome:?}");
+        let Saved::Deferred { why, recovered } = &outcome else { panic!("stopped before {stop_at:?}: {outcome:?}") };
+        assert_eq!(*recovered, None, "stopped before {stop_at:?}");
+        assert_eq!(why.contains("run update"), stop_at == Step::Act, "stopped before {stop_at:?}: {why}");
         // Before the act the old generation is still at the name, with the write; after it the built one is.
         let at_name = store.read(copy, "late.txt");
         assert_eq!(at_name.is_some(), stop_at == Step::Act, "stopped before {stop_at:?}");
