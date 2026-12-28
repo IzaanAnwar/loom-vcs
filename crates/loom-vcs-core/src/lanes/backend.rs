@@ -30,11 +30,11 @@ pub trait CopyBackend {
     /// runs again asks again.
     fn place_for(&mut self, copy: CopyId, name: &str) -> Result<Binding>;
     /// The per-copy lock: held across every change to the copy, released when dropped or when its process dies. It
-    /// makes the copy's private area directory if it is gone, but never a journal: a journal that is gone
-    /// reads as `Unknown`. Past `until`, returns `Error::Busy`; with no `until`, waits as long as it takes.
+    /// never makes a journal: a journal that is gone reads as `Unknown`, and the save that reads so makes it again.
+    /// Past `until`, returns `Error::Busy`; with no `until`, waits as long as it takes.
     fn lock_copy(&mut self, place: &Binding, until: Option<Instant>) -> Result<Box<dyn CopyLock>>;
-    /// Makes the copy's save journal (`FileJournal::make`), only adding: a journal already there is left as it is.
-    /// Only a create calls this, under the copy lock and before the copy is at its name, so no hook has appended yet.
+    /// Makes the copy's save journal (`FileJournal::make`), trusted, only where none is: a journal already there is
+    /// left as it is, and without its token it stays `Unknown`. Only a create calls this, under the copy lock.
     fn make_journal(&mut self, place: &Binding) -> Result<()>;
     /// The copy's save journal, in its private area. Only opens: nothing is made or locked here, so a hook appends
     /// before it waits for the copy. The journal's own lock is waited for until `until` at most (`FileJournal::until`).

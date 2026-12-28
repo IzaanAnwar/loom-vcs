@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::fs::OpenOptions;
 
 use super::*;
 
@@ -116,8 +117,8 @@ fn only_an_empty_set_appends_nothing() {
     assert!(file_len(dir.path()) > len);
 }
 
-/// A torn tail reads as `Unknown`, since the entry it held may be lost; the next append cuts it and puts an
-/// `Unknown` in its place, and the clear after a walk empties the journal.
+/// A torn tail reads as `Unknown`, since the entry it held may be lost. That read resets the journal, which reads as
+/// `Unknown` until the save that reset it clears, and then holds only what was appended since.
 #[test]
 fn a_torn_tail_forces_unknown_and_is_cut() {
     let dir = tempfile::tempdir().unwrap();
@@ -138,7 +139,7 @@ fn a_torn_tail_forces_unknown_and_is_cut() {
 }
 
 /// A journal written in another boot reads as `Unknown`, since a plain flush may not have reached the disk
-/// before the power went; the clear after the walk starts it again in this boot.
+/// before the power went; the read resets it in this boot.
 #[test]
 fn a_journal_from_another_boot_forces_unknown() {
     let dir = tempfile::tempdir().unwrap();
@@ -154,27 +155,22 @@ fn a_journal_from_another_boot_forces_unknown() {
 }
 
 /// A journal that is gone, or empty, reads as `Unknown`: a power cut took it, and what it held, with the name or
-/// the bytes of the file that made it.
+/// the bytes of the file that made it. Only the save that read so walks: once it clears, the journal reads nothing.
 #[test]
-fn a_journal_that_is_gone_or_empty_forces_unknown() {
+fn a_journal_that_is_gone_or_empty_forces_unknown_for_one_save() {
     let dir = tempfile::tempdir().unwrap();
     let mut journal = FileJournal::at(dir.path());
-    assert_eq!(journal.open().unwrap().dirty, Dirty::Unknown);
-    let read = journal.open().unwrap();
-    journal.clear_through(&read.through).unwrap();
-    let read = journal.open().unwrap();
-    assert_eq!(
-        read.dirty,
-        Dirty::Unknown,
-        "a clear cannot tell a header lost before the save read from one lost after"
-    );
-    journal.clear_through(&read.through).unwrap();
-    assert!(journal.open().unwrap().dirty.is_nothing());
-    std::fs::write(dir.path().join(JOURNAL), "").unwrap();
-    assert_eq!(journal.open().unwrap().dirty, Dirty::Unknown);
+    let losses: [fn(&Path); 2] = [|_| {}, |dir| std::fs::write(dir.join(JOURNAL), "").unwrap()];
+    for lose in losses {
+        lose(dir.path());
+        let read = journal.open().unwrap();
+        assert_eq!(read.dirty, Dirty::Unknown);
+        journal.clear_through(&read.through).unwrap();
+        assert!(journal.open().unwrap().dirty.is_nothing());
+    }
 }
 
-/// A damaged header reads as `Unknown`, and an append after it starts the journal again with an `Unknown` first.
+/// A damaged header reads as `Unknown`, and an append after the read that reset it still reads as `Unknown` with it.
 #[test]
 fn a_damaged_header_forces_unknown() {
     let dir = tempfile::tempdir().unwrap();
@@ -215,7 +211,7 @@ fn a_clear_drops_nothing_of_a_journal_made_again_since_its_read() {
     std::fs::remove_file(dir.path().join(JOURNAL)).unwrap();
     journal.append(&paths(1, &["b.txt"])).unwrap();
     journal.clear_through(&read.through).unwrap();
-    assert_eq!(journal.open().unwrap().dirty, Dirty::Unknown, "the Unknown the lost header left is still open");
+    assert_eq!(journal.open().unwrap().dirty, Dirty::Unknown, "the lost journal still reads as Unknown");
 }
 
 /// A boot name longer than a header holds is cut to fit where the journal is made and where it is read, so the
@@ -229,28 +225,18 @@ fn a_boot_name_longer_than_a_header_holds_still_reads_as_this_boot() {
     assert_eq!(FileJournal::in_boot(dir.path(), &boot).open().unwrap().dirty, paths(1, &["a.txt"]));
 }
 
-/// An append that cannot have the lock by its deadline leaves a mark and is busy. The mark reads as `Unknown` until a
-/// save that read it clears; a mark left after that read stays.
+/// An append that cannot have the lock by its deadline takes the journal's trust away and is busy. The journal reads as
+/// `Unknown`; the save that read so reset it, so once that save clears, the journal reads only what came after.
 #[test]
-fn an_append_past_its_deadline_leaves_a_mark_that_reads_as_unknown_until_cleared() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut journal = FileJournal::make(dir.path()).unwrap();
-    let busy = |dir: &Path| {
-        let lock = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK)).unwrap();
-        lock.lock().unwrap();
-        let soon = Some(std::time::Instant::now() + std::time::Duration::from_millis(50));
-        let appended = FileJournal::at(dir).until(soon).append(&paths(1, &["a.txt"]));
-        assert!(matches!(appended, Err(Error::Busy(_))), "{appended:?}");
-    };
-    busy(dir.path());
+fn an_append_past_its_deadline_leaves_the_journal_unknown_until_the_save_that_read_so_clears() {
+    let (_root, dir) = journal_dir();
+    let mut journal = FileJournal::at(&dir);
+    timed_out_append(&dir, "a.txt");
     let read = journal.open().unwrap();
     assert_eq!(read.dirty, Dirty::Unknown);
-    busy(dir.path());
+    journal.append(&paths(1, &["b.txt"])).unwrap();
     journal.clear_through(&read.through).unwrap();
-    let read = journal.open().unwrap();
-    assert_eq!(read.dirty, Dirty::Unknown, "the mark left after the read stays");
-    journal.clear_through(&read.through).unwrap();
-    assert!(journal.open().unwrap().dirty.is_nothing());
+    assert_eq!(journal.open().unwrap().dirty, paths(1, &["b.txt"]));
 }
 
 /// Where the system names the boot, a power cut can only leave a journal that reads as `Unknown`, so nothing is
@@ -264,19 +250,18 @@ fn the_journal_flushes_only_where_the_boot_is_not_named() {
 }
 
 /// Making a journal only adds one: a create run again, or one recovery finishes, leaves a journal that is already
-/// there as it is, entries and all. The marks directory is made with it.
+/// there as it is, entries and all.
 #[test]
 fn making_a_journal_where_one_is_leaves_it_as_it_is() {
     let dir = tempfile::tempdir().unwrap();
     let mut journal = FileJournal::make(dir.path()).unwrap();
-    assert!(dir.path().join(MARKS).is_dir(), "the marks directory is made with the journal");
     journal.append(&paths(1, &["a.txt"])).unwrap();
     FileJournal::make(dir.path()).unwrap();
     assert_eq!(journal.open().unwrap().dirty, paths(1, &["a.txt"]));
 }
 
 /// A journal whose directory is gone reads as `Unknown`, and an append there writes nothing: the loss already says
-/// that anything may have changed, and nothing but a copy's creation makes a journal.
+/// that anything may have changed. Only the save that reads so makes the directory again, and resets the journal.
 #[test]
 fn a_journal_whose_directory_is_gone_reads_as_unknown_and_an_append_makes_nothing() {
     let parent = tempfile::tempdir().unwrap();
@@ -290,17 +275,75 @@ fn a_journal_whose_directory_is_gone_reads_as_unknown_and_an_append_makes_nothin
     assert_eq!(journal.open().unwrap().dirty, Dirty::Unknown);
 }
 
-/// A journal whose marks directory is gone reads as `Unknown`: a mark it held may be gone with it. The save that read
-/// so walked the copy, so its clear makes the directory again, and the save after it reads nothing.
+/// A journal whose token is gone, holds something else, or names another journal reads as `Unknown`. The read
+/// resets it under an id it did not see, and the save that read so is the only one that walks.
 #[test]
-fn a_journal_without_its_marks_directory_reads_as_unknown_until_the_save_that_read_so_clears() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut journal = FileJournal::make(dir.path()).unwrap();
-    std::fs::remove_dir(dir.path().join(MARKS)).unwrap();
+fn a_journal_its_token_does_not_vouch_for_reads_as_unknown_for_one_save() {
+    /// What `journal.ok` holds instead, for the journal with that id; `None` removes it.
+    type Token = fn(u64) -> Option<Vec<u8>>;
+    let tokens: [Token; 4] = [
+        |_| None,
+        |_| Some(vec![]),
+        |id| Some(id.to_be_bytes()[..4].to_vec()),
+        |id| Some((id ^ 1).to_be_bytes().to_vec()),
+    ];
+    for token in tokens {
+        let (_root, dir) = journal_dir();
+        let mut journal = FileJournal::at(&dir);
+        journal.append(&paths(1, &["a.txt"])).unwrap();
+        let id = journal.open().unwrap().through.journal.unwrap();
+        match token(id) {
+            None => std::fs::remove_file(dir.join(TOKEN)).unwrap(),
+            Some(bytes) => std::fs::write(dir.join(TOKEN), bytes).unwrap(),
+        }
+        let read = journal.open().unwrap();
+        assert_eq!(read.dirty, Dirty::Unknown);
+        assert_ne!(read.through.journal, Some(id), "a reset takes an id it did not read");
+        journal.clear_through(&read.through).unwrap();
+        assert!(journal.open().unwrap().dirty.is_nothing());
+    }
+}
+
+/// A hook that finds the journal untrusted appends nothing and removes the token: should a power cut undo the loss
+/// that made it untrusted, the journal still reads as `Unknown`.
+#[test]
+fn an_append_to_an_untrusted_journal_removes_its_token() {
+    let (_root, dir) = journal_dir();
+    let lost = std::fs::read(dir.join(JOURNAL)).unwrap();
+    std::fs::remove_file(dir.join(JOURNAL)).unwrap();
+    FileJournal::at(&dir).append(&paths(1, &["a.txt"])).unwrap();
+    assert!(!dir.join(TOKEN).exists());
+    std::fs::write(dir.join(JOURNAL), lost).unwrap();
+    assert!(covers(&dir, "a.txt"));
+}
+
+/// A read that cannot reset an untrusted journal, here in a directory it may not write, reads as `Unknown` with
+/// nothing to clear: the save walks, and the journal stays untrusted for the next one.
+#[cfg(unix)]
+#[test]
+fn a_read_that_cannot_reset_the_journal_walks_and_clears_nothing() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_root, dir) = journal_dir();
+    std::fs::remove_file(dir.join(TOKEN)).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let mut journal = FileJournal::at(&dir);
     let read = journal.open().unwrap();
-    assert_eq!(read.dirty, Dirty::Unknown);
     journal.clear_through(&read.through).unwrap();
-    assert!(journal.open().unwrap().dirty.is_nothing());
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!((read.dirty, read.through.journal), (Dirty::Unknown, None));
+    assert_eq!(journal.open().unwrap().dirty, Dirty::Unknown);
+}
+
+/// A link in place of the journal's directory is refused: an append through it fails, and a read through it walks.
+#[cfg(unix)]
+#[test]
+fn a_link_in_place_of_the_journal_directory_is_refused() {
+    let (root, dir) = journal_dir();
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    let mut journal = FileJournal::at(&link);
+    assert!(journal.append(&paths(1, &["a.txt"])).is_err());
+    assert_eq!(journal.open().unwrap().through.journal, None);
 }
 
 /// The journal's lock held, as another process's append or clear holds it, until dropped.

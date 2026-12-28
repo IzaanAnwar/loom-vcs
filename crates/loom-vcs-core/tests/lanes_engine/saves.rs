@@ -189,6 +189,15 @@ fn a_save_that_meets_a_pending_publish_builds_nothing_and_defers<H: TestHistory>
     }
 }
 
+/// What a journal locks: its directory, or on Windows `journal.lock` in it.
+fn journal_lock(dir: &Path) -> std::fs::File {
+    if cfg!(windows) {
+        std::fs::File::options().create(true).truncate(false).write(true).open(dir.join("journal.lock")).unwrap()
+    } else {
+        std::fs::File::open(dir).unwrap()
+    }
+}
+
 /// A save waits for its journal's lock within its budget, then defers. What its caller said was written is not
 /// lost: the next save walks the copy.
 #[test]
@@ -203,8 +212,7 @@ fn a_held_journal_lock_defers_a_save_within_its_budget() {
     store.write(copy, "b.txt", "2");
     let hint = written(&mut store, copy, &["a.txt"]);
 
-    let lock = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join("journal.lock"));
-    let lock = lock.unwrap();
+    let lock = journal_lock(&dir);
     lock.lock().unwrap();
     let holder = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(3));

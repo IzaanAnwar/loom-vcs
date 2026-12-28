@@ -31,7 +31,7 @@ impl CopyBackend for State {
     }
 
     /// One process holds memory, so a held lock is never let go during a wait: a bounded one is busy at once. The
-    /// holder makes the copy's area if it is gone, and with journal files its directory, but never a journal.
+    /// holder makes the copy's area if it is gone, but never a journal or its directory: a save's read makes those.
     fn lock_copy(&mut self, place: &Binding, until: Option<Instant>) -> Result<Box<dyn CopyLock>> {
         let number = number_of(place)?;
         let lock = match (take_lock(&self.locked, number, "copy"), until) {
@@ -39,9 +39,6 @@ impl CopyBackend for State {
             (lock, _) => lock?,
         };
         self.areas.entry(number).or_default();
-        if let Some(dir) = self.journal_dir(number) {
-            std::fs::create_dir_all(&dir).map_err(Error::io(dir.display()))?;
-        }
         Ok(lock)
     }
 
