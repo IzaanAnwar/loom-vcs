@@ -49,8 +49,9 @@ fn every_row_ends_the_record_within_two_acts() {
     }
 }
 
-/// An act never moves an entry loom did not make off the name, and moves one out of the slot only back to the name,
-/// where loom's own act took it from.
+/// An act never moves an entry loom did not make off the name, and moves one out of the slot only to the name. That is
+/// where loom's own exchange took it from when the name was taken before the act; a replacement of the slot after the
+/// act leaves the same evidence, and then the entry goes to the name, where its maker sees it.
 #[test]
 fn an_act_moves_a_foreign_entry_only_back_to_the_name() {
     for (kind, found) in every_evidence() {

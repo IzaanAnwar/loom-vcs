@@ -56,6 +56,10 @@ pub fn decide(kind: PendingKind, found: Evidence) -> Recovery {
 
         (PendingKind::Update, Next, Prior) => Recovery::Finish(None),
         (PendingKind::Update, Prior, Next) => Recovery::PublishAgain,
+        // Read as a name taken before the act, whose entry the exchange carried into the slot: the swap puts it back
+        // at the name. The prior generation replaced in its slot after the act leaves the same evidence, and then the
+        // swap moves that entry to the name. No identity tells the two apart, so loom settles toward what a person
+        // sees at their copy's name.
         (PendingKind::Update, Next, Foreign) => Recovery::SwapBackThenRetireNext(Obstruction::ForeignInSlot),
         (PendingKind::Update, Foreign, Next) => Recovery::RetireNext(Obstruction::ForeignAtName),
         (PendingKind::Update, Absent, Next) => Recovery::RetireNext(Obstruction::RootMissing),
