@@ -18,6 +18,14 @@
 //!
 //! The lock is waited for until a deadline at most. An append that cannot have it by then leaves a mark instead: a file
 //! of its own in `journal.unknown/`, made without the lock, which reads as `Unknown` until a save that read it clears.
+//!
+//! Missing means unknown. Only a copy's creation makes a journal (`FileJournal::make`), and it only adds one: the
+//! marks directory first, then the journal, each only where none is. Nothing else writes a journal or a directory that
+//! says "nothing changed": a journal, its directory or its marks directory that is gone reads as `Unknown`, and an
+//! append into a directory that is gone writes nothing, since the loss already says as much. The known state comes
+//! back only through the save that read the loss and walked the copy: its clear writes the journal again with an
+//! `Unknown` in place of what was lost, and makes the marks directory again, so the save after it walks once more and
+//! then reads what hooks append.
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -48,6 +56,8 @@ pub struct Through {
     pub(crate) below: u64,
     /// The marks the read saw, by file name.
     pub(crate) marks: Vec<String>,
+    /// Whether the read found the marks directory gone, so its save walked and its clear may make it again.
+    pub(crate) marks_lost: bool,
 }
 
 /// Where a copy's save journal lives.
@@ -94,15 +104,25 @@ impl FileJournal {
         Self { until, ..self }
     }
 
-    /// Makes an empty journal in `dir`, for a copy made there. A journal that is not there later, or is empty, was lost
-    /// to a power cut, and reads as `Unknown`.
+    /// Makes `dir` and an empty journal in it, for a copy made there; only the copy's creation calls this. A journal
+    /// that is not there later, or is empty, was lost, and reads as `Unknown`.
     pub fn make(dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(dir).map_err(Error::io(dir.display()))?;
         Self::at(dir).made()
     }
 
-    /// Writes an empty journal where this one is, as read in its boot.
+    /// Makes an empty journal where this one is, as read in its boot, only adding: under the lock, the marks directory
+    /// first and then the journal, each only where none is. A create run again, or finished by a recovery, so leaves
+    /// a journal hooks already append to as it is; a death between the two leaves no journal, which reads as unknown.
     pub fn made(self) -> Result<Self> {
-        self.replace(random_id(), 0, &[])?;
+        self.locked(|journal| match journal {
+            Some(_) => Ok(()),
+            None => {
+                self.make_marks_dir()?;
+                self.replace(random_id(), 0, &[])
+            }
+        })?
+        .ok_or_else(|| Error::NotFound(format!("the journal's directory {}", self.dir.display())))?;
         Ok(self)
     }
 
@@ -110,37 +130,32 @@ impl FileJournal {
         self.dir.join(JOURNAL)
     }
 
-    /// Holds the journal's lock while `f` runs on the file now at `journal`, made if there is none.
-    fn locked<T>(&self, f: impl FnOnce(&mut File) -> Result<T>) -> Result<T> {
+    /// Holds the journal's lock while `f` runs on the file now at `journal`, `None` when there is none; nothing is
+    /// made. `None` without running `f` when the directory itself is gone, as no lock can be taken there.
+    fn locked<T>(&self, f: impl FnOnce(Option<&mut File>) -> Result<T>) -> Result<Option<T>> {
         let lock_path = self.dir.join(LOCK);
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .map_err(Error::io(lock_path.display()))?;
+        let lock = match OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path) {
+            Err(e) if e.kind() == ErrorKind::NotFound && !self.dir.exists() => return Ok(None),
+            lock => lock.map_err(Error::io(lock_path.display()))?,
+        };
         locks::lock_until(&lock, true, &lock_path, self.until, || {
             Error::Busy(format!("the save journal in {} stayed locked", self.dir.display()))
         })?;
         let path = self.path();
-        let made = !path.exists();
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(Error::io(path.display()))?;
-        if made {
-            self.sync_dir(&self.dir)?;
+        match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(mut file) => f(Some(&mut file)).map(Some),
+            Err(e) if e.kind() == ErrorKind::NotFound => f(None).map(Some),
+            Err(e) => Err(Error::io(path.display())(e)),
         }
-        f(&mut file)
     }
 
-    fn read(&self, file: &mut File) -> Result<Parsed> {
+    /// The journal as parsed in this boot; a journal that is not there parses as one with no header.
+    fn read(&self, file: Option<&mut File>) -> Result<Parsed> {
         let mut bytes = vec![];
-        file.seek(SeekFrom::Start(0)).map_err(Error::io(self.path().display()))?;
-        file.read_to_end(&mut bytes).map_err(Error::io(self.path().display()))?;
+        if let Some(file) = file {
+            file.seek(SeekFrom::Start(0)).map_err(Error::io(self.path().display()))?;
+            file.read_to_end(&mut bytes).map_err(Error::io(self.path().display()))?;
+        }
         Ok(Parsed::parse(&bytes, &self.boot))
     }
 
@@ -187,32 +202,51 @@ impl FileJournal {
     }
 
     /// Leaves a mark that reads as `Unknown` until a save that read it clears it: made without the lock, under a name
-    /// no other mark has.
+    /// no other mark has. The marks directory is made if it is gone, since a mark only adds `Unknown`; a mark is not
+    /// left where the journal's directory itself is gone, which reads as `Unknown` already.
     fn mark_unknown(&self) -> Result<()> {
         let dir = self.dir.join(MARKS);
-        std::fs::create_dir_all(&dir).map_err(Error::io(dir.display()))?;
+        match std::fs::create_dir(&dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(Error::io(dir.display())(e)),
+            _ => {}
+        }
         let mark = dir.join(format!("{:016x}", random_id()));
         File::create_new(&mark).map_err(Error::io(mark.display()))?;
         self.sync_dir(&dir)?;
         self.sync_dir(&self.dir)
     }
 
-    /// The marks left so far, by file name.
-    fn marks(&self) -> Result<Vec<String>> {
+    /// Makes the marks directory where it is gone. Only the copy's creation and a clear whose save read it gone call
+    /// this: an empty marks directory says no mark was left.
+    fn make_marks_dir(&self) -> Result<()> {
+        let dir = self.dir.join(MARKS);
+        match std::fs::create_dir(&dir) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+            made => {
+                made.map_err(Error::io(dir.display()))?;
+                self.sync_dir(&self.dir)
+            }
+        }
+    }
+
+    /// The marks left so far, by file name; `None` when the marks directory is gone, and a mark with it may be.
+    fn marks(&self) -> Result<Option<Vec<String>>> {
         let dir = self.dir.join(MARKS);
         let entries = match std::fs::read_dir(&dir) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             entries => entries.map_err(Error::io(dir.display()))?,
         };
         let names = entries.map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()));
-        names.collect::<std::io::Result<Vec<_>>>().map_err(Error::io(dir.display()))
+        names.collect::<std::io::Result<Vec<_>>>().map(Some).map_err(Error::io(dir.display()))
     }
 
     fn clear_marks(&self, marks: &[String]) -> Result<()> {
-        if marks.is_empty() {
+        let dir = self.dir.join(MARKS);
+        // Marks gone with their directory went with it: there is nothing left to remove.
+        if marks.is_empty() || !dir.exists() {
             return Ok(());
         }
-        let dir = self.dir.join(MARKS);
         for mark in marks {
             let path = dir.join(mark);
             if let Err(e) = std::fs::remove_file(&path)
@@ -230,8 +264,8 @@ impl Journal for FileJournal {
         if dirty.is_nothing() {
             return Ok(());
         }
-        let appended = self.locked(|file| {
-            let parsed = self.read(file)?;
+        let appended = self.locked(|mut file| {
+            let parsed = self.read(file.as_deref_mut())?;
             let number = parsed.next;
             if !parsed.trusted() {
                 // What a torn entry or another boot's entries said may be lost: an `Unknown` first makes the next
@@ -242,7 +276,8 @@ impl Journal for FileJournal {
                 entries.push(Entry { number: number + 1, dirty: dirty.clone() });
                 return self.replace(id, number + 2, &entries);
             }
-            let path = self.path();
+            // Trusted, so the file is there: a journal that is not parses as torn.
+            let (path, file) = (self.path(), file.ok_or_else(|| Error::Bug("a trusted journal with no file".into()))?);
             file.seek(SeekFrom::Start(parsed.end as u64)).map_err(Error::io(path.display()))?;
             file.write_all(&Entry { number, dirty: dirty.clone() }.encode()).map_err(Error::io(path.display()))?;
             self.sync_file(&path)
@@ -252,21 +287,35 @@ impl Journal for FileJournal {
                 self.mark_unknown()?;
                 Err(Error::Busy(why))
             }
-            appended => appended,
+            // A directory that is gone already reads as `Unknown`: nothing to add.
+            appended => appended.map(|_| ()),
         }
     }
 
     fn open(&mut self) -> Result<OpenEntries> {
-        self.locked(|file| {
+        let lost = || OpenEntries {
+            dirty: Dirty::Unknown,
+            through: Through { journal: None, below: 0, marks: vec![], marks_lost: true },
+        };
+        let read = self.locked(|file| {
             let parsed = self.read(file)?;
-            let marks = self.marks()?;
-            let dirty = if marks.is_empty() { parsed.dirty() } else { Dirty::Unknown };
-            Ok(OpenEntries { dirty, through: Through { journal: parsed.id, below: parsed.next, marks } })
-        })
+            let (dirty, marks, marks_lost) = match self.marks()? {
+                Some(marks) if marks.is_empty() => (parsed.dirty(), marks, false),
+                Some(marks) => (Dirty::Unknown, marks, false),
+                None => (Dirty::Unknown, vec![], true),
+            };
+            Ok(OpenEntries { dirty, through: Through { journal: parsed.id, below: parsed.next, marks, marks_lost } })
+        })?;
+        Ok(read.unwrap_or_else(lost))
     }
 
     fn clear_through(&mut self, through: &Through) -> Result<()> {
+        // A directory that is gone has nothing to clear; the next save reads it as `Unknown` and walks.
         self.locked(|file| {
+            // The save read the marks directory gone and walked the copy: it may say again that no mark is left.
+            if through.marks_lost {
+                self.make_marks_dir()?;
+            }
             let parsed = self.read(file)?;
             let (id, next, this_boot, torn) = (parsed.id, parsed.next, parsed.this_boot, parsed.torn);
             let read_this = id.is_some() && id == through.journal;
@@ -302,13 +351,14 @@ enum Flush {
 }
 
 impl fmt::Display for Through {
-    /// The journal's id in hex, or `-`; the number below which the read saw every entry; and the marks it saw.
+    /// The journal's id in hex, or `-`; the number below which the read saw every entry; the marks it saw; and
+    /// whether it found the marks directory lost or kept.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.journal {
             Some(id) => write!(f, "{id:016x}")?,
             None => f.write_str("-")?,
         }
-        write!(f, ":{}:{}", self.below, self.marks.join(","))
+        write!(f, ":{}:{}:{}", self.below, self.marks.join(","), if self.marks_lost { "lost" } else { "kept" })
     }
 }
 
@@ -318,9 +368,15 @@ impl FromStr for Through {
     fn from_str(text: &str) -> Result<Self> {
         let bad = || Error::Refused(format!("{text:?} is not where a journal read ended"));
         let mut parts = text.split(':');
-        let (Some(journal), Some(below), Some(marks), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+        let (Some(journal), Some(below), Some(marks), Some(marks_dir), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
         else {
             return Err(bad());
+        };
+        let marks_lost = match marks_dir {
+            "lost" => true,
+            "kept" => false,
+            _ => return Err(bad()),
         };
         let journal = match journal {
             "-" => None,
@@ -328,7 +384,7 @@ impl FromStr for Through {
         };
         let below = below.parse().map_err(|_| bad())?;
         let marks = marks.split(',').filter(|mark| !mark.is_empty()).map(str::to_string).collect();
-        Ok(Self { journal, below, marks })
+        Ok(Self { journal, below, marks, marks_lost })
     }
 }
 

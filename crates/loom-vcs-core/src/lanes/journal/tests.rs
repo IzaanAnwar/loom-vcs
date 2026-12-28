@@ -224,7 +224,7 @@ fn a_clear_drops_nothing_of_a_journal_made_again_since_its_read() {
 fn a_boot_name_longer_than_a_header_holds_still_reads_as_this_boot() {
     let dir = tempfile::tempdir().unwrap();
     let boot = [b'b'; 300];
-    FileJournal::in_boot(dir.path(), &boot).replace(1, 0, &[]).unwrap();
+    FileJournal::in_boot(dir.path(), &boot).made().unwrap();
     FileJournal::in_boot(dir.path(), &boot).append(&paths(1, &["a.txt"])).unwrap();
     assert_eq!(FileJournal::in_boot(dir.path(), &boot).open().unwrap().dirty, paths(1, &["a.txt"]));
 }
