@@ -37,6 +37,8 @@ pub trait Disk: Clone + Sized {
     fn plant_prune(&self, place: &Binding, files: &[(&str, &[u8])]) -> Result<()>;
     /// Another process moves a generation out of the copy's area; returns whether it found it there.
     fn move_away(&self, place: &Binding, generation: &Binding) -> Result<bool>;
+    /// Another process moves a generation it holds into a slot path, never over anything.
+    fn put_in_slot(&self, place: &Binding, slot: GenId, generation: &Binding) -> Result<()>;
     /// No read of `path` in `generation` can open it from now on.
     fn make_unreadable(&self, generation: &Binding, path: &str) -> Result<()>;
     /// Another process moves whatever is at a slot path away and puts its own entry there.
@@ -96,6 +98,10 @@ impl Disk for Outside {
 
     fn move_away(&self, place: &Binding, generation: &Binding) -> Result<bool> {
         Outside::move_away(self, place, generation)
+    }
+
+    fn put_in_slot(&self, place: &Binding, slot: GenId, generation: &Binding) -> Result<()> {
+        Outside::put_in_slot(self, place, slot, generation)
     }
 
     fn make_unreadable(&self, generation: &Binding, path: &str) -> Result<()> {

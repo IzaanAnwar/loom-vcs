@@ -213,6 +213,16 @@ impl CopyBackend for DiskBackend {
         self.remove_retired_root(place, root.held()?, generation)
     }
 
+    /// Strikes the build from the area's build log, only while the log names it with this generation's identity.
+    fn forget_build(&mut self, place: &Binding, generation: &Gen) -> Result<()> {
+        let copy = self.copy(place)?;
+        let identity = binding::identity_of(&generation.binding)?;
+        if copy.area.build_log()?.get(&generation.id) == Some(&Some(identity)) {
+            copy.area.strike(generation.id, &identity)?;
+        }
+        Ok(())
+    }
+
     fn size(&mut self, generation: &Gen) -> Result<Size> {
         self.generation_size(generation)
     }

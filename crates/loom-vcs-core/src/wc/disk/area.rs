@@ -3,7 +3,8 @@
 //!
 //! An area is made whole under a temporary name and renamed into place, so it never exists without its id. The build
 //! log gets a generation's number, flushed, before its slot is made, and the slot's identity after: a slot whose
-//! number is not logged with its identity is never taken for loom's, because loom cannot show it made it.
+//! number is not logged with its identity is never taken for loom's, because loom cannot show it made it. The log is
+//! only appended to: a build loom forgets gets a line of its own that strikes it.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CStr, CString};
@@ -27,6 +28,8 @@ const ID_FILE: &CStr = c"id";
 const LOCK: &CStr = c"lock";
 const PRUNE_LOCK: &CStr = c"prune.lock";
 const LOG: &CStr = c"builds.log";
+/// Marks a build log line that strikes the build it names.
+const STRUCK: char = '-';
 pub const SETTLED: &CStr = c"settled";
 pub const SETTLED_NEXT: &CStr = c"settled.next";
 /// The waits, in milliseconds, before each try at a lock: about a tenth of a second in all, far longer than a child takes to start its
@@ -168,8 +171,19 @@ impl Area {
         file.write_all(line.as_bytes()).and_then(|()| file.sync_all()).map_err(Error::io("write the build log"))
     }
 
-    /// The build log: each logged number, with the identity its slot was made with if that was logged too. A torn
-    /// line is skipped, which only ever makes an entry foreign.
+    /// Appends that the build of `generation` with `identity` is no longer loom's, and flushes the log: from then on
+    /// the number reads as never logged, so an entry with that identity is foreign wherever it turns up.
+    pub fn strike(&self, generation: GenId, identity: &Identity) -> Result<()> {
+        let mut bytes = vec![];
+        identity.encode(&mut bytes);
+        let line = format!("{generation} {STRUCK}{}\n", hex(&bytes));
+        let mut file = self.dir.append_at(LOG, 0o600).map_err(Error::io("open the build log"))?;
+        file.write_all(line.as_bytes()).and_then(|()| file.sync_all()).map_err(Error::io("write the build log"))
+    }
+
+    /// The build log: each logged number, with the identity its slot was made with if that was logged too, and none
+    /// that a later line struck. A torn line is skipped, which only ever makes an entry foreign, or keeps a struck
+    /// build loom's until the prune that struck it runs again.
     pub fn build_log(&self) -> Result<BTreeMap<GenId, Option<Identity>>> {
         let mut text = String::new();
         match self.dir.open_file_at(LOG) {
@@ -181,7 +195,15 @@ impl Area {
         for line in text.lines() {
             let mut parts = line.split(' ');
             let Some(Ok(number)) = parts.next().map(str::parse::<u64>) else { continue };
-            let identity = parts.next().and_then(unhex).and_then(|b| Identity::decode(&b).ok());
+            let field = parts.next();
+            if let Some(struck) = field.and_then(|f| f.strip_prefix(STRUCK)) {
+                let struck = unhex(struck).and_then(|b| Identity::decode(&b).ok());
+                if struck.is_some() && log.get(&GenId(number)) == Some(&struck) {
+                    log.remove(&GenId(number));
+                }
+                continue;
+            }
+            let identity = field.and_then(unhex).and_then(|b| Identity::decode(&b).ok());
             let known = log.entry(GenId(number)).or_insert(None);
             if identity.is_some() {
                 *known = identity;
@@ -349,6 +371,23 @@ mod tests {
         let err = sys::without_exchange(|| Area::open_or_make(&scratch.path().join("area"))).err().expect("refused");
         assert!(matches!(&err, Error::Refused(why) if why.contains("cannot exchange two names")), "{err:?}");
         assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0, "nothing made");
+    }
+
+    #[test]
+    fn a_struck_build_reads_as_never_logged_and_only_for_the_identity_it_names() {
+        let scratch = tempfile::tempdir().unwrap();
+        let area = Area::open_or_make(&scratch.path().join("area")).unwrap();
+        let made = |ino| Identity { area: area.id, ino, birth: sys::Time { sec: 1, nsec: 2 } };
+        area.log(GenId(3), None).unwrap();
+        area.log(GenId(3), Some(&made(30))).unwrap();
+        area.log(GenId(4), Some(&made(40))).unwrap();
+
+        area.strike(GenId(3), &made(31)).unwrap();
+        assert_eq!(area.build_log().unwrap().get(&GenId(3)), Some(&Some(made(30))), "another identity strikes nothing");
+        area.strike(GenId(3), &made(30)).unwrap();
+        let log = area.build_log().unwrap();
+        assert_eq!(log.get(&GenId(3)), None);
+        assert_eq!(log.get(&GenId(4)), Some(&Some(made(40))), "only the build it names");
     }
 
     #[test]

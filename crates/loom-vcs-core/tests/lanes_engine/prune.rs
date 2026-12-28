@@ -298,7 +298,7 @@ fn a_generation_pruned_as_missing_that_comes_back_is_foreign<D: Disk>() {
 
     store.outside.put_in_slot(&place, built_in, &old).unwrap();
     let report = store.lanes().update(copy).unwrap();
-    let found = report.found.iter().find(|f| f.binding == old);
+    let found = report.found.iter().find(|f| store.backend.same_entry(&f.binding, &old).unwrap());
     assert!(found.is_some_and(|f| f.backup.is_some()), "{report:?}");
     assert!(report.backups.iter().any(|b| b.why == Why::Foreign), "{report:?}");
     assert!(store.retired(copy).is_empty(), "never recorded as loom's: {:?}", store.retired(copy));

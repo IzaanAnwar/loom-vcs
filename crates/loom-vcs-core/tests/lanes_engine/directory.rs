@@ -176,6 +176,16 @@ impl Disk for Directory {
         Ok(true)
     }
 
+    fn put_in_slot(&self, place: &Binding, slot: GenId, generation: &Binding) -> Result<()> {
+        let from = self.generation(generation);
+        let to = DiskBackend::slot_path(place, slot)?;
+        if !to.exists() {
+            std::fs::rename(&from, &to).unwrap();
+            self.moved.borrow_mut().retain(|(moved, _)| moved != generation);
+        }
+        Ok(())
+    }
+
     fn make_unreadable(&self, generation: &Binding, path: &str) -> Result<()> {
         let file = self.generation(generation).join(path);
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
