@@ -1,10 +1,12 @@
 //! The lane engine: creating, updating and archiving copies, recovering an interrupted publish, and pruning retired
 //! generations when a person or an agent asks, over any `History` and `CopyBackend`.
 //!
-//! Every operation is a run of steps in the order the model checker proved (`tests/lane_model`), and every decision is
-//! one of the `decide` functions the model calls. A run can stop after any step, as a killed process does; the next
-//! operation on the copy cleans its area and recovers first.
+//! Every operation is a run of steps, and every decision is one of the `decide` functions. The model in
+//! `tests/lane_model` calls the same functions from its own copy of the steps, and the paths it finds are replayed step
+//! by step on this engine; engine tests cover what the model's copy of the steps does not reach. A run can stop after
+//! any step, as a killed process does; the next operation on the copy cleans its area and recovers first.
 
+mod abandon;
 mod area;
 mod close;
 mod costs;
@@ -35,8 +37,12 @@ pub use self::run::{Paused, Run, Step};
 pub struct Report {
     /// A generation was published at the copy's name.
     pub published: bool,
-    /// What stopped the copy, or what a finished publish found. The copy is left for a person.
+    /// What stopped this operation, or what its own publish found as it finished. Nothing stores it: the next
+    /// operation observes the copy again, and `Lanes::abandon` ends what no operation can finish.
     pub obstruction: Option<Obstruction>,
+    /// What finishing an earlier run's publish found, such as an entry another process put in a slot loom left. It is
+    /// a finding, not a stop: the operation asked for runs after it, and stops only on what blocks it.
+    pub recovered: Option<Obstruction>,
     /// Entries loom did not make, found in the copy's area: kept, captured into backups and recorded.
     pub found: Vec<Found>,
     /// What became of writes that landed in a retired generation during the publish.
@@ -130,6 +136,14 @@ impl<'a> Lanes<'a> {
     /// Closes the copy: its edits are carried into the change, the copy leaves its name, and the name is free again.
     pub fn archive(&mut self, copy: CopyId) -> Result<Report> {
         self.start(copy, Op::Archive)?.finish()
+    }
+
+    /// A person's way out of what no operation can finish: a pending publish that recovery refuses, or a copy whose
+    /// live generation is gone from its name. Nothing is moved: each entry loom did not make is backed up, recorded and
+    /// left where it is, and a generation of loom's retires only where it is found by identity. The pending publish is
+    /// dropped; with none of loom's generations at the name, the copy is archived and its name is free again.
+    pub fn abandon(&mut self, copy: CopyId) -> Result<Report> {
+        abandon::abandon(self.history, self.backend, copy)
     }
 
     /// An operation as single steps, for a caller that stops between them.

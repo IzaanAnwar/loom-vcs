@@ -15,22 +15,28 @@ use crate::{Error, Result};
 
 impl Run<'_> {
     /// Carries the copy's edits, and what was written into its retired generations, into its change, then decides
-    /// whether there is anything to publish.
+    /// whether there is anything to publish. Nothing to publish ends this publish, not the operation: after a
+    /// recovered one, the operation itself still runs.
     pub(super) fn save(&mut self) -> Result<Option<Step>> {
         let lane = self.lane()?;
         let live = lane.live.clone().ok_or_else(|| Error::Refused("the copy has no live generation".into()))?;
         let written = self.backend.written(&lane.place)?;
         let captured = self.backend.capture(self.history.trees_mut(), &live, &live.seen, Capture::Whole)?;
         let copy = self.state.copy;
-        let (backups, _) = transact::save_following(self.history, Some(&lane.change), |c| {
-            if c.keep(&live.seen, &captured)?.advances_base() && captured != live.seen {
+        let (carried, _, backups) = transact::save_keeping(self.history, Some(&lane.change), |c| {
+            let carried = c.keep(&live.seen, &captured)?.advances_base();
+            if carried && captured != live.seen {
                 let mut lane = c.lane(copy)?;
                 lane.live = Some(Gen { seen: captured.clone(), ..live.clone() });
                 c.put(&lane)?;
             }
-            Ok(c.backups.clone())
+            Ok(carried)
         })?;
         self.state.report.backups.extend(backups);
+        // The live generation's writes are in the change now, so the backend need not list them again.
+        if carried && let Some((_, epoch)) = written.iter().find(|(id, _)| *id == live.id) {
+            self.backend.captured(&live, *epoch)?;
+        }
         let (_, backups) = retired::capture_written(self.history, self.backend, copy, &written)?;
         self.state.report.backups.extend(backups);
         if self.state.kind == PendingKind::Archive {
@@ -44,7 +50,7 @@ impl Run<'_> {
             Err(obstruction) => return Ok(self.stop(obstruction)),
         };
         if target == captured {
-            return Ok(None);
+            return Ok(self.done());
         }
         self.state.target = Some(target);
         Ok(Some(Step::Build))
@@ -94,6 +100,7 @@ impl Run<'_> {
         })?;
         if written {
             self.state.publisher = None;
+            self.state.reacted.clear();
             return Ok(Some(Step::Act));
         }
         self.rebuild(&lane)
@@ -153,8 +160,9 @@ impl Run<'_> {
             c.put(&lane)?;
             Ok(pending.kind)
         })?;
+        self.state.reacted.clear();
         self.state.report.published |= kind != PendingKind::Archive;
-        self.state.report.obstruction = self.state.finish_with.take();
+        self.finish_with_found();
         Ok(if kind == PendingKind::Update { Some(Step::WindowCapture) } else { self.done() })
     }
 
@@ -187,7 +195,8 @@ impl Run<'_> {
             }
             c.put(&lane)
         })?;
-        self.state.report.obstruction = self.state.finish_with.take();
+        self.state.reacted.clear();
+        self.finish_with_found();
         Ok(self.done())
     }
 
@@ -199,6 +208,7 @@ impl Run<'_> {
             c.put(&lane)
         })?;
         self.state.recovering = false;
+        self.state.reacted.clear();
         self.state.kind = kind_of(self.state.op);
         self.state.building = None;
         Ok(Some(Step::Cleanup))
@@ -217,7 +227,7 @@ pub(in crate::lanes::engine) fn abandoned(build: &Gen) -> Retired {
 }
 
 /// A generation leaving the name, or never reaching it, as a retired entry. `slot` is where it now is.
-fn retire(generation: &Gen, slot: GenId, lane: &Lane) -> Retired {
+pub(in crate::lanes::engine) fn retire(generation: &Gen, slot: GenId, lane: &Lane) -> Retired {
     Retired {
         generation: generation.clone(),
         slot,

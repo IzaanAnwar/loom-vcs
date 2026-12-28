@@ -1,11 +1,10 @@
 //! What a copy's retired generations hold on disk, for a person deciding whether to prune.
 
-use super::lane_at;
-use crate::Result;
 use crate::lanes::backend::{CopyBackend, Size};
 use crate::lanes::decide::prune::{Location, State as PruneState};
 use crate::lanes::history::History;
 use crate::lanes::ids::{CopyId, GenId};
+use crate::{Error, Result};
 
 /// One retired generation's cost.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,10 +19,12 @@ pub struct Cost {
 }
 
 /// Each retired generation of the copy, oldest first, with where it is and what it holds. Takes no lock: a prune
-/// running beside it may move or free a generation between the record and the look, which the next call shows.
+/// running beside it may move or free a generation between the record and the look, which the next call shows. The lane
+/// and its retired generations are read from one head, so they belong to one operation.
 pub fn costs(history: &dyn History, backend: &mut dyn CopyBackend, copy: CopyId) -> Result<Vec<Cost>> {
-    let lane = lane_at(history, copy)?;
-    let retired = history.head()?.lanes.retired(history.nodes(), copy)?;
+    let head = history.head()?;
+    let lane = head.lanes.lane(history.nodes(), copy)?.ok_or_else(|| Error::NotFound(format!("copy {copy}")))?;
+    let retired = head.lanes.retired(history.nodes(), copy)?;
     retired
         .into_iter()
         .map(|retired| {

@@ -39,6 +39,9 @@ pub struct MemoryHistory {
     longest_losing: u32,
     /// Changes another writer moves, one just before each coming publish, as if it published first.
     races: Vec<(ChangeId, ChangeTree)>,
+    /// A change another writer moves to a new tree before every publish that does not hold the publisher lock, and how
+    /// many more times it does.
+    moving: Option<(ChangeId, u32)>,
 }
 
 impl MemoryHistory {
@@ -63,6 +66,27 @@ impl MemoryHistory {
     /// each call queues one more.
     pub fn race(&mut self, change: &ChangeId, state: ChangeTree) {
         self.races.push((change.clone(), state));
+    }
+
+    /// Another writer moves `change` to a new tree just before each coming publish that does not hold the publisher
+    /// lock, at most `moves` more times, as on a busy change.
+    pub fn keep_moving(&mut self, change: &ChangeId, moves: u32) {
+        self.moving = Some((change.clone(), moves));
+    }
+
+    fn move_on(&mut self) -> Result<()> {
+        let Some((change, left)) = self.moving.take() else { return Ok(()) };
+        if left == 0 {
+            return Ok(());
+        }
+        let head = self.head()?;
+        if let ChangeTree::One(tree) = self.change_tree(&head, &change)? {
+            let edit = [("moving".to_string(), Some(File::normal(left.to_be_bytes().to_vec())))];
+            let moved = self.trees.edit(&tree, &edit)?;
+            self.set_change(&change, ChangeTree::One(moved));
+        }
+        self.moving = Some((change, left - 1));
+        Ok(())
     }
 
     /// The most publishes that lost their compare in a row before one won.
@@ -127,6 +151,9 @@ impl History for MemoryHistory {
             self.ops.push(*self.latest());
             return Ok(self.lose());
         }
+        if !self.publisher_locked.get() {
+            self.move_on()?;
+        }
         if !self.races.is_empty() && !self.publisher_locked.get() {
             let (change, state) = self.races.remove(0);
             self.set_change(&change, state);
@@ -142,6 +169,11 @@ impl History for MemoryHistory {
         let changes = self.apply(latest.changes, edit.carries)?;
         self.ops.push(Snapshot { lanes: edit.lanes, changes, backups: self.backups.len() });
         self.head().map(|head| Published::Done(Box::new(head)))
+    }
+
+    /// A scan of every backup: the reference history keeps them in a list, where a real one would index them.
+    fn holds_backup(&self, tree: &TreeId) -> Result<bool> {
+        Ok(self.backups().contains(tree))
     }
 
     fn lock_publisher(&mut self) -> Result<Box<dyn PublisherLock>> {

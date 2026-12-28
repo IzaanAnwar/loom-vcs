@@ -19,7 +19,8 @@ pub struct Evidence {
 /// What to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Recovery {
-    /// The act happened: record its result. An obstruction, if any, is reported and stops later publishes.
+    /// The act happened: record its result. An obstruction, if any, is reported; nothing stores it, and the next
+    /// operation observes the copy again.
     Finish(Option<Obstruction>),
     /// The act did not happen: do it again, by exchange for an update and by a no-replace rename otherwise.
     PublishAgain,
@@ -45,20 +46,28 @@ pub fn decide(kind: PendingKind, found: Evidence) -> Recovery {
         (PendingKind::Create, Next, Absent) => Recovery::Finish(None),
         (PendingKind::Create, Absent, Next) => Recovery::PublishAgain,
         (PendingKind::Create, Foreign, Next) => Recovery::RetireNext(Obstruction::ForeignAtName),
-        (PendingKind::Create, Absent | Foreign, Absent) => Recovery::Refuse(Obstruction::RootMissing),
+        (PendingKind::Create, Foreign, Absent) => Recovery::Refuse(Obstruction::RootMissing),
         // The rename left the slot empty, and another process put something there since.
         (PendingKind::Create, Next, Foreign) => Recovery::Finish(Some(Obstruction::ForeignInSlot)),
-        // Before the act something replaced the build in its slot. The same places after the act would need the name
-        // removed and the slot planted, two acts; a fresh build is right either way.
-        (PendingKind::Create, Absent, Foreign) => Recovery::DropNext,
+        // Before the act something removed or replaced the build in its slot, as a reboot does to an area on a volume
+        // it clears. After the act these places need the build removed from the name, and the slot planted too for a
+        // foreign entry there. Nothing of loom's is in either place, so a fresh build is right either way.
+        (PendingKind::Create, Absent, Absent | Foreign) => Recovery::DropNext,
 
         (PendingKind::Update, Next, Prior) => Recovery::Finish(None),
         (PendingKind::Update, Prior, Next) => Recovery::PublishAgain,
+        // Read as a name taken before the act, whose entry the exchange carried into the slot: the swap puts it back
+        // at the name. The prior generation replaced in its slot after the act leaves the same evidence, and then the
+        // swap moves that entry to the name. No identity tells the two apart, so loom settles toward what a person
+        // sees at their copy's name.
         (PendingKind::Update, Next, Foreign) => Recovery::SwapBackThenRetireNext(Obstruction::ForeignInSlot),
         (PendingKind::Update, Foreign, Next) => Recovery::RetireNext(Obstruction::ForeignAtName),
         (PendingKind::Update, Absent, Next) => Recovery::RetireNext(Obstruction::RootMissing),
         (PendingKind::Update, Absent, Prior) => Recovery::Finish(Some(Obstruction::RootMissing)),
         (PendingKind::Update, Prior, Absent | Foreign) => Recovery::DropNext,
+        // The exchange happened, then another process removed the replaced generation from the slot. A finish would
+        // record it as retired where it is not; a person abandons, which keeps the published generation live.
+        (PendingKind::Update, Next, Absent) => Recovery::Refuse(Obstruction::PriorMissing),
         (PendingKind::Update, Foreign, Prior) => Recovery::Finish(Some(Obstruction::ForeignAtName)),
 
         (PendingKind::Archive, Absent, Prior) => Recovery::Finish(None),

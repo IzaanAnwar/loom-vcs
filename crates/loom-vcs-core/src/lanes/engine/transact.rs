@@ -29,7 +29,7 @@ pub(super) enum Saved {
     /// The change is gone, so the capture is kept whole in a backup.
     BackedUp,
     /// The change is divergent: the capture is kept whole in a backup, and its base stays at the last tree that was
-    /// not divergent, so the edits are carried once a person picks a commit (3.2). Until then the generation is kept.
+    /// not divergent, so the edits are carried once a person picks a commit. Until then the generation is kept.
     Frozen,
 }
 
@@ -88,8 +88,19 @@ pub(super) fn save<T>(history: &mut dyn History, edit: impl FnMut(&mut Change) -
 pub(super) fn save_following<T>(
     history: &mut dyn History,
     change: Option<&ChangeId>,
-    mut edit: impl FnMut(&mut Change) -> Result<T>,
+    edit: impl FnMut(&mut Change) -> Result<T>,
 ) -> Result<(T, Head)> {
+    save_keeping(history, change, edit).map(|(value, head, _)| (value, head))
+}
+
+/// `save_following`, also returning the backups the operation kept. A capture made while the change is divergent is
+/// kept only if the history holds no backup of that tree yet: its base stays where it was, so each operation until a
+/// person picks a commit captures it again, and only a new edit is worth a new backup.
+pub(super) fn save_keeping<T>(
+    history: &mut dyn History,
+    change: Option<&ChangeId>,
+    mut edit: impl FnMut(&mut Change) -> Result<T>,
+) -> Result<(T, Head, Vec<Backup>)> {
     let mut lost = 0;
     let mut lock = None;
     loop {
@@ -103,12 +114,13 @@ pub(super) fn save_following<T>(
         let mut change = Change { lanes: &mut lanes, nodes, carries: vec![], backups: vec![], followed };
         let value = edit(&mut change)?;
         let Change { carries, backups, .. } = change;
+        let backups = new_backups(history, backups)?;
         if lanes == head.lanes && carries.is_empty() && backups.is_empty() {
-            return Ok((value, head));
+            return Ok((value, head, backups));
         }
-        let backups = backups.into_iter().map(|backup| backup.tree).collect();
-        match history.publish(&head, Edit { lanes, carries, backups })? {
-            Published::Done(head) => return Ok((value, *head)),
+        let trees = backups.iter().map(|backup| backup.tree.clone()).collect();
+        match history.publish(&head, Edit { lanes, carries, backups: trees })? {
+            Published::Done(head) => return Ok((value, *head, backups)),
             Published::Moved if lock.is_some() => {
                 return Err(Error::Unavailable("the head moved while the publisher lock was held".into()));
             }
@@ -120,4 +132,17 @@ pub(super) fn save_following<T>(
             }
         }
     }
+}
+
+/// The backups worth keeping: all but a divergent capture whose tree a backup already holds.
+fn new_backups(history: &dyn History, backups: Vec<Backup>) -> Result<Vec<Backup>> {
+    let mut kept: Vec<Backup> = vec![];
+    for backup in backups {
+        let repeat = backup.why == Why::ChangeDivergent
+            && (kept.iter().any(|k| k.tree == backup.tree) || history.holds_backup(&backup.tree)?);
+        if !repeat {
+            kept.push(backup);
+        }
+    }
+    Ok(kept)
 }

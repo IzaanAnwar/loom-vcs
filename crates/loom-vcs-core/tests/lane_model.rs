@@ -1,6 +1,8 @@
-//! The model checker's proof of the lane protocol. Each model explores every interleaving of the protocol's steps with
-//! kills, power cuts and the outside world. The full protocol must hold every property; each weakened protocol, with
-//! one guard removed, must break one, which shows the guard is needed.
+//! Model checks of the lane protocol. Each model is its own copy of the protocol's steps, deciding with the library's
+//! `decide` functions, and explores every interleaving of those steps with kills, power cuts and the outside world. The
+//! full protocol must hold every property; each weakened protocol, with one guard removed, must break one, which shows
+//! the guard is needed. Example paths are replayed on the engine, so the copy is held to the code at those paths; run
+//! control the replays do not reach is covered by the engine's own tests.
 
 #[path = "lane_model/divergence.rs"]
 mod divergence;
@@ -39,6 +41,8 @@ const FULL: PublishModel = PublishModel {
     replaces: 0,
     moves: 1,
     writes: 1,
+    swaps: 0,
+    abandon: false,
     cuts: true,
 };
 
@@ -46,10 +50,9 @@ fn check(model: PublishModel) -> impl Checker<PublishModel> {
     measured(&format!("{model:?}"), || model.checker().threads(2).spawn_bfs().join())
 }
 
-/// A path to `property`'s discovery in `model`: the search stops at the first, so a property a removed guard breaks
-/// early costs that much, not the whole state space.
 /// The path the checker finds first to `property`. One thread, so the path is the same on every run: a replay expects
-/// the engine to part from it at a named step.
+/// the engine to part from it at a named step. The search stops at the first find, so a property a removed guard breaks
+/// early costs that much, not the whole state space.
 fn path_to(model: PublishModel, property: &'static str) -> Path<World, Action> {
     let found = measured(&format!("{model:?} until {property:?}"), || {
         let until = HasDiscoveries::AnyOf(BTreeSet::from([property]));
@@ -90,6 +93,24 @@ fn the_publish_protocol_holds_through_kills_power_cuts_and_foreign_entries() {
     }
 }
 
+/// An archive of a copy whose create never published ends archived from each state the create can leave, with the
+/// name free of loom's generations and every foreign entry where its maker put it. An entry planted in the slot the
+/// create's rename left is a finding, and the archive still closes the copy.
+#[test]
+fn an_archive_closes_a_copy_whose_create_never_published() {
+    let model = PublishModel { scenario: Scenario::ArchiveReserved, ..FULL };
+    holds(model, &["recovers from a fault", "a reserved copy archived", "a finding, then the operation"]);
+}
+
+/// What stops a copy, a person may abandon: nothing loom did not make is moved or freed, no generation of loom's is
+/// left where no prune frees it, and every byte written stays where a capture finds it.
+#[test]
+fn a_copy_a_person_abandons_keeps_every_foreign_entry_and_every_write() {
+    for scenario in SCENARIOS {
+        holds(PublishModel { scenario, abandon: true, faults: 1, ..FULL }, &["abandoned"]);
+    }
+}
+
 /// Bounds the full model cannot afford, each in a model of its own with the outside world cut to what reaches it.
 #[test]
 fn the_publish_protocol_holds_at_the_bounds_of_each_case() {
@@ -102,6 +123,8 @@ fn the_publish_protocol_holds_at_the_bounds_of_each_case() {
         replaces: 0,
         moves: 0,
         writes: 0,
+        swaps: 0,
+        abandon: false,
         cuts: true,
     };
     let cases = [
@@ -110,6 +133,7 @@ fn the_publish_protocol_holds_at_the_bounds_of_each_case() {
         (PublishModel { scenario: Scenario::Create, plants: 3, ..quiet }, "three collisions"),
         (PublishModel { writes: 2, moves: 1, faults: 1, ..quiet }, "a write in both windows"),
         (PublishModel { replaces: 1, writes: 1, faults: 1, ..quiet }, "a build replaced before the act"),
+        (PublishModel { swaps: 2, writes: 1, faults: 1, ..quiet }, "contended"),
     ];
     // One act of the outside world, which a person can clear; three plants, cleared too, are the collisions above.
     let cleared = SCENARIOS.into_iter().flat_map(|scenario| {
@@ -141,10 +165,16 @@ fn each_publish_guard_removed_gives_a_counterexample() {
         (Weakening::NoAbandonFence, Scenario::Update, "retired in place"),
         (Weakening::NoTargetCheck, Scenario::Update, "settles"),
         (Weakening::NoTargetCheck, Scenario::Create, "settles"),
+        (Weakening::FindingsStop, Scenario::Update, "settles"),
     ];
     for (weakening, scenario, property) in cases {
         path_to(PublishModel { scenario, weakening, ..FULL }, property);
     }
+    // An outside act excuses only what the run saw of it: a name taken before the run's last look, which the check
+    // the weakening removes would have seen, never excuses a lane that settled with another entry at its name.
+    let taken_before_the_look =
+        PublishModel { weakening: Weakening::NoIdentityCheck, faults: 0, plants: 0, takes: 1, cuts: false, ..FULL };
+    path_to(taken_before_the_look, "settles");
 }
 
 /// The path to each example, from models whose faults are kills only, run again through the engine: the model and
@@ -165,6 +195,10 @@ fn the_engine_follows_the_model_on_each_example() {
             "recovers from a fault",
         ),
         (PublishModel { scenario: Scenario::Create, faults: 1, plants: 1, ..quiet }, "recovers from a fault"),
+        (PublishModel { scenario: Scenario::Create, faults: 1, plants: 1, ..quiet }, "a finding, then the operation"),
+        (PublishModel { swaps: 2, ..quiet }, "contended"),
+        (PublishModel { takes: 1, abandon: true, ..quiet }, "abandoned"),
+        (PublishModel { scenario: Scenario::Create, takes: 1, abandon: true, ..quiet }, "abandoned"),
     ];
     for (model, example) in cases {
         let path = path_to(model, example).into_vec();
@@ -180,7 +214,8 @@ fn the_engine_follows_the_model_on_each_example() {
 fn the_engine_does_not_follow_a_counterexample_of_a_removed_guard() {
     let cases = [
         (Weakening::NoTargetCheck, Scenario::Update, "settles", EngineStep::WritePending, "step"),
-        (Weakening::NoIdentityCheck, Scenario::Update, "settles", EngineStep::Check, "step"),
+        // A name taken between the exchange and the check: both finish, and only the engine reports the name.
+        (Weakening::NoIdentityCheck, Scenario::Update, "settles", EngineStep::WindowCapture, "outcome"),
         (Weakening::PendingAfterAct, Scenario::Create, "settles", EngineStep::Build, "step"),
         (Weakening::NoNamedBuildRule, Scenario::Update, "one role", EngineStep::Cleanup, "retired"),
         (Weakening::NoBuildLog, Scenario::Update, "foreign kept", EngineStep::Cleanup, "retired"),

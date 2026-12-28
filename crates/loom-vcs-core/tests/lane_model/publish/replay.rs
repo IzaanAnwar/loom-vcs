@@ -88,6 +88,7 @@ impl Replay {
         let copy = match scenario {
             Scenario::Create => store.lanes().reserve("copy", &change).unwrap(),
             Scenario::Update | Scenario::Archive => store.create("copy"),
+            Scenario::ArchiveReserved => unreachable!("no public operation leaves a create half done; engine tests do"),
         };
         // The model's Archive starts after an update that left the tracked file as it was; the others start from a
         // change that moved it.
@@ -178,6 +179,15 @@ impl Replay {
                 None => self.store.move_change(&[(FILE, &after.lane.tree.to_string())]),
                 Some(_) => self.moves.push(after.lane.tree),
             },
+            Action::Swap => {
+                assert!(inside.is_none(), "nothing is pending while a build is made");
+                let slot = before.lane.pending.as_ref().expect("a pending publish").slot;
+                outside.exchange(&self.place, self.numbers[&slot]).unwrap();
+            }
+            Action::Abandon => {
+                assert!(self.run.is_none(), "a person abandons a copy no run holds");
+                self.store.lanes().abandon(self.copy).unwrap();
+            }
         }
         Ok(())
     }
@@ -208,7 +218,10 @@ impl Replay {
         let engine_next = if report.is_some() { None } else { Some(paused.at()) };
         self.agree("step", after.process.as_ref().map(|p| engine_step(p.at)), engine_next)?;
         match report {
-            Some(report) => self.agree("outcome", after.lane.obstruction, report.obstruction)?,
+            Some(report) => {
+                self.agree("outcome", after.lane.obstruction, report.obstruction)?;
+                self.agree("recovered", after.recovered, report.recovered)?;
+            }
             None => self.run = Some(paused),
         }
         if at == Step::BuildFence || engine_step(at) == EngineStep::Build {
@@ -258,6 +271,11 @@ impl Replay {
             .as_ref()
             .map(|p| (p.kind, p.slot, p.next.as_ref().map(|g| g.id), p.prior.as_ref().map(|g| g.id)));
         self.agree("pending", pending, engine_pending)?;
+        // A generation or slot the model retired that the engine never made: the two parted on what is retired.
+        let unmade = model.lane.retired.iter().flat_map(|(g, r)| [*g, r.slot]).find(|n| !self.numbers.contains_key(n));
+        if let Some(n) = unmade {
+            return self.agree("retired", Some(n), None);
+        }
         let model_retired: BTreeSet<_> = model
             .lane
             .retired

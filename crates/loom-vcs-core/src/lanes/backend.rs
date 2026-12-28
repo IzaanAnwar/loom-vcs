@@ -51,6 +51,8 @@ pub trait CopyBackend {
     fn observe(&mut self, place: &Binding, pending: &Pending) -> Result<Evidence>;
     /// Flushes, then matches what is at the name against the live generation, which counts as `Prior`.
     fn observe_name(&mut self, place: &Binding, live: Option<&Gen>) -> Result<Found>;
+    /// The entry at the copy's name, whoever made it, so lane code can back up and record one loom did not make.
+    fn entry_at_name(&self, place: &Binding) -> Result<Option<Binding>>;
 
     /// Reads a generation's tracked files, and its untracked files that are not ignored, into a tree: an ignore rule or
     /// a declared cache never hides a tracked file. A file absent now but present in `since` is a deletion only while
@@ -115,6 +117,9 @@ pub trait CopyBackend {
     /// Removes the generation's root from the prune area, only while it is the generation and empty, then flushes the
     /// prune area.
     fn remove_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval>;
+    /// Drops the generation from the build log, so that if it comes back a sweep finds an entry loom did not make. Done
+    /// for a generation pruned as missing, before its record is cleared.
+    fn forget_build(&mut self, place: &Binding, generation: &Gen) -> Result<()>;
     /// The generation's size, how it was measured, and how many of its files have other names.
     fn size(&mut self, generation: &Gen) -> Result<Size>;
 }

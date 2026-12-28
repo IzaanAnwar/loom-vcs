@@ -110,7 +110,7 @@ fn naming(backend: &dyn CopyBackend, item: &AreaItem, named: &[&Binding]) -> Res
 
 /// Captures a foreign entry into a backup and records it, in one operation. Returns the backup, unless another
 /// operation recorded the entry first.
-fn record(
+pub(super) fn record(
     history: &mut dyn History,
     backend: &mut dyn CopyBackend,
     copy: CopyId,

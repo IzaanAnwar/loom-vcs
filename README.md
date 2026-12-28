@@ -36,8 +36,9 @@ commands. The library can:
   except to this machine, redirects are not followed, and a stalled transfer is given up.
 - **Model working copies as lanes of generations** (`lanes`). An update builds the next generation privately and
   publishes it with one atomic exchange, so files never change under a process that is writing them. Creating,
-  updating, archiving and recovering after a crash run over an in-memory reference backend and are checked by a model
-  checker. There is no backend for real directories yet.
+  updating, archiving and recovering after a crash run over an in-memory reference backend. A model checker checks the
+  decisions they share with the engine, and the paths it finds are replayed on the engine; engine tests cover the
+  rest. There is no backend for real directories yet.
 
 A push adds to a branch. It may also replace commits that loom-vcs itself wrote and put there, but if someone else
 pushed to the branch in between, that is refused. What it replaces is kept in the store. It never pushes to `main` or

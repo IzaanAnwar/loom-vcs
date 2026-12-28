@@ -1,5 +1,5 @@
-//! The memory backend's protocol steps. Every step is atomic and durable at once, so crash cases are covered by the
-//! model checker; these steps are what the engine's tests run.
+//! The memory backend's protocol steps. Every step is atomic and durable at once, so a crash can fall only between two
+//! steps, where the engine's tests stop a run; power cuts that undo part of a step are the model's to explore.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,7 +54,8 @@ impl CopyBackend for State {
         area.log.insert(generation, identity);
         area.built.insert(identity, generation);
         area.slots.insert(generation, Entry::Generation(identity));
-        self.generations.insert(identity, Generation::new(target.clone(), carried));
+        let built = Generation { area: Some(number_of(place)?), ..Generation::new(target.clone(), carried) };
+        self.generations.insert(identity, built);
         self.run_scheduled_on(During::Occupy, Some(generation))?;
         Ok(Some(binding(identity)))
     }
@@ -102,17 +103,21 @@ impl CopyBackend for State {
         found(self.area_of(place)?.name, None, live)
     }
 
+    fn entry_at_name(&self, place: &Binding) -> Result<Option<Binding>> {
+        Ok(self.area_of(place)?.name.map(Entry::binding))
+    }
+
     fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, mode: Capture) -> Result<TreeId> {
         self.read_into(trees, &generation.binding, since, mode)
     }
 
-    /// Only generations written since their last saved capture are looked at; the build log, not the entry, says
-    /// which number each was built under.
+    /// Only this copy's generations written since their last saved capture are looked at; the build log, not the
+    /// entry, says which number each was built under.
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>> {
         let area = self.area_of(place)?;
-        self.visits.set(self.visits.get() + self.dirty.len() as u64);
-        Ok(self
-            .dirty
+        let Some(dirty) = self.dirty.get(&number_of(place)?) else { return Ok(vec![]) };
+        self.visits.set(self.visits.get() + dirty.len() as u64);
+        Ok(dirty
             .iter()
             .filter_map(|identity| Some((*area.built.get(identity)?, self.generations.get(identity)?)))
             .filter(|(_, generation)| generation.epoch > generation.captured)
@@ -125,15 +130,22 @@ impl CopyBackend for State {
         let identity = number_of(&generation.binding)?;
         let generation = self.generation_mut(&generation.binding)?;
         generation.captured = generation.captured.max(epoch);
-        if generation.captured >= generation.epoch {
-            self.dirty.remove(&identity);
+        if generation.captured >= generation.epoch
+            && let Some(area) = generation.area
+        {
+            self.forget_dirty(area, identity);
         }
         Ok(())
     }
 
-    /// A backup keeps every file the entry holds, ignored ones too.
+    /// A backup keeps every file the entry holds, ignored ones too. Only an entry gone since it was listed backs up
+    /// empty; any other failure is returned, never hidden behind an empty backup.
     fn capture_entry(&mut self, trees: &mut dyn Trees, entry: &Binding) -> Result<TreeId> {
-        let Ok(read) = self.generation(entry) else { return trees.empty_tree() };
+        let read = match self.generation(entry) {
+            Ok(read) => read,
+            Err(Error::NotFound(_)) => return trees.empty_tree(),
+            Err(other) => return Err(other),
+        };
         let mut edits = vec![];
         for (path, bytes) in &read.files {
             edits.push((path.clone(), as_written(trees, &read.base, path, bytes)?));
@@ -209,7 +221,8 @@ impl CopyBackend for State {
 
     /// Memory sees every holder.
     fn holders(&mut self, generation: &Gen) -> Result<Holders> {
-        Ok(Holders { seen: self.generation(&generation.binding)?.holders.clone(), complete: true })
+        let read = self.generation(&generation.binding)?;
+        Ok(Holders { seen: read.holders.clone(), complete: !read.holders_hidden })
     }
 
     fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<(Location, String)> {
@@ -362,8 +375,17 @@ impl CopyBackend for State {
         }
         self.area_of_mut(place)?.prune.remove(&name);
         self.generations.remove(&identity);
-        self.dirty.remove(&identity);
+        self.forget_dirty(number_of(place)?, identity);
         Ok(RootRemoval::Removed)
+    }
+
+    fn forget_build(&mut self, place: &Binding, generation: &Gen) -> Result<()> {
+        let identity = number_of(&generation.binding)?;
+        let log = &mut self.area_of_mut(place)?.log;
+        if log.get(&generation.id) == Some(&identity) {
+            log.remove(&generation.id);
+        }
+        Ok(())
     }
 
     /// The bytes written over the base: the base itself is shared with the store. Memory files have one name each.
@@ -405,6 +427,16 @@ fn take_lock(locked: &Rc<RefCell<BTreeSet<u64>>>, number: u64, what: &str) -> Re
 }
 
 impl State {
+    /// A generation's writes are saved: it is no longer listed as written.
+    fn forget_dirty(&mut self, area: u64, identity: u64) {
+        if let Some(dirty) = self.dirty.get_mut(&area) {
+            dirty.remove(&identity);
+            if dirty.is_empty() {
+                self.dirty.remove(&area);
+            }
+        }
+    }
+
     /// What a generation holds, as a tree: its tracked files and its untracked files that are not ignored. An ignore
     /// rule never hides a tracked file, as in git. Once a prune may have removed files, what is absent keeps its bytes
     /// in `since`, so the read starts from `since` and applies only what is there.

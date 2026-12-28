@@ -1,5 +1,6 @@
-//! The memory backend's state, and what the outside world can do to it (see `Outside`): write into a generation through its name or
-//! through a held directory, take a copy's name, plant an entry in loom's area, move a generation away, and hold one.
+//! The memory backend's state, and what the outside world can do to it (see `Outside`): write into a generation through
+//! its name or through a held directory, take a copy's name, plant an entry in loom's area, move a generation away,
+//! and hold one.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -144,6 +145,10 @@ pub(super) struct Generation {
     /// Whether a prune removed the files of the base. Their bytes are in the store, so a capture saved them.
     pub base_removed: bool,
     pub holders: Vec<Holder>,
+    /// Some processes using it cannot be inspected, so a view of its holders is incomplete.
+    pub holders_hidden: bool,
+    /// The area of the copy that built it; `None` for an entry loom did not make.
+    pub area: Option<u64>,
     /// Counts writes; `captured` is the count a saved capture held.
     pub epoch: Epoch,
     pub captured: Epoch,
@@ -158,6 +163,8 @@ impl Generation {
             unreadable: BTreeSet::new(),
             base_removed: false,
             holders: vec![],
+            holders_hidden: false,
+            area: None,
             epoch: Epoch(0),
             captured: Epoch(0),
         }
@@ -255,8 +262,8 @@ pub(super) struct State {
     /// Counts writes, for stamps.
     pub(super) writes: u64,
     pub(super) scheduled: Vec<Scheduled>,
-    /// Generations written since their last saved capture, by identity, in every area.
-    pub(super) dirty: BTreeSet<u64>,
+    /// Generations written since their last saved capture, by identity, under the area of the copy that built them.
+    pub(super) dirty: BTreeMap<u64, BTreeSet<u64>>,
     /// Entries and generations the backend looked at to list an area, what changed in it, or what was written: the
     /// work a sweep costs, counted.
     pub(super) visits: Cell<u64>,
@@ -274,7 +281,7 @@ impl State {
             prune_locked: Rc::default(),
             writes: 0,
             scheduled: vec![],
-            dirty: BTreeSet::new(),
+            dirty: BTreeMap::new(),
             visits: Cell::new(0),
         }
     }
@@ -325,7 +332,10 @@ impl State {
     pub fn write(&mut self, generation: &Binding, path: &str, bytes: Option<&[u8]>) -> Result<()> {
         self.writes += 1;
         let stamp = self.writes;
-        self.dirty.insert(number_of(generation)?);
+        let identity = number_of(generation)?;
+        if let Some(area) = self.generation(generation)?.area {
+            self.dirty.entry(area).or_default().insert(identity);
+        }
         let generation = self.generation_mut(generation)?;
         generation.files.insert(path.into(), bytes.map(Into::into));
         generation.stamps.insert(path.into(), stamp);
@@ -440,6 +450,23 @@ impl State {
         Ok(area.slots.len() + area.prune.len() < before)
     }
 
+    /// Another process moves a generation it holds into a slot path. Nothing happens if the path is taken.
+    pub fn put_in_slot(&mut self, place: &Binding, slot: GenId, generation: &Binding) -> Result<()> {
+        let identity = number_of(generation)?;
+        self.area_of_mut(place)?.slots.insert_if_vacant(slot, Entry::Generation(identity));
+        Ok(())
+    }
+
+    /// Another process exchanges what is at the copy's name with what is in a slot, as a second publisher of the copy
+    /// would. Nothing happens unless both places hold an entry.
+    pub fn exchange(&mut self, place: &Binding, generation: GenId) -> Result<()> {
+        let area = self.area_of_mut(place)?;
+        if let (Some(name), Some(slot)) = (area.name.as_mut(), area.slots.get_mut(&generation)) {
+            std::mem::swap(name, slot);
+        }
+        Ok(())
+    }
+
     /// No read of `path` in `generation` can open it from now on.
     pub fn make_unreadable(&mut self, generation: &Binding, path: &str) -> Result<()> {
         self.generation_mut(generation)?.unreadable.insert(path.into());
@@ -469,6 +496,12 @@ impl State {
     pub fn hold(&mut self, generation: &Binding, how: HeldBy) -> Result<()> {
         let holder = Holder { pid: 1, command: "writer".into(), how };
         self.generation_mut(generation)?.holders.push(holder);
+        Ok(())
+    }
+
+    /// From now on a look at the generation's holders cannot inspect every process.
+    pub fn hide_holders(&mut self, generation: &Binding) -> Result<()> {
+        self.generation_mut(generation)?.holders_hidden = true;
         Ok(())
     }
 
