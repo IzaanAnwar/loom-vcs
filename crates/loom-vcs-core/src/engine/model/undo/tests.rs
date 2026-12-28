@@ -53,18 +53,21 @@ fn actor(name: &str) -> Provenance {
     [("loom-vcs.agent".to_string(), name.to_string())].into()
 }
 
+fn options() -> StoreOptions {
+    StoreOptions {
+        identity: Identity { name: "T".into(), email: "t@example.com".into() },
+        fixed_time: Some("2026-01-02T03:04:05Z".into()),
+        id_seed: None,
+        keep: Default::default(),
+        signer: None,
+        network: Network::isolated(),
+    }
+}
+
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let opts = StoreOptions {
-            identity: Identity { name: "T".into(), email: "t@example.com".into() },
-            fixed_time: Some("2026-01-02T03:04:05Z".into()),
-            id_seed: None,
-            keep: Default::default(),
-            signer: None,
-            network: Network::isolated(),
-        };
-        let repo = Repo::init(&dir.path().join("store"), BackendKind::Git, &opts).unwrap();
+        let repo = Repo::init(&dir.path().join("store"), BackendKind::Git, &options()).unwrap();
         let prov = actor("a");
         let fixture = Self { _dir: dir, history: JjHistory::new(repo, prov.clone()), prov, trunk_files: 0 };
         let root = fixture.repo().jj_store().root_commit_id().clone();
@@ -919,4 +922,32 @@ fn undo_keeps_later_saves_and_changes_no_lane_entry() {
     assert_eq!(f.read(&b, "b.txt").as_deref(), Some("2\n"));
     assert_eq!(f.own(&b), paths(&["after.txt", "b.txt", "later.txt"]));
     assert_eq!(f.lanes().len(), lanes.len());
+}
+
+/// Who wrote each change is unknown once the provenance log is lost or cannot be read. An undo of one actor's changes
+/// then refuses and names the way that needs no provenance, rather than taking every change for another actor's and
+/// reporting success with nothing undone. A store opened again reads the log afresh.
+#[test]
+fn an_undo_of_one_actors_changes_refuses_while_who_wrote_them_is_unknown() {
+    for damage in ["log removed", "a directory in the log's place"] {
+        let f = Fixture::new();
+        let t0 = f.trunk();
+        let before = f.head_op();
+        f.change_on(&t0, "a.txt");
+        let root = f._dir.path().join("store");
+        let log = root.join("provenance.log");
+        std::fs::remove_file(&log).unwrap();
+        if damage == "a directory in the log's place" {
+            std::fs::create_dir(&log).unwrap();
+        }
+
+        let repo = Repo::open(&root, &options()).unwrap();
+        let head = repo.head().unwrap().op_id().hex();
+        let undone = repo.undo_to(&before, false, &Landings::default(), &actor("a"));
+        assert!(
+            matches!(&undone, Err(crate::Error::Refused(why)) if why.contains("--any-actor")),
+            "{damage}: {undone:?}"
+        );
+        assert_eq!(repo.head().unwrap().op_id().hex(), head, "{damage}: nothing was written");
+    }
 }
