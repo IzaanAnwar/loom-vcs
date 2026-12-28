@@ -19,7 +19,7 @@ pub(super) struct MemoryJournal(pub(super) Rc<RefCell<Entries>>);
 
 impl Journal for MemoryJournal {
     fn append(&mut self, dirty: &Dirty) -> Result<()> {
-        if dirty.is_nothing() || self.open()?.dirty.covers(dirty) {
+        if dirty.is_nothing() {
             return Ok(());
         }
         let mut entries = self.0.borrow_mut();

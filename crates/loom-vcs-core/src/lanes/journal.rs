@@ -33,7 +33,8 @@ pub struct Open {
 
 /// Where a copy's save journal lives.
 pub trait Journal {
-    /// Appends `dirty` durably. Paths that are already open, and an empty set, append nothing.
+    /// Appends `dirty`; an empty set appends nothing. Paths already open are appended again: a save may have read
+    /// the open entry already, and its clear drops it.
     fn append(&mut self, dirty: &Dirty) -> Result<()>;
     /// Every entry appended and not cleared yet.
     fn open(&mut self) -> Result<Open>;
@@ -142,9 +143,6 @@ impl Journal for FileJournal {
                 entries.push(Entry { number, dirty: Dirty::Unknown });
                 entries.push(Entry { number: number + 1, dirty: dirty.clone() });
                 return self.replace(number + 2, &entries);
-            }
-            if read.open().dirty.covers(dirty) {
-                return Ok(());
             }
             let path = self.path();
             file.seek(SeekFrom::Start(read.end as u64)).map_err(Error::io(path.display()))?;

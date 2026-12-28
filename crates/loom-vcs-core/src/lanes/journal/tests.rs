@@ -97,20 +97,21 @@ fn entry_numbers_keep_growing_across_clears() {
     assert!(journal.open().unwrap().through > first);
 }
 
-/// Paths that are already open append nothing, so a hook that saves after every tool call keeps the journal short.
+/// An empty set appends nothing; a path already open, and any path under an open `Unknown`, is appended again.
 #[test]
-fn paths_already_open_append_nothing() {
+fn only_an_empty_set_appends_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let mut journal = FileJournal::make(dir.path()).unwrap();
     journal.append(&paths(1, &["a.txt", "b.txt"])).unwrap();
     let len = file_len(dir.path());
-    journal.append(&paths(1, &["b.txt"])).unwrap();
     journal.append(&Dirty::nothing()).unwrap();
     assert_eq!(file_len(dir.path()), len);
+    journal.append(&paths(1, &["b.txt"])).unwrap();
+    assert!(file_len(dir.path()) > len);
     journal.append(&Dirty::Unknown).unwrap();
     let len = file_len(dir.path());
     journal.append(&paths(1, &["c.txt"])).unwrap();
-    assert_eq!(file_len(dir.path()), len, "an open Unknown covers every path");
+    assert!(file_len(dir.path()) > len);
 }
 
 /// A torn tail reads as `Unknown`, since the entry it held may be lost; the next append cuts it and puts an

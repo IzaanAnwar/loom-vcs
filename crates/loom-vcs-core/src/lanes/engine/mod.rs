@@ -180,9 +180,10 @@ impl<'a> Lanes<'a> {
         let mut journal = self.backend.journal(&lane_at(self.history, copy)?.place)?;
         journal.append(dirty)?;
         let mut run = Run::start(self.history, self.backend, copy, Op::Save, Some(until))?;
-        // Read under the copy's lock: what any save before this one left open is here.
+        // Read under the copy's lock: what any save before this one left open is here. `dirty` is read too, so a save
+        // reads what its caller named even when a save that ran since its append took the entry.
         let open = journal.open()?;
-        run.reading(open.dirty);
+        run.reading(open.dirty.with(dirty));
         let report = run.finish()?;
         if report.saved {
             journal.clear_through(open.through)?;
