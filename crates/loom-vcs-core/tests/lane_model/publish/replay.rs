@@ -7,6 +7,9 @@
 //! from a counter it also spends on other records, so the two numberings are matched as they appear. After every step
 //! of the engine and every act of the outside world, both must hold the same lane record and the same entries at the
 //! copy's name and in its slots.
+//!
+//! A save over a pending publish starts where a killed update or create left one: the replay first runs that operation
+//! to the same step through the engine and stops it there.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
@@ -19,7 +22,7 @@ use loom_vcs_core::lanes::lane::{self, Binding, Gen, Lane as EngineLane, Pending
 use loom_vcs_core::lanes::memory::{Act, AreaView, During};
 
 use super::world::{CONFLICT, LaneState, Op, Process, Step, World};
-use super::{Action, Scenario};
+use super::{Action, PublishModel, Scenario, path_to_left_pending};
 use crate::divergence::{Divergence, agree};
 use crate::fixture::{Store, TestHistory, text};
 use crate::ns::{Entry, Num, Place};
@@ -28,19 +31,29 @@ use crate::ns::{Entry, Num, Place};
 const FILE: &str = "a.txt";
 const THEIRS: &str = "theirs.txt";
 
-/// Replays `path` from its first state, comparing after every step. A fault of the harness panics with the path's
-/// steps; a difference between the engine and the model is the `Divergence`.
+/// Replays `path`, found in `model`, from its first state, comparing after every step. A fault of the harness panics
+/// with the path's steps; a difference between the engine and the model is the `Divergence`.
 pub fn replay<H: TestHistory>(
-    scenario: Scenario,
+    model: PublishModel,
     path: &[(World, Option<Action>)],
 ) -> Result<(), Divergence<EngineStep>> {
-    let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay_path::<H>(scenario, path)));
+    let (scenario, whole) = match model.scenario {
+        Scenario::SaveOverPending => {
+            let (scenario, mut prefix) = path_to_left_pending(model, &path[0].0);
+            prefix.pop();
+            prefix.extend(path.iter().cloned());
+            (scenario, prefix)
+        }
+        scenario => (scenario, path.to_vec()),
+    };
+    let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay_path::<H>(scenario, &whole)));
     replayed.unwrap_or_else(|cause| {
-        let last = path.last().map(|(w, _)| format!("{w:?}"));
+        let last = whole.last().map(|(w, _)| format!("{w:?}"));
         panic!(
-            "{scenario:?}: {:?}\nsteps (at, action):\n{}\nlast: {last:?}",
+            "{:?}: {:?}\nsteps (at, action):\n{}\nlast: {last:?}",
+            model.scenario,
             cause.downcast_ref::<String>(),
-            describe(path)
+            describe(&whole)
         )
     })
 }
@@ -94,7 +107,7 @@ impl<H: TestHistory> Replay<H> {
         let copy = match scenario {
             Scenario::Create => store.lanes().reserve("copy", &change).unwrap(),
             Scenario::Update | Scenario::Archive | Scenario::Save => store.create("copy"),
-            Scenario::SaveOverPending => panic!("a replay starts from a copy no killed run left a publish pending in"),
+            Scenario::SaveOverPending => unreachable!("replayed from the update or create that left it pending"),
             Scenario::ArchiveReserved => unreachable!("no public operation leaves a create half done; engine tests do"),
         };
         // The model's Archive starts after an update that left the tracked file as it was; the others start from a

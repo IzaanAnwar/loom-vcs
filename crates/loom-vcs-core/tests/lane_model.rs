@@ -208,10 +208,11 @@ fn the_engine_follows_the_model_on_each_example<H: TestHistory>() {
         (PublishModel { swaps: 2, ..quiet }, "contended"),
         (PublishModel { takes: 1, abandon: true, ..quiet }, "abandoned"),
         (PublishModel { scenario: Scenario::Create, takes: 1, abandon: true, ..quiet }, "abandoned"),
+        (PublishModel { scenario: Scenario::SaveOverPending, writes: 1, moves: 1, ..quiet }, "recovers from a fault"),
     ];
     for (model, example) in cases {
         let path = path_to(model, example).into_vec();
-        if let Err(divergence) = publish::replay::<H>(model.scenario, &path) {
+        if let Err(divergence) = publish::replay::<H>(model, &path) {
             panic!("{:?}, {example:?}: {divergence:?}\n{}", model.scenario, publish::describe(&path));
         }
     }
@@ -232,7 +233,7 @@ fn the_engine_does_not_follow_a_counterexample_of_a_removed_guard<H: TestHistory
     for (weakening, scenario, property, step, field) in cases {
         let model = PublishModel { scenario, weakening, cuts: false, ..FULL };
         let path = path_to(model, property).into_vec();
-        let divergence = publish::replay::<H>(scenario, &path)
+        let divergence = publish::replay::<H>(model, &path)
             .expect_err(&format!("the engine followed {weakening:?} to break {property:?}"));
         if (divergence.step, divergence.field) != (Some(step), field) {
             parted_elsewhere.push(format!("{weakening:?}: {divergence:?}\n{}", publish::describe(&path)));

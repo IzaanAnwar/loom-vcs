@@ -411,21 +411,47 @@ impl PublishModel {
     }
 }
 
+/// The path from an update's or a create's first state to `left`, one of the states a save over a pending publish
+/// starts from: the operation started, run alone, and killed with its publish pending. Returns the operation's
+/// scenario and the path, which ends at `left` with no action.
+fn path_to_left_pending(model: PublishModel, left: &World) -> (Scenario, Vec<(World, Option<Action>)>) {
+    for scenario in [Scenario::Update, Scenario::Create] {
+        let model = PublishModel { scenario, ..model };
+        let mut w = model.init_states().remove(0);
+        let mut path = vec![(w.clone(), Some(Action::Start))];
+        w = model.next_state(&w, Action::Start).expect("a start");
+        while w.process.is_some() {
+            path.push((w.clone(), Some(Action::Step)));
+            w = model.next_state(&w, Action::Step).expect("a step");
+            if killed(&w).as_ref() == Some(left) {
+                path.push((w, Some(Action::Kill)));
+                path.push((left.clone(), None));
+                return (scenario, path);
+            }
+        }
+    }
+    panic!("no update or create leaves {left:?} pending")
+}
+
+/// The state a kill leaves `w` in while its publish is pending, with a save queued before the operation runs again.
+fn killed(w: &World) -> Option<World> {
+    let op = w.process.as_ref()?.op;
+    w.lane.pending.as_ref()?;
+    let mut killed = w.clone();
+    killed.process = None;
+    killed.queue = vec![Op::Save, op];
+    Some(killed)
+}
+
 /// Each state where the scenario's one operation, run alone, has a publish pending, as a kill there leaves it, with a
 /// save queued before the operation runs again.
 fn left_pending(model: PublishModel) -> Vec<World> {
     let mut w = model.init_states().remove(0);
-    let op = w.queue[0];
     start(&mut w);
     let mut left = vec![];
     while w.process.is_some() {
         steps::run(&mut w, model.weakening);
-        if w.process.is_some() && w.lane.pending.is_some() {
-            let mut killed = w.clone();
-            killed.process = None;
-            killed.queue = vec![Op::Save, op];
-            left.push(killed);
-        }
+        left.extend(killed(&w));
     }
     left
 }
