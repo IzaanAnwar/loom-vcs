@@ -224,8 +224,9 @@ impl Holder {
     /// writes `bytes` through a writable mapping.
     pub fn start(how: &str, path: &Path, bytes: &[&str]) -> Holder {
         use std::io::BufRead as _;
-        let program = option_env!("CARGO_BIN_EXE_loom-vcs-lane-child")
-            .expect("the lane child is built with the test-fault feature");
+        let Some(program) = option_env!("CARGO_BIN_EXE_loom-vcs-lane-child") else {
+            panic!("the lane child is built only with the test-fault feature")
+        };
         let mut child = std::process::Command::new(program)
             .arg("hold")
             .arg(how)
