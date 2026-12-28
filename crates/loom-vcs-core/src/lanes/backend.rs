@@ -169,6 +169,19 @@ pub struct Holders {
     pub complete: bool,
     /// Loom itself runs in a sandbox, which hides other processes from it.
     pub sandboxed: bool,
+    /// The first processes the kernel would not show in full, and what it refused, so a person sees why the view is
+    /// incomplete.
+    pub refused: Vec<Refusal>,
+}
+
+/// A process of this user the scan could not read in full.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// `0` when the refusal was the listing of processes itself.
+    pub pid: u32,
+    pub command: String,
+    /// What was refused, and the error.
+    pub why: String,
 }
 
 /// Where a retired generation is, as a prune run located it.

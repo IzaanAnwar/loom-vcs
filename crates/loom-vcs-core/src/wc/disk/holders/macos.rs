@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::super::sys;
 use super::Sighting;
-use crate::lanes::backend::HeldBy;
+use crate::lanes::backend::{HeldBy, Refusal};
 
 const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
 /// `PROC_PIDREGIONPATHINFO2`: the next region backed by a vnode, at or after an address.
@@ -77,24 +77,38 @@ pub(super) fn sandboxed() -> bool {
     unsafe { sandbox_check(libc::getpid(), std::ptr::null(), SANDBOX_FILTER_NONE) == 1 }
 }
 
-/// The kernel refused a read for a reason but the process being gone.
-struct Refused;
+/// The kernel refused a read for a reason but the process being gone: what was read, and the error.
+struct Refused {
+    why: String,
+    errno: Option<i32>,
+}
 
-/// What one process holds under any of `roots`, each with its command, and whether all of it could be read.
-type Seen = (Vec<(String, HeldBy, PathBuf, bool)>, bool);
+/// The outcome of the call that just failed: `Ok(None)` when the process is gone, else what it refused.
+fn failed<T>(what: impl std::fmt::Display) -> Result<Option<T>, Refused> {
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ESRCH) => Ok(None),
+        errno => Err(Refused { why: format!("{what}: {err}"), errno }),
+    }
+}
 
-/// What processes of this user hold under any of `roots`, and whether every one of them could be inspected.
-pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, bool) {
+/// What one process holds under any of `roots`, each with its command, and the first read refused, if any.
+type Seen = (Vec<(String, HeldBy, PathBuf, bool)>, Option<String>);
+
+/// What processes of this user hold under any of `roots`, and each one that could not be inspected in full.
+pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, Vec<Refusal>) {
     let uid = unsafe { libc::getuid() };
     let mut sightings = vec![];
-    let (pids, mut complete) = users_pids(uid);
+    let (pids, mut refused) = users_pids(uid);
     for pid in pids {
-        let (seen, whole) = match inspect(pid, roots) {
+        let (seen, why) = match inspect(pid, roots) {
             Ok(Some(found)) => found,
             Ok(None) => continue,
-            Err(Refused) => (vec![], false),
+            Err(Refused { why, .. }) => (vec![], Some(why)),
         };
-        complete &= whole;
+        if let Some(why) = why {
+            refused.push(Refusal { pid: pid as u32, command: name_of(pid), why });
+        }
         sightings.extend(seen.into_iter().map(|(command, how, path, writes)| Sighting {
             pid: pid as u32,
             command,
@@ -103,29 +117,42 @@ pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, bool) {
             writes,
         }));
     }
-    (sightings, complete)
+    (sightings, refused)
 }
 
-/// Every process whose real or effective user id is `uid`, and whether both listings were read.
-fn users_pids(uid: libc::uid_t) -> (Vec<libc::c_int>, bool) {
+/// A process's name, for a person reading why the view is incomplete; empty when the kernel gives none.
+fn name_of(pid: libc::c_int) -> String {
+    let mut name = [0u8; 256];
+    let got = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
+    String::from_utf8_lossy(&name[..got.max(0) as usize]).into_owned()
+}
+
+/// Every process whose real or effective user id is `uid`, and each listing the kernel refused.
+fn users_pids(uid: libc::uid_t) -> (Vec<libc::c_int>, Vec<Refusal>) {
     let mut all = vec![];
-    let mut whole = true;
+    let mut refused = vec![];
+    let mut listing_failed = |kind: u32| {
+        let why = format!("proc_listpids {kind}: {}", std::io::Error::last_os_error());
+        refused.push(Refusal { pid: 0, command: String::new(), why });
+    };
     for kind in [PROC_UID_ONLY, PROC_RUID_ONLY] {
         let count = unsafe { libc::proc_listpids(kind, uid, std::ptr::null_mut(), 0) };
         if count <= 0 {
-            whole = false;
+            listing_failed(kind);
             continue;
         }
         let mut pids = vec![0 as libc::c_int; count as usize / size_of::<libc::c_int>() + 64];
         let bytes = (pids.len() * size_of::<libc::c_int>()) as libc::c_int;
         let got = unsafe { libc::proc_listpids(kind, uid, pids.as_mut_ptr().cast(), bytes) };
-        whole &= got > 0;
+        if got <= 0 {
+            listing_failed(kind);
+        }
         pids.truncate(got.max(0) as usize / size_of::<libc::c_int>());
         all.extend(pids.into_iter().filter(|pid| *pid > 0));
     }
     all.sort_unstable();
     all.dedup();
-    (all, whole)
+    (all, refused)
 }
 
 /// What one process holds under any of `roots`; `Ok(None)` for a process gone or a zombie, which has let go of
@@ -137,8 +164,8 @@ fn inspect(pid: libc::c_int, roots: &[PathBuf]) -> Result<Option<Seen>, Refused>
     }
     let command = text(&bsd.pbi_name).filter(|n| !n.is_empty()).or_else(|| text(&bsd.pbi_comm)).unwrap_or_default();
     let Some(dirs) = info::<libc::proc_vnodepathinfo>(pid, libc::PROC_PIDVNODEPATHINFO, 0)? else { return Ok(None) };
-    let Some((descriptors, whole)) = descriptors(pid)? else { return Ok(None) };
-    let (mappings, mapped_whole) = mappings(pid);
+    let Some((descriptors, fd_refused)) = descriptors(pid)? else { return Ok(None) };
+    let (mappings, map_refused) = mappings(pid);
     let mut seen = vec![];
     let mut add = |path: PathBuf, how, writes| {
         if roots.iter().any(|root| path.starts_with(root)) {
@@ -154,12 +181,7 @@ fn inspect(pid: libc::c_int, roots: &[PathBuf]) -> Result<Option<Seen>, Refused>
     for (path, writes) in mappings {
         add(path, HeldBy::Mapping, writes);
     }
-    Ok(Some((seen, whole && mapped_whole)))
-}
-
-/// Whether the last call failed because the process is gone.
-fn gone() -> bool {
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    Ok(Some((seen, fd_refused.or(map_refused))))
 }
 
 /// One fixed-size `proc_pidinfo` answer; `Ok(None)` when the process is gone.
@@ -171,13 +193,13 @@ fn info<T>(pid: libc::c_int, flavor: libc::c_int, arg: u64) -> Result<Option<T>,
     if got == size {
         return Ok(Some(unsafe { value.assume_init() }));
     }
-    if gone() { Ok(None) } else { Err(Refused) }
+    failed(format_args!("proc_pidinfo {flavor}"))
 }
 
-/// Each descriptor's file and whether it was opened for writing, and whether every descriptor could be read;
-/// `Ok(None)` when the process is gone.
+/// Each descriptor's file and whether it was opened for writing, and the first descriptor the kernel would not
+/// describe; `Ok(None)` when the process is gone.
 #[allow(clippy::type_complexity)]
-fn descriptors(pid: libc::c_int) -> Result<Option<(Vec<(PathBuf, bool)>, bool)>, Refused> {
+fn descriptors(pid: libc::c_int) -> Result<Option<(Vec<(PathBuf, bool)>, Option<String>)>, Refused> {
     let mut fds = vec![libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 }; 256];
     loop {
         let bytes = (fds.len() * size_of::<libc::proc_fdinfo>()) as libc::c_int;
@@ -185,7 +207,7 @@ fn descriptors(pid: libc::c_int) -> Result<Option<(Vec<(PathBuf, bool)>, bool)>,
         let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), bytes) };
         // No descriptors at all is an answer of no bytes and no error.
         if got <= 0 && std::io::Error::last_os_error().raw_os_error() != Some(0) {
-            return if gone() { Ok(None) } else { Err(Refused) };
+            return failed("proc_pidinfo PROC_PIDLISTFDS");
         }
         let listed = got.max(0) as usize / size_of::<libc::proc_fdinfo>();
         if listed < fds.len() || fds.len() >= MAX_FDS {
@@ -195,7 +217,7 @@ fn descriptors(pid: libc::c_int) -> Result<Option<(Vec<(PathBuf, bool)>, bool)>,
         fds.resize(fds.len() * 4, libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 });
     }
     let mut paths = vec![];
-    let mut whole = true;
+    let mut refused = None;
     for fd in fds.iter().filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32) {
         let mut value = std::mem::MaybeUninit::<VnodeFdInfoWithPath>::zeroed();
         let size = size_of::<VnodeFdInfoWithPath>() as libc::c_int;
@@ -205,29 +227,30 @@ fn descriptors(pid: libc::c_int) -> Result<Option<(Vec<(PathBuf, bool)>, bool)>,
             let info = unsafe { value.assume_init() };
             paths.push((vnode_path(&info.pvip), info.pfi.fi_openflags & FWRITE != 0));
         } else {
-            // A descriptor closed since the listing held nothing.
-            whole &= gone() || std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF);
+            // A descriptor closed since the listing, or a process gone since, held nothing.
+            let err = std::io::Error::last_os_error();
+            if !matches!(err.raw_os_error(), Some(libc::EBADF | libc::ESRCH)) && refused.is_none() {
+                refused = Some(format!("proc_pidfdinfo {}: {err}", fd.proc_fd));
+            }
         }
     }
-    Ok(Some((paths, whole)))
+    Ok(Some((paths, refused)))
 }
 
 /// Each file-backed region's file, and whether writes through it can reach the file: it may be made writable, and it is
 /// not a private copy no write has touched. A shared region's share mode varies with how many processes map it, so
 /// every mode but `SM_COW` counts as writing: reading a file again costs only the read.
 /// The walk ends where the kernel finds no region at or after the address, which it answers with no bytes and no
-/// error, or `EINVAL`; any other failure leaves the view incomplete.
-fn mappings(pid: libc::c_int) -> (Vec<(PathBuf, bool)>, bool) {
+/// error, or `EINVAL`; any other failure is a refusal.
+fn mappings(pid: libc::c_int) -> (Vec<(PathBuf, bool)>, Option<String>) {
     let mut paths = vec![];
     let mut address = 0u64;
     loop {
         let region = match info::<ProcRegionWithPathInfo>(pid, PROC_PIDREGIONPATHINFO2, address) {
             Ok(Some(region)) => region,
-            Ok(None) => return (paths, true),
-            Err(Refused) => {
-                let errno = std::io::Error::last_os_error().raw_os_error();
-                return (paths, matches!(errno, Some(0 | libc::EINVAL)));
-            }
+            Ok(None) => return (paths, None),
+            Err(Refused { errno: Some(0 | libc::EINVAL), .. }) => return (paths, None),
+            Err(Refused { why, .. }) => return (paths, Some(why)),
         };
         let info = &region.prp_prinfo;
         let writes = info.pri_max_protection & VM_PROT_WRITE != 0 && info.pri_counts[SHARE_MODE] != SM_COW;
@@ -238,7 +261,7 @@ fn mappings(pid: libc::c_int) -> (Vec<(PathBuf, bool)>, bool) {
         }
         address = next;
     }
-    (paths, true)
+    (paths, None)
 }
 
 fn vnode_path(info: &libc::vnode_info_path) -> PathBuf {

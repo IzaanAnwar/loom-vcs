@@ -23,7 +23,10 @@ use std::path::{Path, PathBuf};
 use self::linux as platform;
 #[cfg(target_os = "macos")]
 use self::macos as platform;
-use crate::lanes::backend::{HeldBy, Holder, Holders};
+use crate::lanes::backend::{HeldBy, Holder, Holders, Refusal};
+
+/// How many refusals a report names: one is enough to say why, a few show whether it is one process or many.
+const REFUSALS_NAMED: usize = 8;
 
 /// One thing a process of this user holds: its current directory, a descriptor or a mapping, at a path as the kernel
 /// reports it.
@@ -43,6 +46,7 @@ pub struct Scan {
     sightings: Vec<Sighting>,
     complete: bool,
     sandboxed: bool,
+    refused: Vec<Refusal>,
 }
 
 impl Scan {
@@ -50,10 +54,13 @@ impl Scan {
     pub fn of(roots: &[PathBuf]) -> Scan {
         let roots: Vec<PathBuf> =
             roots.iter().map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.clone())).collect();
-        let (mut sightings, complete) = platform::scan(&roots);
+        let (mut sightings, mut refused) = platform::scan(&roots);
         sightings.retain(|s| s.pid != std::process::id());
+        refused.retain(|r| r.pid != std::process::id());
         let sandboxed = platform::sandboxed();
-        Scan { roots, sightings, complete: complete && !sandboxed, sandboxed }
+        let complete = refused.is_empty() && !sandboxed;
+        refused.truncate(REFUSALS_NAMED);
+        Scan { roots, sightings, complete, sandboxed, refused }
     }
 
     /// The processes holding anything under `root`, one per process and way of holding.
@@ -64,7 +71,7 @@ impl Scan {
                 seen.push(Holder { pid: s.pid, command: s.command.clone(), how: s.how });
             }
         }
-        Holders { seen, complete: self.complete, sandboxed: self.sandboxed }
+        Holders { seen, complete: self.complete, sandboxed: self.sandboxed, refused: self.refused.clone() }
     }
 
     /// The paths under `root`, relative to it, of the files a process can write through a mapping or a descriptor.
@@ -190,13 +197,14 @@ mod tests {
         let mut byte = [0u8; 1];
         assert_eq!(unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) }, 1);
         let root = std::env::temp_dir();
-        let complete = Scan::of(std::slice::from_ref(&root)).holders(&root).complete;
+        let holders = Scan::of(std::slice::from_ref(&root)).holders(&root);
         unsafe {
             libc::kill(pid, libc::SIGKILL);
             libc::waitpid(pid, std::ptr::null_mut(), 0);
             libc::close(ready[0]);
             libc::close(ready[1]);
         }
-        assert!(!complete, "a hidden process of this user was read as holding nothing");
+        assert!(!holders.complete, "a hidden process of this user was read as holding nothing");
+        assert!(!holders.refused.is_empty(), "the view says which process it could not read");
     }
 }

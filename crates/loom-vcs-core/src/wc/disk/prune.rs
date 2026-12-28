@@ -130,7 +130,7 @@ impl DiskBackend {
         let copy = self.copy_of(&identity)?;
         let mut holders = match copy.path_of(&identity)? {
             Some(path) => holders_of(path),
-            None => Holders { seen: vec![], complete: true, sandboxed: false },
+            None => Holders { seen: vec![], complete: true, sandboxed: false, refused: vec![] },
         };
         holders.complete |= self.leases_on(&copy)?;
         points::at(points::PRUNE_SCANNED);

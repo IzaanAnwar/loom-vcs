@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use super::Sighting;
-use crate::lanes::backend::HeldBy;
+use crate::lanes::backend::{HeldBy, Refusal};
 
 /// Whether loom runs where processes are hidden from it rather than refused: never on Linux, where a process loom may
 /// not inspect is refused, which the scan reads as an incomplete view.
@@ -15,26 +15,35 @@ pub(super) fn sandboxed() -> bool {
     false
 }
 
-/// What processes of this user hold under any of `roots`, and whether every one of them could be inspected.
-pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, bool) {
+/// What processes of this user hold under any of `roots`, and each one that could not be inspected in full.
+pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, Vec<Refusal>) {
     let uid = unsafe { libc::getuid() };
     let mut sightings = vec![];
-    let Ok(procs) = std::fs::read_dir("/proc") else { return (sightings, false) };
-    let mut complete = true;
+    let mut refused = vec![];
+    let procs = match std::fs::read_dir("/proc") {
+        Ok(procs) => procs,
+        Err(e) => return (sightings, vec![Refusal { pid: 0, command: String::new(), why: format!("/proc: {e}") }]),
+    };
     for entry in procs.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
         let dir = entry.path();
+        let command = std::fs::read_to_string(dir.join("comm")).unwrap_or_default().trim().to_string();
         match is_users(&dir, uid) {
-            Some(true) => {}
-            Some(false) => continue,
-            None => {
-                complete &= gone(&dir);
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(why) => {
+                if !gone(&dir) {
+                    refused.push(Refusal { pid, command, why });
+                }
                 continue;
             }
         }
-        let (seen, whole) = inspect(&dir, roots);
-        complete &= whole || gone(&dir);
-        let command = std::fs::read_to_string(dir.join("comm")).unwrap_or_default().trim().to_string();
+        let (seen, why) = inspect(&dir, roots);
+        if let Some(why) = why
+            && !gone(&dir)
+        {
+            refused.push(Refusal { pid, command: command.clone(), why });
+        }
         sightings.extend(seen.into_iter().map(|(how, path, writes)| Sighting {
             pid,
             command: command.clone(),
@@ -43,14 +52,14 @@ pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, bool) {
             writes,
         }));
     }
-    (sightings, complete)
+    (sightings, refused)
 }
 
-/// Whether any of the user ids in `/proc/<pid>/status` is `uid`; `None` when the status cannot be read.
-fn is_users(dir: &Path, uid: libc::uid_t) -> Option<bool> {
-    let status = std::fs::read_to_string(dir.join("status")).ok()?;
-    let ids = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
-    Some(ids.split_whitespace().any(|id| id.parse() == Ok(uid)))
+/// Whether any of the user ids in `/proc/<pid>/status` is `uid`; what failed when the status cannot be read.
+fn is_users(dir: &Path, uid: libc::uid_t) -> Result<bool, String> {
+    let status = std::fs::read_to_string(dir.join("status")).map_err(|e| format!("status: {e}"))?;
+    let ids = status.lines().find_map(|line| line.strip_prefix("Uid:")).ok_or("status: no Uid line")?;
+    Ok(ids.split_whitespace().any(|id| id.parse() == Ok(uid)))
 }
 
 /// A process gone since the listing, or a zombie, has let go of everything it held.
@@ -58,33 +67,39 @@ fn gone(dir: &Path) -> bool {
     !dir.exists() || is_zombie(dir)
 }
 
-/// What one process holds under any of `roots`, and whether all of it could be read. A thread or a descriptor gone
-/// between the listing and the read holds nothing.
-fn inspect(dir: &Path, roots: &[PathBuf]) -> (Vec<(HeldBy, PathBuf, bool)>, bool) {
+/// What one process holds under any of `roots`, and the first read the kernel refused, if any. A thread or a
+/// descriptor gone between the listing and the read holds nothing.
+fn inspect(dir: &Path, roots: &[PathBuf]) -> (Vec<(HeldBy, PathBuf, bool)>, Option<String>) {
     let mut seen = vec![];
-    let mut whole = true;
+    let mut refused = None;
     let mut add = |path: PathBuf, how, writes| {
         if roots.iter().any(|root| path.starts_with(root)) {
             seen.push((how, path, writes));
         }
     };
+    let failed = |what: &str, e: std::io::Error| Some(format!("{what}: {e}"));
     let mut read = |link: &Path| match std::fs::read_link(link) {
         Ok(path) => Some(path),
         Err(e) => {
-            whole &= e.kind() == std::io::ErrorKind::NotFound;
+            if e.kind() != std::io::ErrorKind::NotFound && refused.is_none() {
+                refused = failed(&link.display().to_string(), e);
+            }
             None
         }
     };
     let mut dirs = vec![dir.join("cwd"), dir.join("root")];
     match std::fs::read_dir(dir.join("task")) {
         Ok(tasks) => dirs.extend(tasks.flatten().map(|t| t.path().join("cwd"))),
-        Err(_) => return (vec![], false),
+        Err(e) => return (vec![], failed("task", e)),
     }
     let mut cwds = vec![];
     for link in dirs {
         cwds.extend(read(&link));
     }
-    let Ok(fds) = std::fs::read_dir(dir.join("fd")) else { return (vec![], false) };
+    let fds = match std::fs::read_dir(dir.join("fd")) {
+        Ok(fds) => fds,
+        Err(e) => return (vec![], failed("fd", e)),
+    };
     let mut descriptors = vec![];
     for fd in fds.flatten() {
         if let Some(path) = read(&fd.path()) {
@@ -92,7 +107,10 @@ fn inspect(dir: &Path, roots: &[PathBuf]) -> (Vec<(HeldBy, PathBuf, bool)>, bool
             descriptors.push((path, opened_for_writing(&info)));
         }
     }
-    let Ok(maps) = std::fs::read_to_string(dir.join("maps")) else { return (vec![], false) };
+    let maps = match std::fs::read_to_string(dir.join("maps")) {
+        Ok(maps) => maps,
+        Err(e) => return (vec![], failed("maps", e)),
+    };
     for path in cwds {
         add(path, HeldBy::CurrentDirectory, false);
     }
@@ -102,7 +120,7 @@ fn inspect(dir: &Path, roots: &[PathBuf]) -> (Vec<(HeldBy, PathBuf, bool)>, bool
     for (path, writes) in maps.lines().filter_map(mapping) {
         add(path, HeldBy::Mapping, writes);
     }
-    (seen, whole)
+    (seen, refused)
 }
 
 /// Whether `/proc/<pid>/stat` gives the process's state as a zombie. The state follows the command, which ends at the
@@ -141,10 +159,11 @@ mod tests {
             [("1000\t1000\t1000\t1000", Some(true)), ("0\t1000\t0\t0", Some(true)), ("0\t0\t0\t0", Some(false))]
         {
             std::fs::write(scratch.path().join("status"), format!("Name:\ta\nUid:\t{ids}\nGid:\t0\n")).unwrap();
-            assert_eq!(is_users(scratch.path(), 1000), users, "{ids}");
+            assert_eq!(is_users(scratch.path(), 1000).ok(), users, "{ids}");
         }
         std::fs::remove_file(scratch.path().join("status")).unwrap();
-        assert_eq!(is_users(scratch.path(), 1000), None, "a status that cannot be read");
+        let unread = is_users(scratch.path(), 1000).unwrap_err();
+        assert!(unread.starts_with("status: "), "a status that cannot be read says so: {unread}");
     }
 
     #[test]
