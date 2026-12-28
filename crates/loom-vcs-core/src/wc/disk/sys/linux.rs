@@ -4,7 +4,7 @@ use std::ffi::CStr;
 use std::io;
 
 use super::stat::kind_of;
-use super::{Dir, Fence, Stat, Time, check};
+use super::{Dir, Fence, Stat, Time, check, owned};
 
 /// This boot's id: the kernel's random id for the boot.
 pub fn boot_id() -> io::Result<Vec<u8>> {
@@ -12,8 +12,8 @@ pub fn boot_id() -> io::Result<Vec<u8>> {
 }
 
 /// `name` in `dir` without following a link, or `dir` itself when `itself`, with its mount id: the one `statx` reports,
-/// or on a kernel whose `statx` has none, the one its file handle comes with. The device cannot stand in for it, since
-/// a bind mount shares its device.
+/// or on a kernel whose `statx` has none, the one its file handle comes with, or the one `/proc/self/fdinfo` gives for
+/// a descriptor of it. The device cannot stand in for it, since a bind mount shares its device.
 pub fn stat_at(dir: &Dir, name: &CStr, itself: bool) -> io::Result<Stat> {
     let mut stx = unsafe { std::mem::zeroed::<libc::statx>() };
     let flags = libc::AT_SYMLINK_NOFOLLOW | if itself { libc::AT_EMPTY_PATH } else { 0 };
@@ -30,12 +30,24 @@ pub fn stat_at(dir: &Dir, name: &CStr, itself: bool) -> io::Result<Stat> {
         mount: if stx.stx_mask & libc::STATX_MNT_ID != 0 {
             stx.stx_mnt_id
         } else {
-            handle_mount_id(dir, name, itself)?
+            older_kernel_mount_id(dir, name, itself)?
         },
         mtime: time(stx.stx_mtime),
         ctime: time(stx.stx_ctime),
         blocks: stx.stx_blocks,
         nlink: u64::from(stx.stx_nlink),
+    })
+}
+
+/// The mount id on a kernel whose `statx` has none (before 5.8): from the entry's file handle, or where the file system
+/// gives no handle, as some FUSE and overlay mounts do not, from `/proc/self/fdinfo`, which costs an open more.
+fn older_kernel_mount_id(dir: &Dir, name: &CStr, itself: bool) -> io::Result<u64> {
+    handle_mount_id(dir, name, itself).or_else(|handle| {
+        fdinfo_mount_id(dir, name, itself).map_err(|fdinfo| {
+            let why = "this kernel's statx gives no mount id, the file system gives no file handle to read one from, \
+                       and /proc/self/fdinfo gives none";
+            io::Error::new(fdinfo.kind(), format!("{why}: {handle}; {fdinfo}"))
+        })
     })
 }
 
@@ -52,11 +64,25 @@ fn handle_mount_id(dir: &Dir, name: &CStr, itself: bool) -> io::Result<u64> {
     let flags = if itself { libc::AT_EMPTY_PATH } else { 0 };
     // SAFETY: `handle` has room for the largest handle the kernel writes, which `handle_bytes` tells it.
     let got = unsafe { libc::name_to_handle_at(dir.fd(), name.as_ptr(), &raw mut handle.head, &raw mut mount, flags) };
-    check(got).map_err(|e| {
-        let why = "this kernel's statx gives no mount id, and the file system gives no file handle to read one from";
-        io::Error::new(e.kind(), format!("{why}: {e}"))
-    })?;
+    check(got)?;
     Ok(mount as u64)
+}
+
+/// The mount id `/proc/self/fdinfo` gives for a descriptor of the entry, on any file system since Linux 3.15.
+fn fdinfo_mount_id(dir: &Dir, name: &CStr, itself: bool) -> io::Result<u64> {
+    let path = if itself {
+        None
+    } else {
+        let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        Some(owned(unsafe { libc::openat(dir.fd(), name.as_ptr(), flags) })?)
+    };
+    let fd = path.as_ref().map_or(dir.fd(), std::os::fd::AsRawFd::as_raw_fd);
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))?;
+    mount_id_in(&info).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no mnt_id line"))
+}
+
+fn mount_id_in(fdinfo: &str) -> Option<u64> {
+    fdinfo.lines().find_map(|line| line.strip_prefix("mnt_id:")).and_then(|id| id.trim().parse().ok())
 }
 
 pub fn exchange(from_dir: &Dir, from: &CStr, to_dir: &Dir, to: &CStr) -> io::Result<()> {
@@ -144,5 +170,20 @@ mod tests {
             let from_statx = stat_at(&dir, name, itself).unwrap().mount;
             assert_eq!(handle_mount_id(&dir, name, itself).unwrap(), from_statx, "{name:?}");
         }
+    }
+
+    #[test]
+    fn a_descriptor_s_fdinfo_gives_the_mount_id_statx_reports() {
+        let scratch = tempfile::tempdir().unwrap();
+        std::fs::create_dir(scratch.path().join("d")).unwrap();
+        std::fs::write(scratch.path().join("f"), b"f").unwrap();
+        std::os::unix::fs::symlink("f", scratch.path().join("l")).unwrap();
+        let dir = Dir::open(scratch.path()).unwrap();
+        for (name, itself) in [(c"", true), (c"d", false), (c"f", false), (c"l", false)] {
+            let from_statx = stat_at(&dir, name, itself).unwrap().mount;
+            assert_eq!(fdinfo_mount_id(&dir, name, itself).unwrap(), from_statx, "{name:?}");
+        }
+        assert_eq!(mount_id_in("pos:\t0\nflags:\t012100000\nmnt_id:\t29\nino:\t5\n"), Some(29));
+        assert_eq!(mount_id_in("pos:\t0\n"), None);
     }
 }
