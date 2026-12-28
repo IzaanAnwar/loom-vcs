@@ -109,6 +109,8 @@ pub struct Process {
     pub recovering: bool,
     /// The operation chained one more update, which it does at most once.
     pub chained: bool,
+    /// The acts done again for the current pending record: each kind at most once.
+    pub reacted: Vec<Step>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -127,6 +129,8 @@ pub struct World {
     pub replaces_left: u8,
     /// Saves another copy of the change may still make.
     pub moves_left: u8,
+    /// Exchanges of the name with the pending slot another process may still make.
+    pub swaps_left: u8,
     /// What the outside world made so far: each foreign entry, place it moves to, write and save gets a value of its
     /// own, so no two of them can be mistaken for each other.
     pub made: u8,
@@ -140,6 +144,12 @@ pub struct World {
     pub replaced: BTreeSet<Num>,
     pub foreign_removed: bool,
     pub took_name: bool,
+    /// Another process moved an entry at the name or in the pending record's slot since the record was written.
+    pub undone: bool,
+    /// An archive closed the copy while it was still reserved.
+    pub closed_reserved: bool,
+    /// A person abandoned what no operation could finish.
+    pub abandoned: bool,
 }
 
 impl World {

@@ -41,6 +41,8 @@ const FULL: PublishModel = PublishModel {
     replaces: 0,
     moves: 1,
     writes: 1,
+    swaps: 0,
+    abandon: false,
     cuts: true,
 };
 
@@ -92,6 +94,23 @@ fn the_publish_protocol_holds_through_kills_power_cuts_and_foreign_entries() {
     }
 }
 
+/// An archive of a copy whose create never published ends archived from each state the create can leave, with the
+/// name free of loom's generations and every foreign entry where its maker put it.
+#[test]
+fn an_archive_closes_a_copy_whose_create_never_published() {
+    let model = PublishModel { scenario: Scenario::ArchiveReserved, ..FULL };
+    holds(model, &["recovers from a fault", "a reserved copy archived"]);
+}
+
+/// What stops a copy, a person may abandon: nothing loom did not make is moved or freed, no generation of loom's is
+/// left where no prune frees it, and every byte written stays where a capture finds it.
+#[test]
+fn a_copy_a_person_abandons_keeps_every_foreign_entry_and_every_write() {
+    for scenario in SCENARIOS {
+        holds(PublishModel { scenario, abandon: true, faults: 1, ..FULL }, &["abandoned"]);
+    }
+}
+
 /// Bounds the full model cannot afford, each in a model of its own with the outside world cut to what reaches it.
 #[test]
 fn the_publish_protocol_holds_at_the_bounds_of_each_case() {
@@ -104,6 +123,8 @@ fn the_publish_protocol_holds_at_the_bounds_of_each_case() {
         replaces: 0,
         moves: 0,
         writes: 0,
+        swaps: 0,
+        abandon: false,
         cuts: true,
     };
     let cases = [
@@ -112,6 +133,7 @@ fn the_publish_protocol_holds_at_the_bounds_of_each_case() {
         (PublishModel { scenario: Scenario::Create, plants: 3, ..quiet }, "three collisions"),
         (PublishModel { writes: 2, moves: 1, faults: 1, ..quiet }, "a write in both windows"),
         (PublishModel { replaces: 1, writes: 1, faults: 1, ..quiet }, "a build replaced before the act"),
+        (PublishModel { swaps: 2, writes: 1, faults: 1, ..quiet }, "contended"),
     ];
     // One act of the outside world, which a person can clear; three plants, cleared too, are the collisions above.
     let cleared = SCENARIOS.into_iter().flat_map(|scenario| {
@@ -167,6 +189,9 @@ fn the_engine_follows_the_model_on_each_example() {
             "recovers from a fault",
         ),
         (PublishModel { scenario: Scenario::Create, faults: 1, plants: 1, ..quiet }, "recovers from a fault"),
+        (PublishModel { swaps: 2, ..quiet }, "contended"),
+        (PublishModel { takes: 1, abandon: true, ..quiet }, "abandoned"),
+        (PublishModel { scenario: Scenario::Create, takes: 1, abandon: true, ..quiet }, "abandoned"),
     ];
     for (model, example) in cases {
         let path = path_to(model, example).into_vec();
