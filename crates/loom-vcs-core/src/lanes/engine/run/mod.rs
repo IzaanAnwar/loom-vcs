@@ -198,13 +198,17 @@ impl<'a> Run<'a> {
         None
     }
 
-    /// The end of a publish. After a recovered one, the op itself starts over from the cleanup.
+    /// The end of a publish. After a recovered one, the op itself starts over from the cleanup, with nothing of the
+    /// recovered publish's build or slot.
     fn done(&mut self) -> Option<Step> {
         if !self.state.recovering || self.state.report.obstruction.is_some() {
             return None;
         }
         self.state.recovering = false;
         self.state.kind = kind_of(self.state.op);
+        self.state.target = None;
+        self.state.building = None;
+        self.state.archive_slot = None;
         Some(Step::Cleanup)
     }
 
