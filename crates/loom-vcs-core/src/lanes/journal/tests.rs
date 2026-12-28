@@ -160,6 +160,13 @@ fn a_journal_that_is_gone_or_empty_forces_unknown() {
     assert_eq!(journal.open().unwrap().dirty, Dirty::Unknown);
     let read = journal.open().unwrap();
     journal.clear_through(read.through).unwrap();
+    let read = journal.open().unwrap();
+    assert_eq!(
+        read.dirty,
+        Dirty::Unknown,
+        "a clear cannot tell a header lost before the save read from one lost after"
+    );
+    journal.clear_through(read.through).unwrap();
     assert!(journal.open().unwrap().dirty.is_nothing());
     std::fs::write(dir.path().join(JOURNAL), "").unwrap();
     assert_eq!(journal.open().unwrap().dirty, Dirty::Unknown);

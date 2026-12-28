@@ -159,13 +159,18 @@ impl Journal for FileJournal {
         self.locked(|file| {
             let read = self.read(file)?;
             let drops = read.entries.iter().any(|entry| entry.number <= through);
-            // A torn or missing journal, or another boot's, is written again even with nothing to drop: the save
-            // that read it walked the copy.
             if !drops && read.trusted() {
                 return Ok(());
             }
             let next = read.next.max(through + 1);
-            let kept: Vec<Entry> = read.entries.into_iter().filter(|entry| entry.number > through).collect();
+            let mut kept: Vec<Entry> = read.entries.into_iter().filter(|entry| entry.number > through).collect();
+            // A tear, or a header gone, may have taken an entry appended after the save read the journal, naming a
+            // path the save never read: an `Unknown` makes the next save walk. A header from another boot is written
+            // again in this one and needs none: a power cut since the save read the journal would have ended the save.
+            if read.torn {
+                kept.push(Entry { number: next, dirty: Dirty::Unknown });
+                return self.replace(next + 1, &kept);
+            }
             self.replace(next, &kept)
         })
     }
