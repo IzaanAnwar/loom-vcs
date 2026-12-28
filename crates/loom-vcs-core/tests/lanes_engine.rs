@@ -1,6 +1,8 @@
 //! The lane engine over the memory backend and history: what a person and a writer in the copy see through create,
 //! update and archive, interrupted runs, foreign entries, prunes, and a store at scale.
 
+#[path = "lanes_engine/abandon.rs"]
+mod abandon;
 #[path = "lanes_engine/captures.rs"]
 mod captures;
 #[path = "lanes_engine/contention.rs"]

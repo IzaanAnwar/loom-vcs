@@ -222,7 +222,7 @@ pub(in crate::lanes::engine) fn abandoned(build: &Gen) -> Retired {
 }
 
 /// A generation leaving the name, or never reaching it, as a retired entry. `slot` is where it now is.
-fn retire(generation: &Gen, slot: GenId, lane: &Lane) -> Retired {
+pub(in crate::lanes::engine) fn retire(generation: &Gen, slot: GenId, lane: &Lane) -> Retired {
     Retired {
         generation: generation.clone(),
         slot,

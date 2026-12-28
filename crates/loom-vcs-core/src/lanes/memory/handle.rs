@@ -194,6 +194,10 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().observe_name(place, live)
     }
 
+    fn entry_at_name(&self, place: &Binding) -> Result<Option<Binding>> {
+        self.state.borrow().entry_at_name(place)
+    }
+
     fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, mode: Capture) -> Result<TreeId> {
         self.state.borrow_mut().capture(trees, generation, since, mode)
     }

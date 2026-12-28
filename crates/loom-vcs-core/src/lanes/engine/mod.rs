@@ -5,6 +5,7 @@
 //! one of the `decide` functions the model calls. A run can stop after any step, as a killed process does; the next
 //! operation on the copy cleans its area and recovers first.
 
+mod abandon;
 mod area;
 mod close;
 mod costs;
@@ -130,6 +131,14 @@ impl<'a> Lanes<'a> {
     /// Closes the copy: its edits are carried into the change, the copy leaves its name, and the name is free again.
     pub fn archive(&mut self, copy: CopyId) -> Result<Report> {
         self.start(copy, Op::Archive)?.finish()
+    }
+
+    /// A person's way out of what no operation can finish: a pending publish that recovery refuses, or a copy whose
+    /// live generation is gone from its name. Nothing is moved: each entry loom did not make is backed up, recorded and
+    /// left where it is, and a generation of loom's retires only where it is found by identity. The pending publish is
+    /// dropped; with none of loom's generations at the name, the copy is archived and its name is free again.
+    pub fn abandon(&mut self, copy: CopyId) -> Result<Report> {
+        abandon::abandon(self.history, self.backend, copy)
     }
 
     /// An operation as single steps, for a caller that stops between them.

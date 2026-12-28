@@ -4,7 +4,7 @@
 
 mod publishing;
 
-pub(super) use self::publishing::abandoned;
+pub(super) use self::publishing::{abandoned, retire};
 
 use super::area;
 use super::transact::{self, Change};

@@ -102,6 +102,10 @@ impl CopyBackend for State {
         found(self.area_of(place)?.name, None, live)
     }
 
+    fn entry_at_name(&self, place: &Binding) -> Result<Option<Binding>> {
+        Ok(self.area_of(place)?.name.map(Entry::binding))
+    }
+
     fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, mode: Capture) -> Result<TreeId> {
         self.read_into(trees, &generation.binding, since, mode)
     }
