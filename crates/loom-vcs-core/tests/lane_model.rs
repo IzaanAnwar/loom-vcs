@@ -111,6 +111,10 @@ fn the_publish_protocol_holds_at_the_bounds_of_each_case() {
         (PublishModel { scenario: Scenario::Create, plants: 3, ..quiet }, "three collisions"),
         (PublishModel { writes: 2, moves: 1, faults: 1, ..quiet }, "a write in both windows"),
         (PublishModel { replaces: 1, writes: 1, faults: 1, ..quiet }, "a build replaced before the act"),
+        (
+            PublishModel { scenario: Scenario::SaveOverPending, writes: 1, moves: 1, faults: 1, ..quiet },
+            "a save meets a pending publish",
+        ),
     ];
     // One act of the outside world, which a person can clear; three plants, cleared too, are the collisions above.
     let cleared = SCENARIOS.into_iter().flat_map(|scenario| {

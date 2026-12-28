@@ -94,6 +94,7 @@ impl<H: TestHistory> Replay<H> {
         let copy = match scenario {
             Scenario::Create => store.lanes().reserve("copy", &change).unwrap(),
             Scenario::Update | Scenario::Archive | Scenario::Save => store.create("copy"),
+            Scenario::SaveOverPending => panic!("a replay starts from a copy no killed run left a publish pending in"),
         };
         // The model's Archive starts after an update that left the tracked file as it was; the others start from a
         // change that moved it.

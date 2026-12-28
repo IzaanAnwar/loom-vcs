@@ -9,6 +9,8 @@
 //!   freed.
 //! - `retired in place`: once the process is done, every retired generation is in the slot its entry records.
 //! - `one role`: no generation the lane has live, or is publishing, is also retired, where a prune would free it.
+//! - `a save builds and swaps nothing`: a save never builds, records or acts on a publish of its own, nor acts to finish
+//!   one an earlier run left pending.
 //! - `continues`: once the outside world stops, the operations left run to their end within a bounded number of steps.
 //! - `cleared`: once a person moves aside what obstructs the copy, a fresh run of the same operation completes it.
 //! - examples the checker must find, so the properties are not met by never reaching the cases: a fault the copy
@@ -65,6 +67,9 @@ pub enum Scenario {
     /// A save, then an update: the save carries what was written and publishes nothing, so the update that follows
     /// shows whether the save lost or doubled anything.
     Save,
+    /// A save meets the publish a killed update or create left pending, at each step where one is pending, and the
+    /// operation runs again after it.
+    SaveOverPending,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +116,12 @@ impl Model for PublishModel {
     type Action = Action;
 
     fn init_states(&self) -> Vec<World> {
+        if self.scenario == Scenario::SaveOverPending {
+            return [Scenario::Update, Scenario::Create]
+                .into_iter()
+                .flat_map(|scenario| left_pending(PublishModel { scenario, ..*self }))
+                .collect();
+        }
         let original = Content { value: 0, flushed: true, written: false };
         let (names, state, live, tree, op) = match self.scenario {
             Scenario::Create => (Names::default(), LaneState::Reserved, None, 1, Op::Create),
@@ -128,10 +139,11 @@ impl Model for PublishModel {
                 0,
                 Op::Archive,
             ),
+            Scenario::SaveOverPending => unreachable!("made from the update and create scenarios"),
         };
         let retired: BTreeMap<Num, RetiredAt> = match self.scenario {
             Scenario::Archive => [(1, RetiredAt { seen: 0, slot: 2, carry: true })].into(),
-            Scenario::Create | Scenario::Update | Scenario::Save => BTreeMap::new(),
+            Scenario::Create | Scenario::Update | Scenario::Save | Scenario::SaveOverPending => BTreeMap::new(),
         };
         let content = live.iter().map(|(g, _)| *g).chain(retired.keys().copied()).map(|g| (g, original)).collect();
         let next_number = live.map_or(1, |(g, _)| g) + 1;
@@ -252,6 +264,7 @@ impl Model for PublishModel {
             Property::always("no leak", |_, w: &World| !is_done(w) || !leaks(w)),
             Property::always("retired in place", |_, w: &World| !is_done(w) || retired_in_place(w)),
             Property::always("one role", |_, w: &World| one_role(w)),
+            Property::always("a save builds and swaps nothing", |_, w: &World| !save_publishes(w)),
             Property::always("continues", |m: &Self, w: &World| run_alone(w, m.weakening).is_some()),
         ];
         // A person moves every planted entry out of the copy's slots, and clears what one other act of the outside
@@ -284,6 +297,9 @@ impl PublishModel {
             }),
             Property::sometimes("three collisions", |_, w: &World| w.lane.obstruction == Some(Obstruction::SlotTaken)),
             Property::sometimes("a write in both windows", |_, w: &World| w.window_writes == [true, true]),
+            Property::sometimes("a save meets a pending publish", |_, w: &World| {
+                w.process.as_ref().is_some_and(|p| p.op == Op::Save && p.recovering)
+            }),
             Property::sometimes("a build replaced before the act", |_, w: &World| {
                 let pending = w.lane.pending.as_ref().filter(|p| p.kind == PendingKind::Update);
                 let replaced =
@@ -304,6 +320,25 @@ impl PublishModel {
         clear(&mut w);
         run_alone(&w, self.weakening).is_some_and(|w| w.lane.obstruction.is_none() && settled(&w))
     }
+}
+
+/// Each state where the scenario's one operation, run alone, has a publish pending, as a kill there leaves it, with a
+/// save queued before the operation runs again.
+fn left_pending(model: PublishModel) -> Vec<World> {
+    let mut w = model.init_states().remove(0);
+    let op = w.queue[0];
+    start(&mut w);
+    let mut left = vec![];
+    while w.process.is_some() {
+        steps::run(&mut w, model.weakening);
+        if w.process.is_some() && w.lane.pending.is_some() {
+            let mut killed = w.clone();
+            killed.process = None;
+            killed.queue = vec![Op::Save, op];
+            left.push(killed);
+        }
+    }
+    left
 }
 
 /// Runs the operations left, with no fault and nothing from outside, to their end; `None` if they do not end in
@@ -416,6 +451,23 @@ fn honest(w: &World) -> bool {
     }
     let content = w.content[&g];
     content.value == seen || content.written
+}
+
+/// Whether a save is about to build, record or act on a publish.
+fn save_publishes(w: &World) -> bool {
+    let publishing = |at: Step| {
+        matches!(
+            at,
+            Step::LogBuild
+                | Step::MakeBuild
+                | Step::BuildFence
+                | Step::WritePending
+                | Step::Act
+                | Step::SwapBack
+                | Step::RenameBack
+        )
+    };
+    w.process.as_ref().is_some_and(|p| p.op == Op::Save && publishing(p.at))
 }
 
 fn is_done(w: &World) -> bool {
