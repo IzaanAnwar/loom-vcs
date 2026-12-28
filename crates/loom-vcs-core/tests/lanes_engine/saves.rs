@@ -256,7 +256,7 @@ impl Loss {
 }
 
 /// A lost journal means anything may have changed: the first save after the loss walks the copy and finds every
-/// write, whatever its hint names.
+/// write, whatever its hint names. Only that one walks: the save after it reads its hint alone.
 fn a_save_after_its_journal_is_lost_walks_the_copy<H: TestHistory>() {
     for loss in [Loss::Area, Loss::File, Loss::Emptied] {
         let mut store = Store::<H>::with(&[("a.txt", "1"), ("b.txt", "1")]);
@@ -273,6 +273,13 @@ fn a_save_after_its_journal_is_lost_walks_the_copy<H: TestHistory>() {
         assert_eq!(store.backend.reads() - reads, 2, "{loss:?}: the save walked the copy");
         assert_eq!(store.change_file("a.txt").as_deref(), Some("2"), "{loss:?}");
         assert_eq!(store.change_file("b.txt").as_deref(), Some("2"), "{loss:?}");
+
+        store.write(copy, "a.txt", "3");
+        let reads = store.backend.reads();
+        let hint = written(&mut store, copy, &["a.txt"]);
+        saved(&mut store, copy, &hint);
+        assert_eq!(store.backend.reads() - reads, 1, "{loss:?}: the save after the walk read its hint alone");
+        assert_eq!(store.change_file("a.txt").as_deref(), Some("3"), "{loss:?}");
     }
 }
 

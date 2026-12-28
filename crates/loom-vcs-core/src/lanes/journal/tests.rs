@@ -302,3 +302,202 @@ fn a_journal_without_its_marks_directory_reads_as_unknown_until_the_save_that_re
     journal.clear_through(&read.through).unwrap();
     assert!(journal.open().unwrap().dirty.is_nothing());
 }
+
+/// The journal's lock held, as another process's append or clear holds it, until dropped.
+struct Held {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    holder: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        let _ended = self.holder.take().map(std::thread::JoinHandle::join);
+    }
+}
+
+/// Takes the journal's lock the way its own steps do, and holds it until the returned value is dropped.
+fn hold_lock(dir: &Path) -> Held {
+    let (held, taken) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let journal = FileJournal::at(dir);
+    let holder = std::thread::spawn(move || {
+        let _held = journal.locked(|_| {
+            held.send(()).unwrap();
+            let _ = released.recv();
+            Ok(())
+        });
+    });
+    taken.recv().expect("the journal's lock was taken");
+    Held { release: Some(release), holder: Some(holder) }
+}
+
+fn soon() -> Option<Instant> {
+    Some(Instant::now() + std::time::Duration::from_millis(50))
+}
+
+/// An append of `name` that cannot have the lock by its deadline.
+fn timed_out_append(dir: &Path, name: &str) {
+    let _held = hold_lock(dir);
+    let appended = FileJournal::at(dir).until(soon()).append(&paths(1, &[name]));
+    assert!(matches!(appended, Err(Error::Busy(_))), "{appended:?}");
+}
+
+/// Every path under `dir`, deepest first, so each can be removed in turn.
+fn paths_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(paths_under(&path));
+        }
+        found.push(path);
+    }
+    found.sort();
+    found.reverse();
+    found
+}
+
+fn remove(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }
+}
+
+/// Removes the `nth` path under `dir`, deepest first; false when there are not that many.
+fn lose_nth(dir: &Path, nth: usize) -> bool {
+    let Some(path) = paths_under(dir).into_iter().nth(nth) else { return false };
+    remove(&path).unwrap();
+    true
+}
+
+/// Whether a read of the journal now would save `name`.
+fn covers(dir: &Path, name: &str) -> bool {
+    FileJournal::at(dir).open().unwrap().dirty.covers(&paths(1, &[name]))
+}
+
+/// A journal's directory, with a parent of its own that a test may move.
+fn journal_dir() -> (tempfile::TempDir, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("parent").join("area");
+    FileJournal::make(&dir).unwrap();
+    (root, dir)
+}
+
+/// A save reads after a path under the journal's directory is lost, and walks; an append past its deadline comes
+/// while it walks, then another path there is lost. The save's clear leaves the append's path to be saved: the append
+/// came after the save read, so only a later read may drop it.
+#[test]
+fn an_append_past_its_deadline_during_a_walk_survives_a_loss_before_and_after_it() {
+    for before in 0..8 {
+        for after in 0..8 {
+            let (_root, dir) = journal_dir();
+            if !lose_nth(&dir, before) {
+                continue;
+            }
+            let mut save = FileJournal::at(&dir);
+            let read = save.open().unwrap();
+            timed_out_append(&dir, "f.txt");
+            if !lose_nth(&dir, after) {
+                continue;
+            }
+            save.clear_through(&read.through).unwrap();
+            assert!(covers(&dir, "f.txt"), "lost path {before} before the read and path {after} after the append");
+        }
+    }
+}
+
+/// After an append past its deadline, losing any one path under the journal's directory, or a directory there made
+/// again empty, as a killed append would leave it, still leaves the appended path to be saved.
+#[test]
+fn an_append_past_its_deadline_survives_any_one_path_under_its_directory_lost() {
+    for nth in 0..8 {
+        for made_again in [false, true] {
+            let (_root, dir) = journal_dir();
+            timed_out_append(&dir, "e.txt");
+            let Some(path) = paths_under(&dir).into_iter().nth(nth) else { continue };
+            let was_dir = path.is_dir();
+            remove(&path).unwrap();
+            if made_again && was_dir {
+                std::fs::create_dir(&path).unwrap();
+            }
+            assert!(covers(&dir, "e.txt"), "{} lost, made again empty: {made_again}", path.display());
+        }
+    }
+}
+
+/// While one process holds the journal's lock, deleting what can be deleted under the journal's directory never lets
+/// a second appender have the lock as well: it would write into a journal the holder is about to replace.
+#[test]
+fn a_second_appender_never_has_the_lock_while_it_is_held_whatever_is_deleted() {
+    let (_root, dir) = journal_dir();
+    let _held = hold_lock(&dir);
+    for path in paths_under(&dir) {
+        let _refused_while_held = remove(&path);
+    }
+    let appended = FileJournal::at(&dir).until(soon()).append(&paths(1, &["f.txt"]));
+    assert!(matches!(appended, Err(Error::Busy(_))), "a second appender had the lock: {appended:?}");
+}
+
+/// On Windows the held lock pins the journal's directory: it cannot be removed, moved, or moved with its parent while
+/// held, so every step of the holder reaches the directory it locked.
+#[cfg(windows)]
+#[test]
+fn a_held_lock_pins_the_journal_directory_and_its_parent() {
+    let (root, dir) = journal_dir();
+    let parent = dir.parent().unwrap().to_path_buf();
+    let held = hold_lock(&dir);
+    let moved = std::fs::rename(&dir, parent.join("moved"));
+    let parent_moved = std::fs::rename(&parent, root.path().join("moved"));
+    let removed = std::fs::remove_dir_all(&dir);
+    drop(held);
+    assert!(moved.is_err(), "the directory moved while held");
+    assert!(parent_moved.is_err(), "its parent moved while held");
+    assert!(removed.is_err(), "the directory was removed while held");
+}
+
+/// Windows counts its boots in the registry. Read by two processes in one boot, the count is there and the same.
+#[cfg(windows)]
+#[test]
+fn windows_counts_its_boot_the_same_for_every_process() {
+    let read = || {
+        let key = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters";
+        let out = std::process::Command::new("reg").args(["query", key, "/v", "BootId"]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+        let line = text.lines().find(|line| line.trim_start().starts_with("BootId"));
+        line.and_then(|line| line.split_whitespace().last()).map(str::to_owned).unwrap_or_else(|| panic!("{text}"))
+    };
+    let first = read();
+    assert_eq!(first, read());
+    eprintln!("BootId {first}");
+}
+
+/// An append that cannot reach the journal, here for want of permission on its directory or on the file, fails or
+/// leaves the journal reading as `Unknown`; it never reports success with nothing written.
+#[cfg(unix)]
+#[test]
+fn an_append_that_cannot_reach_its_journal_fails_or_leaves_unknown() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let set = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    for target in ["", JOURNAL] {
+        let (_root, dir) = journal_dir();
+        let path = dir.join(target);
+        let was = std::fs::metadata(&path).unwrap().permissions().mode();
+        set(&path, 0o000);
+        let appended = FileJournal::at(&dir).until(soon()).append(&paths(1, &["f.txt"]));
+        set(&path, was);
+        assert!(appended.is_err() || covers(&dir, "f.txt"), "{target:?} unreadable: {appended:?}");
+    }
+}
+
+/// Making the journal again over one that lost its trust, as a create run again would, leaves it reading as
+/// `Unknown`: only a save that walks may trust it again.
+#[test]
+fn making_a_journal_again_over_one_that_lost_its_trust_leaves_it_unknown() {
+    let (_root, dir) = journal_dir();
+    timed_out_append(&dir, "f.txt");
+    for path in paths_under(&dir).into_iter().filter(|path| *path != dir.join(JOURNAL)) {
+        remove(&path).unwrap();
+    }
+    FileJournal::make(&dir).unwrap();
+    assert!(covers(&dir, "f.txt"));
+}
