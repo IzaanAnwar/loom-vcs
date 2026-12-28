@@ -1,9 +1,11 @@
 //! The processes seen holding a generation. Seeing one keeps the generation and is reported. The view is complete when
-//! every process of this user that the kernel lets it inspect was inspected: a retired generation lies in the area,
-//! which only this user may enter, so another user's process holds one only if it entered it while it was at the
-//! copy's name, or if it is privileged, and a process of this user the kernel refuses to show is privileged too.
-//! Those, and descriptors in flight between processes, are what a complete view can still miss. Loom's own process is
-//! never a holder: what it has open under a generation, it opened to read or prune that generation.
+//! every process of this user was inspected: a retired generation lies in the area, which only this user may enter, so
+//! another user's process holds one only if it entered it while it was at the copy's name, or if it is privileged. A
+//! process of this user the kernel refuses to show, as it refuses one that made itself non-dumpable or a sandboxed one,
+//! makes the view incomplete. Descriptors in flight between processes are what a complete view can still miss. Loom's
+//! own process is never a holder: what it has open under a generation, it opened to read or prune that generation, and a
+//! program that embeds loom shares its process, so what that program holds is never seen here; the lease that freeing
+//! takes sees it.
 //!
 //! The same scan names the files a process can write without moving their stamps: through a shared writable mapping,
 //! or a descriptor opened for writing, which may have asked the kernel not to update the times. A save reads those
@@ -40,6 +42,7 @@ pub struct Scan {
     roots: Vec<PathBuf>,
     sightings: Vec<Sighting>,
     complete: bool,
+    sandboxed: bool,
 }
 
 impl Scan {
@@ -49,7 +52,8 @@ impl Scan {
             roots.iter().map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.clone())).collect();
         let (mut sightings, complete) = platform::scan(&roots);
         sightings.retain(|s| s.pid != std::process::id());
-        Scan { roots, sightings, complete }
+        let sandboxed = platform::sandboxed();
+        Scan { roots, sightings, complete: complete && !sandboxed, sandboxed }
     }
 
     /// The processes holding anything under `root`, one per process and way of holding.
@@ -60,7 +64,7 @@ impl Scan {
                 seen.push(Holder { pid: s.pid, command: s.command.clone(), how: s.how });
             }
         }
-        Holders { seen, complete: self.complete }
+        Holders { seen, complete: self.complete, sandboxed: self.sandboxed }
     }
 
     /// The paths under `root`, relative to it, of the files a process can write through a mapping or a descriptor.
@@ -162,7 +166,37 @@ mod tests {
         holder.wait().unwrap();
         assert_eq!(writable, HashSet::from(["written".to_string()]), "{writable:?}");
         assert!(holders.iter().any(|h| h.how == HeldBy::Descriptor && h.pid == holder.id()), "{holders:?}");
-        assert!(scan.holders(&root).complete, "every process of this user the kernel shows was inspected");
         assert_eq!(Scan::of(&[]).writable(&root), HashSet::new(), "a root the scan did not look under");
+    }
+
+    /// A process of this user that made itself non-dumpable, so the kernel shows its descriptors to nobody but root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_of_this_user_the_kernel_will_not_show_makes_the_view_incomplete() {
+        let mut ready = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(ready.as_mut_ptr()) }, 0);
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            // Only calls that are safe after a fork in a threaded process.
+            unsafe {
+                libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+                libc::write(ready[1], b"r".as_ptr().cast(), 1);
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        let mut byte = [0u8; 1];
+        assert_eq!(unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) }, 1);
+        let root = std::env::temp_dir();
+        let complete = Scan::of(std::slice::from_ref(&root)).holders(&root).complete;
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+            libc::close(ready[0]);
+            libc::close(ready[1]);
+        }
+        assert!(!complete, "a hidden process of this user was read as holding nothing");
     }
 }

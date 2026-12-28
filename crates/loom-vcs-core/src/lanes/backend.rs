@@ -157,6 +157,8 @@ pub struct Holders {
     pub seen: Vec<Holder>,
     /// False when some process could not be inspected.
     pub complete: bool,
+    /// Loom itself runs in a sandbox, which hides other processes from it.
+    pub sandboxed: bool,
 }
 
 /// Where a retired generation is, as a prune run located it.

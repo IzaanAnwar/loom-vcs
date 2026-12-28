@@ -327,6 +327,12 @@ fn check(rc: libc::c_int) -> io::Result<()> {
     if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// Clears `errno` before a call that can fail without returning an error, so its value after says whether it did.
+#[cfg(target_os = "macos")]
+pub fn clear_errno() {
+    set_errno(0);
+}
+
 fn set_errno(value: libc::c_int) {
     #[cfg(target_os = "macos")]
     unsafe {
