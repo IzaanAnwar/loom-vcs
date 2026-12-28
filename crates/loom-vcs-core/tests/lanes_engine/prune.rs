@@ -477,6 +477,26 @@ fn close_archives_then_frees_every_generation_and_frees_the_name() {
     assert_ne!(again, copy, "the name is free for a new copy");
 }
 
+/// An archive moves the copy into a fresh slot no build ever named, so the build log knows nothing of it there. A prune
+/// finds the generation by the lane's record, carries what was written into it since, and frees it.
+#[test]
+fn an_archived_generation_in_a_slot_no_build_named_is_saved_and_freed() {
+    let mut store = Store::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let place = store.lane(copy).place;
+    let live = store.lane(copy).live.unwrap();
+    store.lanes().archive(copy).unwrap();
+    let retired = store.retired(copy);
+    let [archived] = &retired[..] else { panic!("the archived generation retires: {retired:?}") };
+    let built = store.outside.area_view(&place).unwrap().built;
+    assert!(!built.contains_key(&archived.slot), "no build named slot {}", archived.slot);
+    store.outside.write(&live.binding, "late.txt", Some(b"late")).unwrap();
+
+    assert_eq!(one(&mut store, copy).disposition, Disposition::Freed);
+    assert_eq!(store.change_file("late.txt").as_deref(), Some("late"));
+    assert!(store.retired(copy).is_empty());
+}
+
 /// A close whose archive is stopped reports why and prunes nothing; once the obstruction is gone, closing again
 /// finishes.
 #[test]
