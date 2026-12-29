@@ -20,7 +20,7 @@ use super::prune::left_by;
 use super::sys::{self, Dir, Kind};
 use super::{Copy, DiskBackend, points};
 use crate::lanes::backend::{CaptureSet, FreedAside, SavedAside};
-use crate::lanes::decide::prune::{self, Aside, AsideFound, Free, Left};
+use crate::lanes::decide::prune::{self, Aside, AsideFound, Free, Holding, Left};
 use crate::lanes::history::{ContentId, File, FileKind, Trees};
 use crate::lanes::ids::hex;
 use crate::{Error, Result};
@@ -293,15 +293,18 @@ fn free_file(
     size: u64,
 ) -> io::Result<Freeing> {
     let mut file = freeing.open_file_at(name)?;
-    let unused = match watch {
-        Watch::Leases => sys::take_write_lease(&file)?,
-        Watch::Scan { complete, writable } => *complete && !writable.contains(text) && !sys::others_may_write(&file)?,
+    let holding = match watch {
+        Watch::Leases if sys::take_write_lease(&file)? => Holding::Nobody,
+        Watch::Leases => Holding::Someone,
+        Watch::Scan { complete: false, .. } => Holding::Unknown,
+        Watch::Scan { writable, .. } if writable.contains(text) || sys::others_may_write(&file)? => Holding::Someone,
+        Watch::Scan { .. } => Holding::Nobody,
     };
-    let content = match (recorded, unused) {
-        (Some(Aside::Saved(_)), false) | (Some(Aside::BackedUp), _) => None,
+    let content = match (recorded, holding) {
+        (Some(Aside::Saved(_)), Holding::Someone | Holding::Unknown) | (Some(Aside::BackedUp), _) => None,
         _ => read_whole(&mut file).ok(),
     };
-    let found = AsideFound { recorded, unused, content: content.as_ref().map(File::content_id) };
+    let found = AsideFound { recorded, holding, content: content.as_ref().map(File::content_id) };
     match prune::may_free(&found) {
         Free::Free => {
             let leased = matches!(watch, Watch::Leases);

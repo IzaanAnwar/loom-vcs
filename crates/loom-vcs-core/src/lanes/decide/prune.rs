@@ -89,6 +89,9 @@ pub enum Left {
     DescriptorLimit,
     /// Another process holds it open or mapped, so its bytes could still move: the next run tries again.
     InUse,
+    /// On a volume without leases, the look at the processes could not see every one of this user's, so who holds it
+    /// is unknown: it is kept, and the generation's report names the processes that refused.
+    HoldersUnknown,
 }
 
 /// What the set-aside area's record says of one entry, with the content type the backend compares.
@@ -107,11 +110,21 @@ pub enum Aside<C> {
 pub struct AsideFound<C> {
     /// What the record says of it; `None` when no record names it.
     pub recorded: Option<Aside<C>>,
+    pub holding: Holding,
+    /// Its content as read while nobody else held it; `None` when it could not be read.
+    pub content: Option<C>,
+}
+
+/// Whether another process may hold a set-aside entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Holding {
     /// No other process holds it open or mapped: a write lease was granted, or, on a volume without leases, a complete
     /// look at the processes saw none and no one but its owner may write it.
-    pub unused: bool,
-    /// Its content as read while unused; `None` when it could not be read.
-    pub content: Option<C>,
+    Nobody,
+    /// A lease was refused, or the look saw a process that can write it, or someone else may write it.
+    Someone,
+    /// On a volume without leases, the look at the processes was incomplete.
+    Unknown,
 }
 
 /// What a run does with a set-aside entry.
@@ -132,7 +145,8 @@ pub fn may_free<C: Eq>(found: &AsideFound<C>) -> Free {
         None => Free::BackUp,
         Some(Aside::BackedUp) => Free::Keep(Left::UnknownIdentity),
         Some(Aside::Cache) => Free::Free,
-        Some(Aside::Saved(_)) if !found.unused => Free::Keep(Left::InUse),
+        Some(Aside::Saved(_)) if found.holding == Holding::Someone => Free::Keep(Left::InUse),
+        Some(Aside::Saved(_)) if found.holding == Holding::Unknown => Free::Keep(Left::HoldersUnknown),
         Some(Aside::Saved(saved)) => match &found.content {
             None => Free::Keep(Left::Unreadable),
             Some(content) if content == saved => Free::Free,
@@ -343,7 +357,8 @@ mod tests {
     }
 
     fn aside(recorded: Option<Aside<u8>>, unused: bool, content: Option<u8>) -> Free {
-        may_free(&AsideFound { recorded, unused, content })
+        let holding = if unused { Holding::Nobody } else { Holding::Someone };
+        may_free(&AsideFound { recorded, holding, content })
     }
 
     /// A set-aside file goes only with its bytes, read while nobody else held it, equal to the bytes saved; changed
@@ -357,6 +372,8 @@ mod tests {
         assert_eq!(aside(None, true, Some(1)), Free::BackUp, "no record names it");
         assert_eq!(aside(Some(Aside::BackedUp), true, Some(1)), Free::Keep(Left::UnknownIdentity), "never freed");
         assert_eq!(aside(Some(Aside::Cache), false, None), Free::Free, "a cache holds nothing saved");
+        let unknown = AsideFound { recorded: Some(Aside::Saved(1)), holding: Holding::Unknown, content: Some(1) };
+        assert_eq!(may_free(&unknown), Free::Keep(Left::HoldersUnknown), "an incomplete look frees nothing");
     }
 
     /// A sound read is not enough: a file goes only while the saved change or backup holds its bytes, or it is a

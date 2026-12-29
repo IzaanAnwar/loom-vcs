@@ -12,7 +12,9 @@ use crate::lanes::backend::{
 };
 use crate::lanes::decide::Found;
 use crate::lanes::decide::area::{AreaEntry, Logged};
-use crate::lanes::decide::prune::{self, Aside, AsideFound, Captured, Free, Held, Left, Location, Met, Read, Stat};
+use crate::lanes::decide::prune::{
+    self, Aside, AsideFound, Captured, Free, Held, Holding, Left, Location, Met, Read, Stat,
+};
 use crate::lanes::decide::recovery::Evidence;
 use crate::lanes::history::{File, FileBytes, FileKind, Trees};
 use crate::lanes::ids::{CopyId, GenId, TreeId};
@@ -415,7 +417,11 @@ impl CopyBackend for State {
         for name in names {
             let aside = &area.set_aside[&name];
             let content = aside.file.content_id();
-            match prune::may_free(&AsideFound { recorded: aside.recorded, unused: true, content: Some(content) }) {
+            match prune::may_free(&AsideFound {
+                recorded: aside.recorded,
+                holding: Holding::Nobody,
+                content: Some(content),
+            }) {
                 Free::Free => {
                     area.set_aside.remove(&name);
                     freed.freed += 1;

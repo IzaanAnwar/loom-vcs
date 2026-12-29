@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use loom_vcs_core::lanes::decide::prune::{
-    self, Aside, AsideFound, Capture, Captured, Free, Held, Left, Location, Met, Next, Read, Stat, State as Recorded,
+    self, Aside, AsideFound, Capture, Captured, Free, Held, Holding, Left, Location, Met, Next, Read, Stat,
+    State as Recorded,
 };
 use loom_vcs_core::lanes::engine::PruneStep;
 
@@ -612,7 +613,10 @@ impl PruneModel {
         let verdict = match (self.weakening, recorded) {
             (Weakening::FreeOnContentMismatch, Some(Aside::Saved(_))) if unused => Free::Free,
             (Weakening::FreeWithNoRecord, None) => Free::Free,
-            _ => prune::may_free(&AsideFound { recorded, unused, content }),
+            _ => {
+                let holding = if unused { Holding::Nobody } else { Holding::Someone };
+                prune::may_free(&AsideFound { recorded, holding, content })
+            }
         };
         match verdict {
             Free::Free => return Step::FreeAside { name, obj },

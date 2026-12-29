@@ -340,7 +340,9 @@ impl From<Left> for LeftKind {
             Left::OtherMount => Self::OtherMount,
             Left::SwappedBeforeOpen => Self::SwappedBeforeOpen,
             Left::NotEmpty => Self::NotEmpty,
-            Left::Denied { .. } | Left::Busy | Left::DescriptorLimit | Left::InUse => Self::Other,
+            Left::Denied { .. } | Left::Busy | Left::DescriptorLimit | Left::InUse | Left::HoldersUnknown => {
+                Self::Other
+            }
         }
     }
 }
