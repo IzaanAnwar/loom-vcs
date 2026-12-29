@@ -190,6 +190,8 @@ pub enum Weakening {
     SetAsideBeforeRecordFlushed,
     /// Freeing drops freed entries from the record before their unlinks are on disk.
     RecordBeforeFreeingSync,
+    /// A run frees, and sets aside, on a volume another machine can write, as if a lease or scan reached its writers.
+    FreeOnSharedVolume,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -250,6 +252,11 @@ pub enum Action {
     Release,
     /// A person removes the freeing area's record by hand.
     LoseRecord,
+    /// This machine begins to export the volume, between two runs.
+    Share,
+    /// A process on another machine opens `a` through the share and writes it without moving a stamp, which no lease
+    /// or scan on this machine sees.
+    OtherKernelWrite,
 }
 
 /// What a run ended with, as its report says.
@@ -275,6 +282,8 @@ pub enum Kept {
     /// Something else was in its slot.
     IdentityMismatch,
     CapturedMeanwhile,
+    /// Nothing proves a file unused on the volume.
+    Unproven,
 }
 
 /// Cases the checker must reach.
@@ -311,6 +320,10 @@ pub enum Seen {
     FoundMoved,
     /// Another process moved the generation out of the prune area during a run, which kept it.
     MovedOutKept,
+    /// A run on a volume another machine can write kept the generation whole.
+    UnprovenKept,
+    /// An entry set aside while the volume was local was kept once it was exported.
+    AsideUnproven,
 }
 
 /// `Left` without its payloads, for witnesses.
@@ -340,9 +353,12 @@ impl From<Left> for LeftKind {
             Left::OtherMount => Self::OtherMount,
             Left::SwappedBeforeOpen => Self::SwappedBeforeOpen,
             Left::NotEmpty => Self::NotEmpty,
-            Left::Denied { .. } | Left::Busy | Left::DescriptorLimit | Left::InUse | Left::HoldersUnknown => {
-                Self::Other
-            }
+            Left::Denied { .. }
+            | Left::Busy
+            | Left::DescriptorLimit
+            | Left::InUse
+            | Left::HoldersUnknown
+            | Left::Unproven => Self::Other,
         }
     }
 }
@@ -397,6 +413,10 @@ pub struct State {
     hidden_used: bool,
     /// A person removed the record by hand.
     record_lost: bool,
+    /// This machine exports the volume, so another machine can write it.
+    shared: bool,
+    /// A process on another machine holds `a` to write it.
+    remote: bool,
     /// Visible writes, which move a stamp: (file, bytes).
     visible: BTreeSet<(Obj, Bytes)>,
     /// Every (file, bytes) a file ever held, with the versions saved before the model starts.
@@ -504,6 +524,8 @@ impl PruneModel {
             hidden: false,
             hidden_used: false,
             record_lost: false,
+            shared: false,
+            remote: false,
             visible: BTreeSet::new(),
             versions,
             hidden_writes: BTreeSet::new(),
@@ -526,6 +548,10 @@ impl PruneModel {
                 }
                 if s.hidden {
                     actions.push(Action::HiddenWrite);
+                }
+                // It opens `a` by its path in the generation, or writes the file it already holds.
+                if s.shared && (s.remote || s.fs.at(ROOT, NAME_A) == Some(A)) {
+                    actions.push(Action::OtherKernelWrite);
                 }
                 if !s.records.is_empty() {
                     actions.push(Action::LoseRecord);
@@ -569,6 +595,11 @@ impl Model for PruneModel {
             if s.hidden {
                 actions.push(Action::Release);
             }
+            // Each run reads whether the volume is exported as it starts, so an export that begins between runs is
+            // the change of reach a run can meet.
+            if !s.shared && s.run.is_none() {
+                actions.push(Action::Share);
+            }
         }
         if s.lane.is_some() {
             actions.push(Action::LaneStep);
@@ -597,7 +628,7 @@ impl Model for PruneModel {
         match action {
             Action::Attempt => {
                 s.runs += 1;
-                s.run = Some(Run::start());
+                s.run = Some(Run::start(s.shared));
             }
             Action::Step => self.step(&mut s),
             Action::LaneStep => world::lane_step(&mut s, self.weakening),
@@ -623,6 +654,7 @@ impl Model for PruneModel {
             }
             Action::AcquireHidden => (s.hidden, s.hidden_used) = (true, true),
             Action::Release => s.hidden = false,
+            Action::Share => s.shared = true,
             event => {
                 s.events_left -= 1;
                 if !world::act(&mut s, event, self) {
@@ -719,6 +751,8 @@ impl PruneModel {
                 witness!("changed after capture left", Seen::Left(L::ChangedAfterCapture)),
                 witness!("lane capture during walk", Seen::LaneCaptureDuringWalk),
                 witness!("captured meanwhile", Seen::CapturedMeanwhile),
+                witness!("kept where nothing proves it unused", Seen::UnprovenKept),
+                witness!("set aside kept once shared", Seen::AsideUnproven),
             ],
             Scenario::Cut => vec![witness!("resumed after removal began", Seen::Resumed)],
             Scenario::Unreadable => vec![witness!("unreadable left", Seen::Left(L::Unreadable))],
@@ -740,7 +774,7 @@ fn replayable(s: &State, event: Action, meet: Meet, backend: Backend) -> bool {
             Action::LaneCapture => !copy_locked,
             Action::Swap(Spot::Slot) => s.fs.at(SLOTS, SLOT) == Some(ROOT),
             Action::Swap(_) | Action::Mount | Action::HardLink => false,
-            Action::HiddenWrite | Action::LoseRecord => false,
+            Action::HiddenWrite | Action::LoseRecord | Action::OtherKernelWrite => false,
             _ => true,
         },
         Meet::Read(name) => event == Action::Write(name),

@@ -35,6 +35,8 @@ pub struct Run {
     left_by: BTreeSet<(Option<Name>, LeftKind)>,
     /// The freeing area's entries this run has still to look at.
     freeing: Vec<Name>,
+    /// The volume read as one another machine can write when the run started: nothing proves a file unused.
+    unproven: bool,
 }
 
 /// A directory the walk is in: the names its full listing read that are still to be handled, and where it is named.
@@ -157,7 +159,7 @@ impl Run {
         }
     }
 
-    pub fn start() -> Self {
+    pub fn start(shared: bool) -> Self {
         Self {
             step: Step::FreeList,
             at: None,
@@ -170,6 +172,7 @@ impl Run {
             left: None,
             left_by: BTreeSet::new(),
             freeing: vec![],
+            unproven: shared,
         }
     }
 }
@@ -236,6 +239,10 @@ impl PruneModel {
             }
             Step::Lease { name } => {
                 let Some(obj) = s.fs.at(FREEING, name) else { return Some(Step::FreeNext) };
+                if run.unproven && weak != Weakening::FreeOnSharedVolume {
+                    s.seen.insert(Seen::AsideUnproven);
+                    return Some(Step::FreeNext);
+                }
                 // The kernel refuses the lease while a process holds the file open or mapped.
                 let unused = weak == Weakening::FreeWithoutLease || !(s.hidden && obj == A);
                 Some(Step::ReadAside { name, obj, unused })
@@ -247,7 +254,7 @@ impl PruneModel {
                     s.seen.insert(Seen::AsideFreed);
                     // Freeing compares content, so a file swapped in with bytes some saved file held loses nothing.
                     // A file a power cut left under its old name too loses nothing: that name keeps it for the walk.
-                    let held_to_write = s.hidden && obj == A;
+                    let held_to_write = (s.hidden || s.remote) && obj == A;
                     let unsaved = bytes(s, obj).is_some_and(|b| !s.stored.iter().any(|(_, saved)| *saved == b));
                     s.lost |= !s.fs.is_named(obj) && (held_to_write || unsaved);
                 }
@@ -438,6 +445,10 @@ impl PruneModel {
     /// Looks for the generation by identity, in its slot and then in the prune area, and takes the resume row.
     fn locate(&self, s: &mut State, run: &mut Run) -> Option<Step> {
         let recorded = s.record.expect("a run starts only with a record");
+        if run.unproven && self.weakening != Weakening::FreeOnSharedVolume {
+            s.seen.insert(Seen::UnprovenKept);
+            return end(s, Outcome::Kept(Kept::Unproven));
+        }
         if recorded != Recorded::Retired {
             s.seen.insert(Seen::Resumed);
         }

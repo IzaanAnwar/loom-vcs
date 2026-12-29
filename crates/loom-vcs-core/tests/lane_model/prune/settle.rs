@@ -1,5 +1,6 @@
 //! Whether a state settles: once interference stops, the current run and a few more clear the record and free what
-//! was set aside, or leave only entries that stay until a person acts, each named in the report.
+//! was set aside, or leave only entries that stay until a person acts, each named in the report. A volume another
+//! machine can write keeps everything until a person moves the copies, and every report says so.
 
 use super::run::Run;
 use super::{Outcome, PruneModel, State};
@@ -15,7 +16,7 @@ impl PruneModel {
         let mut t = s.clone();
         (t.events_left, t.ticks_left, t.cuts_left, t.kills_left) = (0, 0, 0, 0);
         // Holders are processes, which end once the world goes quiet.
-        (t.held, t.hidden) = (false, false);
+        (t.held, t.hidden, t.remote) = (false, false, false);
         while t.lane.is_some() {
             super::world::lane_step(&mut t, self.weakening);
         }
@@ -29,10 +30,13 @@ impl PruneModel {
             // Time passes between runs, so a file written in the granule of an earlier read is no longer recent.
             t.clock += 1;
             t.runs += 1;
-            t.run = Some(Run::start());
+            t.run = Some(Run::start(t.shared));
             if !self.finish(&mut t) {
                 return false;
             }
+        }
+        if t.shared && self.weakening != super::Weakening::FreeOnSharedVolume {
+            return t.record.is_none() || t.last == Some(Outcome::Kept(super::Kept::Unproven));
         }
         (t.record.is_none() || t.last == Some(Outcome::Partial { lasting: true })) && !super::waiting(&t)
     }
