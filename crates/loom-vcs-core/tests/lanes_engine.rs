@@ -446,8 +446,8 @@ fn a_save_reads_a_retired_generation_only_while_a_process_holds_it_and_once_afte
     assert_eq!(listed(&mut store), 0);
 }
 
-/// Watches that are lost are unknown, so every retired generation is read once more: a stats directory removed while
-/// the area is open, or one emptied of its mark by hand.
+/// Only a capture's mark lets a save skip a generation, so every retired generation is read once more when the marks
+/// are lost: a stats directory removed while the area is open, or its marks removed by hand.
 #[cfg(unix)]
 #[test]
 fn a_lost_watch_directory_lists_every_retired_generation_once() {
@@ -473,8 +473,12 @@ fn a_lost_watch_directory_lists_every_retired_generation_once() {
     store.lanes().update(copy).unwrap();
     assert_eq!(listed(&mut store), 0, "listed once");
 
-    std::fs::remove_file(stats.join("watches.whole")).unwrap();
-    assert_eq!(listed(&mut store), 2, "the mark went: an update with nothing new retired none");
+    for mark in
+        std::fs::read_dir(&stats).unwrap().flatten().filter(|e| e.path().extension() == Some("captured".as_ref()))
+    {
+        std::fs::remove_file(mark.path()).unwrap();
+    }
+    assert_eq!(listed(&mut store), 2, "the marks went: an update with nothing new retired none");
     store.lanes().update(copy).unwrap();
     assert_eq!(listed(&mut store), 0, "listed once");
 }

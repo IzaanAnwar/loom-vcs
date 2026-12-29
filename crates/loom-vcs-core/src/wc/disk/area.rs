@@ -166,7 +166,7 @@ impl Area {
     pub fn forget(&self, generation: GenId) -> Result<()> {
         let io = |e| Error::io(format!("forget generation {generation}"))(e);
         self.records().remove(generation).map_err(io)?;
-        self.watches().end(generation).map_err(io)
+        self.watches().forget(generation).map_err(io)
     }
 
     /// The copy lock, or `Unavailable` at once if another process holds it.
@@ -351,8 +351,6 @@ fn make_whole(root: &Dir, temp: &CStr) -> Result<()> {
     for sub in [SLOTS, PRUNE, STATS, FREEING] {
         dir.mkdir_at(sub, 0o700).map_err(io)?;
     }
-    let stats = dir.open_at(STATS).map_err(io)?;
-    Watches { dir: &stats }.rebuild(Vec::<GenId>::new()).map_err(io)?;
     let id = random_hex()?;
     let file = dir.create_file_at(ID_FILE, format!("{id}\n").as_bytes(), 0o600).map_err(io)?;
     file.sync_all().map_err(io)?;

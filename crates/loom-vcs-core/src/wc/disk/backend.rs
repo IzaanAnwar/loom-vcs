@@ -124,17 +124,13 @@ impl CopyBackend for DiskBackend {
     }
 
     /// Lists the watched generations still in the area, each marked held when the last look that ended saw a process
-    /// holding it. Watches that are not whole are unknown, so every retired generation is watched again first.
+    /// holding it. It writes nothing: a generation no capture marked is watched.
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>> {
         let wanted = Place::of(place)?;
         let Some(copy) = self.copies.values().find(|c| c.place == wanted) else { return Ok(vec![]) };
         let watches = copy.area.watches();
-        let retired = retired_in(copy)?;
-        if !watches.whole().map_err(Error::io("the watches"))? {
-            watches.rebuild(retired.iter().map(|(generation, _, _)| *generation)).map_err(Error::io("the watches"))?;
-        }
         let mut written = vec![];
-        for (generation, _, _) in retired {
+        for (generation, _, _) in retired_in(copy)? {
             let sightings =
                 watches.of(generation).map_err(Error::io(format!("the watch on generation {generation}")))?;
             if let Some(sightings) = sightings {
