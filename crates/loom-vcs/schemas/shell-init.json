@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "shell-init.json",
+  "title": "data of shell-init",
+  "$comment": "Not built yet: the command always refuses, so no data is valid.",
+  "not": {}
+}

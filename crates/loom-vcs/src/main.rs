@@ -1,6 +1,5 @@
-//! `loom-vcs`: the standalone command line. It has no commands yet.
+//! `loom-vcs`: version control for people and agents working at once.
 
-fn main() {
-    eprintln!("loom-vcs: no commands yet");
-    std::process::exit(2);
+fn main() -> std::process::ExitCode {
+    loom_vcs::main()
 }

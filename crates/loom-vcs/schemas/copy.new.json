@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "copy.new.json",
+  "title": "data of copy new",
+  "$comment": "Not built yet: the command always refuses, so no data is valid.",
+  "not": {}
+}

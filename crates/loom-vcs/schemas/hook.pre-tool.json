@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "hook.pre-tool.json",
+  "title": "stdout of hook pre-tool when it decides: the harness's decision, never loom-vcs's envelope; when it cannot decide, stdout is empty",
+  "type": "object",
+  "required": [
+    "hookSpecificOutput"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "hookSpecificOutput": {
+      "type": "object",
+      "required": [
+        "hookEventName",
+        "permissionDecision",
+        "permissionDecisionReason"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "hookEventName": {
+          "const": "PreToolUse"
+        },
+        "permissionDecision": {
+          "enum": [
+            "deny"
+          ],
+          "description": "Never allow: that would approve the call past the person's own permission rules"
+        },
+        "permissionDecisionReason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

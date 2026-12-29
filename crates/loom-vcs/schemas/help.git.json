@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "help.git.json",
+  "title": "data of help git [<verb>]",
+  "type": "object",
+  "required": [
+    "verb",
+    "kind",
+    "intents"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "verb": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The git verb asked about; null for the general page"
+    },
+    "kind": {
+      "enum": [
+        "shared",
+        "dropped",
+        null
+      ],
+      "description": "shared: loom-vcs has the command too and runs it as its own; dropped: it does not"
+    },
+    "intents": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "envelope.json#/$defs/intent"
+      },
+      "description": "What the verb may mean here; on the general page, what git users most often mean"
+    },
+    "verbs": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Every git verb in the map; on the general page only",
+      "items": {
+        "type": "object",
+        "required": [
+          "verb",
+          "kind"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "verb": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "shared",
+              "dropped"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "if": {
+    "properties": {
+      "verb": {
+        "type": "null"
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "verbs"
+    ],
+    "properties": {
+      "kind": {
+        "type": "null"
+      }
+    }
+  },
+  "else": {
+    "not": {
+      "required": [
+        "verbs"
+      ]
+    },
+    "properties": {
+      "kind": {
+        "type": "string"
+      }
+    }
+  }
+}
