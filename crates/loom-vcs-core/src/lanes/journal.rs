@@ -27,8 +27,8 @@
 //! for the lock, the directory unreadable, a failed write. The journal read as `Unknown` already; the removal keeps it
 //! so where a power cut could undo the loss that made it untrusted.
 //!
-//! Every system loom-vcs ships on names its boot: Linux and macOS by a random identifier, Windows by its count of boots
-//! and the identifier its boot loader gives each one. A power cut can then only leave a journal that reads as
+//! Every system loom-vcs ships on names its boot by a random value that cannot outlive the boot: Linux and macOS
+//! their own, Windows one kept in a volatile registry key. A power cut can then only leave a journal that reads as
 //! `Unknown`, and a crash of the process leaves what it wrote in the page cache, so the journal flushes nothing. Where
 //! no boot can be named, every write and removal is made durable. The token holds the journal's id, so a cut that
 //! keeps one of a reset's two renames and loses the other leaves them unmatched.
@@ -489,65 +489,124 @@ fn boot_id() -> Vec<u8> {
     std::fs::read("/proc/sys/kernel/random/boot_id").unwrap_or_default().trim_ascii().to_vec()
 }
 
-/// Windows counts its boots in the registry, and its boot loader gives each boot an identifier. Both name the boot: a
-/// count a power cut early in a boot kept from being stored is told apart by the identifier.
+/// Windows keeps the boot's name in a volatile registry key, which it holds in memory only: the name cannot outlive
+/// the boot. A logoff unloads the key with the user's registry too, which costs one walk.
 #[cfg(windows)]
 fn boot_id() -> Vec<u8> {
-    let count = windows_boot::count().map(|count| count.to_string()).unwrap_or_default();
-    let identifier =
-        windows_boot::identifier().map(|id| id.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
-    match (count.is_empty(), identifier) {
-        (true, None) => vec![],
-        (_, identifier) => format!("{count}-{}", identifier.unwrap_or_default()).into_bytes(),
-    }
+    windows_boot::name().map(String::into_bytes).unwrap_or_default()
 }
 
 #[cfg(windows)]
 mod windows_boot {
-    use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+    use std::sync::OnceLock;
+
+    use windows_sys::Win32::Foundation::{ERROR_CHILD_MUST_BE_VOLATILE, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_CREATED_NEW_KEY, REG_OPTION_NON_VOLATILE,
+        REG_OPTION_VOLATILE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegGetValueW,
+        RegSetValueExW,
+    };
+
+    /// The key, under the user's registry, and its value holding the name.
+    const KEY: &str = r"Software\loom-vcs-boot";
+    const VALUE: &str = "id";
+    /// The child a check of the key's volatility tries to make.
+    const PROBE: &str = "probe";
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain([0]).collect()
     }
 
-    /// The count of boots the kernel keeps in the registry.
-    pub(super) fn count() -> Option<u32> {
-        let key = wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters");
-        let name = wide("BootId");
-        let (mut value, mut len) = (0u32, size_of::<u32>() as u32);
-        // SAFETY: both names are NUL-terminated, and `value` holds the `len` bytes the call writes at most.
+    /// An open registry key, closed when dropped.
+    struct Key(HKEY);
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            // SAFETY: the handle was opened by `RegCreateKeyExW` and is closed once.
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+
+    /// Opens `name` under `parent`, making it with `options` where none is, and whether this call made it.
+    fn create(parent: HKEY, name: &str, options: u32) -> Result<(Key, bool), u32> {
+        let name = wide(name);
+        let (mut key, mut disposition) = (std::ptr::null_mut(), 0);
+        // SAFETY: the name is NUL-terminated, and both out-pointers are valid for the call.
+        let done = unsafe {
+            RegCreateKeyExW(
+                parent,
+                name.as_ptr(),
+                0,
+                std::ptr::null(),
+                options,
+                KEY_READ | KEY_WRITE,
+                std::ptr::null(),
+                &mut key,
+                &mut disposition,
+            )
+        };
+        match done {
+            ERROR_SUCCESS => Ok((Key(key), disposition == REG_CREATED_NEW_KEY)),
+            error => Err(error),
+        }
+    }
+
+    /// Whether the key lives in memory only: Windows refuses such a key a child kept on disk.
+    fn volatile(key: &Key) -> bool {
+        match create(key.0, PROBE, REG_OPTION_NON_VOLATILE) {
+            Err(error) => error == ERROR_CHILD_MUST_BE_VOLATILE,
+            Ok((probe, _)) => {
+                drop(probe);
+                let probe = wide(PROBE);
+                // SAFETY: the name is NUL-terminated.
+                unsafe { RegDeleteKeyW(key.0, probe.as_ptr()) };
+                false
+            }
+        }
+    }
+
+    fn set(key: &Key, name: &str) -> bool {
+        let (value, data) = (wide(VALUE), wide(name));
+        let len = u32::try_from(data.len() * 2).unwrap_or(u32::MAX);
+        // SAFETY: the value name is NUL-terminated, and `data` holds the `len` bytes passed.
+        unsafe { RegSetValueExW(key.0, value.as_ptr(), 0, REG_SZ, data.as_ptr().cast(), len) == ERROR_SUCCESS }
+    }
+
+    fn get(key: &Key) -> Option<String> {
+        let value = wide(VALUE);
+        let mut data = [0u16; 64];
+        let mut len = u32::try_from(size_of_val(&data)).unwrap_or(u32::MAX);
+        // SAFETY: the value name is NUL-terminated, and `data` holds the `len` bytes the call writes at most.
         let done = unsafe {
             RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                key.as_ptr(),
-                name.as_ptr(),
-                RRF_RT_REG_DWORD,
+                key.0,
+                std::ptr::null(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
                 std::ptr::null_mut(),
-                (&raw mut value).cast(),
+                data.as_mut_ptr().cast(),
                 &mut len,
             )
         };
-        (done == 0).then_some(value)
+        let chars = (len as usize / 2).saturating_sub(1);
+        let name = (done == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&data[..chars.min(data.len())]))?;
+        (name.len() == 32 && name.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(name)
     }
 
-    /// What the kernel keeps of the boot environment, the boot's identifier first.
-    #[repr(C)]
-    struct BootEnvironment {
-        identifier: [u8; 16],
-        _firmware: u32,
-        _flags: u64,
-    }
-
-    /// The identifier the boot loader gave this boot (`SystemBootEnvironmentInformation`).
-    pub(super) fn identifier() -> Option<[u8; 16]> {
-        const BOOT_ENVIRONMENT: i32 = 90;
-        let mut info = BootEnvironment { identifier: [0; 16], _firmware: 0, _flags: 0 };
-        let mut len = 0u32;
-        let size = size_of::<BootEnvironment>() as u32;
-        // SAFETY: `info` is a valid place of `size` bytes, which the call writes at most.
-        let status = unsafe { NtQuerySystemInformation(BOOT_ENVIRONMENT, (&raw mut info).cast(), size, &mut len) };
-        (status == 0 && info.identifier != [0; 16]).then_some(info.identifier)
+    /// The boot's name: 128 random bits, written by the first process to make the key in this boot and read by every
+    /// other. `None` while that first process has yet to write it, or when the key cannot be made or read, or is kept
+    /// on disk; the journal then names no boot and is not trusted across the change. Asked once per process.
+    pub(super) fn name() -> Option<String> {
+        static NAME: OnceLock<Option<String>> = OnceLock::new();
+        NAME.get_or_init(|| {
+            let (key, made) = create(HKEY_CURRENT_USER, KEY, REG_OPTION_VOLATILE).ok()?;
+            if made {
+                let name = format!("{:016x}{:016x}", super::random_id(), super::random_id());
+                return set(&key, &name).then_some(name);
+            }
+            if volatile(&key) { get(&key) } else { None }
+        })
+        .clone()
     }
 }
 

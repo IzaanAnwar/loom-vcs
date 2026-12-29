@@ -25,7 +25,7 @@ unicode-normalization = "0.1.26"
 libc = "0.2.177"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Wdk_System_SystemInformation", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Registry"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Registry"] }
 
 [dev-dependencies]
 loom-vcs-fixtures = { path = "../loom-vcs-fixtures" }
