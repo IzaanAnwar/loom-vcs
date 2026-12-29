@@ -1,10 +1,10 @@
 //! Kill points and the flush journal for crash tests. With the `test-fault` feature, a process whose
-//! `LOOM_VCS_KILL_AT` names a point aborts there, as a power cut or `kill -9` would stop it; one whose
+//! `LOOM_VCS_KILL_AT` names a point stops there, as a power cut or `kill -9` would stop it; one whose
 //! `LOOM_VCS_PAUSE_AT` names it waits there for a line on its standard input, so a test decides what another process
 //! does in between; and every flush the store makes is appended to the file `LOOM_VCS_FLUSH_LOG` names, so a test can
 //! drop whatever a power cut would lose. Without the feature every point and journal entry compiles to nothing.
 
-/// What a killed process prints just before it aborts, followed by the point's name, so a test can tell a kill at
+/// What a killed process prints just before it stops, followed by the point's name, so a test can tell a kill at
 /// the named point from any other way of dying.
 pub const KILLED_AT: &str = "loom-vcs: killed at ";
 /// What a process prints when it starts waiting at a point, followed by the point's name.
@@ -30,6 +30,11 @@ pub fn kill_point(name: &str) {
         let (point, nth) = at.split_once('#').map_or((at.as_str(), 1), |(p, n)| (p, n.parse().expect("a number")));
         if point == name && PASSED.fetch_add(1, Ordering::Relaxed) + 1 == nth {
             let _ = writeln!(std::io::stderr(), "{KILLED_AT}{at}");
+            // `SIGKILL`, as `kill -9` sends it: no handler, no unwinding, no core dump. Windows has none, so it aborts.
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(libc::getpid(), libc::SIGKILL);
+            }
             std::process::abort();
         }
     }
