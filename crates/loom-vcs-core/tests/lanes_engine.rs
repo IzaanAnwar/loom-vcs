@@ -479,6 +479,36 @@ fn a_lost_watch_directory_lists_every_retired_generation_once() {
     assert_eq!(listed(&mut store), 0, "listed once");
 }
 
+/// Nothing vouches for a generation from missing evidence: a look made while the build log was gone and the watches
+/// were lost lists nothing, and once the log is back, every retired generation is read once more.
+#[cfg(unix)]
+#[test]
+fn watches_lost_while_the_build_log_was_gone_list_every_retired_generation_once_it_is_back() {
+    use loom_vcs_core::lanes::backend::CopyBackend as _;
+    use loom_vcs_core::wc::disk::DiskBackend;
+    let mut store = Store::<on_disk::Directory>::with(&[("a.txt", "1")]);
+    let copy = store.create("main");
+    let place = store.lane(copy).place;
+    for text in ["2", "3"] {
+        store.move_change(&[("a.txt", text)]);
+        store.lanes().update(copy).unwrap();
+    }
+    let listed = |store: &mut Store<on_disk::Directory>| {
+        store.backend.look(&place).unwrap();
+        store.backend.looked(&place).unwrap();
+        store.backend.written(&place).unwrap().len()
+    };
+    assert_eq!(listed(&mut store), 0, "each was read once after it retired");
+    let area = DiskBackend::prune_path(&place).unwrap().parent().unwrap().to_path_buf();
+    let (log, away) = (area.join("builds.log"), area.join("builds.log.away"));
+
+    std::fs::remove_dir_all(area.join("stats")).unwrap();
+    std::fs::rename(&log, &away).unwrap();
+    assert_eq!(listed(&mut store), 0, "no build log names a generation");
+    std::fs::rename(&away, &log).unwrap();
+    assert_eq!(listed(&mut store), 2, "the watches were never known whole");
+}
+
 /// Loom's own descriptors are never a holder, such as a capture's under a retired generation while the look runs: a
 /// retired generation's watch ends at the first update after its last other holder left, and an update with nothing
 /// new saves once and reads nothing, though loom itself has a live file open for writing.
