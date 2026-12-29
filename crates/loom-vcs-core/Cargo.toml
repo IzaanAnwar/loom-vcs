@@ -38,5 +38,11 @@ name = "loom-vcs-crash-child"
 path = "src/bin/crash_child.rs"
 required-features = ["test-fault"]
 
+# The model checks are pure logic, the same on every system: CI runs them once, by name, on Linux and optimised.
+[[test]]
+name = "model_check"
+path = "tests/model_check.rs"
+test = false
+
 [lints]
 workspace = true

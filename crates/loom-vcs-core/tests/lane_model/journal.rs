@@ -5,8 +5,10 @@
 //! up before it has the lock and remove the token by path. A save reads under its locks: a trusted journal as its
 //! entries, an untrusted one reset first, to a new journal holding one `Unknown`, and its token. It captures what it
 //! read (every file for `Unknown`), publishes, and clears what it read. Two saves run at once as the copy's lock lets
-//! them, and any save may be killed between its steps. A create may run again. A person may remove the journal, its
-//! token or its directory, three times in all, and a power cut may come.
+//! them, and any save may be killed between its steps. A create may run again, while a journal is there: the real one
+//! makes a fresh, trusted journal where none is, which is safe only because a create runs before anything is at the
+//! copy's name, so no hook can have appended. A person may remove the journal, its token or its directory, three
+//! times in all, and a power cut may come.
 //!
 //! Where the boot is named (`Mode::NamedBoot`), a cut starts a new boot and may bring back any earlier state of the
 //! journal and of the token, each on its own. Where it is not (`Mode::Durable`), every write is flushed, and a cut may
@@ -69,6 +71,9 @@ pub enum Weakening {
     HookErrorIsGone,
     /// A hook that finds the journal untrusted leaves its token.
     UntrustedLeftAsIs,
+    /// An append flushes its entry but not the directory, which may still hold a reset whose save was killed before
+    /// it flushed.
+    AppendSkipsDirFlush,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -365,7 +370,14 @@ impl World {
         }
         let number = self.next();
         self.change_file(m, |journal| journal.entries.push((number, Entry::File(file))));
-        self.flush(m);
+        self.flush_append(m);
+    }
+
+    /// A hook's flush of the directory after its append.
+    fn flush_append(&mut self, m: &JournalModel) {
+        if !m.is(Weakening::AppendSkipsDirFlush) {
+            self.flush(m);
+        }
     }
 
     /// A save's read: a trusted journal as it is, an untrusted one reset first, in a directory made again if gone.
@@ -555,7 +567,7 @@ impl Model for JournalModel {
                 let hook = w.hook?;
                 // The hook ran its flushes as for any append; its bytes tore on the disk all the same.
                 w.change_file(m, |journal| journal.torn = true);
-                w.flush(m);
+                w.flush_append(m);
                 w.hook_returned(hook.file);
             }
             Action::HookFails => {
