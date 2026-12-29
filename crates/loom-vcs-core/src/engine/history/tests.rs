@@ -475,8 +475,18 @@ fn new_change(repo: &Repo, files: &[(&str, Option<&[u8]>)]) -> (ChangeId, String
     let info =
         repo.write_change(&crate::engine::model::Rev::Commit(&root), files, "change", &Default::default()).unwrap();
     let letters = info.change_id.clone();
-    let bytes = jj_lib::backend::ChangeId::try_from_reverse_hex(&letters).unwrap().as_bytes().to_vec();
-    (ChangeId::new(&bytes).unwrap(), letters)
+    (JjHistory::change_named(&letters).unwrap(), letters)
+}
+
+/// A change is named by the letters the store reports; anything else is refused.
+#[test]
+fn a_change_is_named_by_the_letters_the_store_reports() {
+    let (_dir, history) = history();
+    let (change, letters) = new_change(history.repo(), &[("a", Some(b"1"))]);
+    assert_eq!(JjHistory::change_named(&letters).unwrap(), change);
+    for not_letters in ["", "0123", "not a change"] {
+        assert!(matches!(JjHistory::change_named(not_letters), Err(Error::Refused(_))), "{not_letters:?}");
+    }
 }
 
 /// A new copy of `change` whose writer wrote `a` as `text`, not saved yet.

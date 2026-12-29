@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use loom_vcs_core::engine::{BackendKind, Identity, JjHistory, Provenance, Repo, Rev, StoreOptions};
 use loom_vcs_core::lanes::dirty::{Dirty, Touched};
 use loom_vcs_core::lanes::history::{Carry, ChangeTree, Edit, File, History as _, Published};
-use loom_vcs_core::lanes::ids::{ChangeId, GenId};
+use loom_vcs_core::lanes::ids::GenId;
 use loom_vcs_core::lanes::journal::{FileJournal, Journal as _};
 use loom_vcs_core::network::Network;
 
@@ -144,9 +144,7 @@ fn main() {
 
 /// Writes `text` to `file` in the change, as a lane save's publish does, until a publish lands.
 fn carry(store: Repo, prov: Provenance, change: &str, file: &str, text: &str) {
-    let letters = jj_lib::backend::ChangeId::try_from_reverse_hex(change).expect("a change id");
-    let letters = jj_lib::object_id::ObjectId::as_bytes(&letters);
-    let change = ChangeId::new(letters).expect("a change id");
+    let change = JjHistory::change_named(change).expect("a change id");
     let mut history = JjHistory::new(store, prov);
     loop {
         let head = history.head().expect("reading the head");

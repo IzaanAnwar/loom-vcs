@@ -58,6 +58,13 @@ impl JjHistory {
         &self.repo
     }
 
+    /// The change the store names as `letters` (a change id in its reports), as lane code follows it.
+    pub fn change_named(letters: &str) -> Result<ChangeId> {
+        let change = jj_lib::backend::ChangeId::try_from_reverse_hex(letters)
+            .ok_or_else(|| Error::Refused(format!("{letters:?} is not a change id")))?;
+        ChangeId::new(change.as_bytes())
+    }
+
     /// Every capture kept whole because no change could take it, as the head's records name them.
     pub fn backups(&self) -> Result<Vec<TreeId>> {
         let records = Records::read(&self.nodes, self.repo.git_store().head()?.records)?;
