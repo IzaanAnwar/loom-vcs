@@ -13,7 +13,8 @@
 //! Only trust is written down. The store's creation writes the log's first record, one with no commit id, saying the
 //! log was made with the store. Only a log that starts with it may answer "this store did not write that commit". An
 //! append makes a log that is gone again, so commits go on, but never writes that record: a log made again after a
-//! loss answers every commit it does not name with "who wrote it is unknown".
+//! loss answers every commit it does not name with "who wrote it is unknown". A reader that keeps an index checks it
+//! against the file on every miss, so a log lost and made again while it lives is read afresh.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -26,6 +27,9 @@ const MAGIC: &[u8; 4] = b"LVP1";
 const HEADER: usize = 12;
 /// Records larger than this are taken as corruption.
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
+/// How much of the log's start an index keeps to tell the log it read from one made again since. A log made again
+/// starts with a commit's record, never the one its store's creation wrote, so the first record is enough.
+const HEAD: usize = 256;
 
 pub(crate) type Attributes = BTreeMap<String, String>;
 
@@ -155,6 +159,21 @@ struct Index {
     records: HashMap<Vec<u8>, Attributes>,
     /// The log starts with the record its store's creation wrote.
     vouched: bool,
+    /// The first bytes read, at most `HEAD`.
+    head: Vec<u8>,
+}
+
+impl Index {
+    /// Whether `f` is still the log this index read: no shorter than what was read, and starting as it did.
+    fn same_log(&self, f: &mut std::fs::File) -> std::io::Result<bool> {
+        if f.metadata()?.len() < self.read_to {
+            return Ok(false);
+        }
+        let mut head = vec![0; self.head.len()];
+        f.seek(SeekFrom::Start(0))?;
+        f.read_exact(&mut head)?;
+        Ok(head == self.head)
+    }
 }
 
 impl ProvenanceLog {
@@ -189,7 +208,9 @@ impl ProvenanceLog {
 
     /// The attributes recorded for a commit, reading only what was appended since the last lookup; `None` for a
     /// commit this store did not write. Only a log that starts with its store's first record may say so: a log that is
-    /// gone, or was made again since, leaves who wrote the commit unknown, an error and never "not this store's".
+    /// gone, or was made again since, leaves who wrote the commit unknown, an error and never "not this store's". A
+    /// miss first checks that the log is the one read so far; one made again is read from its start, and the records
+    /// already read stay, as they are true of the commits they name.
     pub(crate) fn get(&self, id: &[u8]) -> Result<Option<Attributes>> {
         let mut guard = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let index = &mut *guard;
@@ -206,18 +227,22 @@ impl ProvenanceLog {
             }
             Err(e) => return Err(Error::io(self.path.display())(e)),
         };
+        if index.read_to > 0 && !index.same_log(&mut f).map_err(Error::io(self.path.display()))? {
+            index.read_to = 0;
+        }
         f.seek(SeekFrom::Start(index.read_to)).map_err(Error::io(self.path.display()))?;
         let mut buf = vec![];
         f.read_to_end(&mut buf).map_err(Error::io(self.path.display()))?;
-        if index.read_to == 0 {
-            index.vouched = vouched(&buf);
-        }
         let found = scan(&buf);
         // Stop before a trailing invalid range: it may be an append still in flight, read again next time.
         let complete = match found.torn.last() {
             Some(r) if r.end == buf.len() => r.start,
             _ => buf.len(),
         };
+        if index.read_to == 0 {
+            index.vouched = vouched(&buf);
+            index.head = buf[..complete.min(HEAD)].to_vec();
+        }
         for (rid, attrs) in found.records.into_iter().filter(|(rid, _)| !rid.is_empty()) {
             index.records.entry(rid).or_insert(attrs);
         }
