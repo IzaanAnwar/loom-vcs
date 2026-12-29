@@ -35,11 +35,14 @@ from others, a sandboxed one, and a program that embeds loom.
   this user the kernel will not show, one whose user id cannot be read, and a scan from inside a sandbox keep the
   generation, and the report names each such process and what the kernel refused. On Linux the report also gives the
   next step: put the copies' area on a volume that grants leases, a local ext4, XFS or btrfs. Linux volumes without
-  leases (NFS, FUSE, leases turned off) are rare, and on them loom keeps a generation rather than risk a write. macOS
+  leases (NFS, FUSE, leases turned off) are rare, and on them loom keeps a generation rather than risk a write. A
+  process of the user that the kernel shows to no one, such as `systemd --user` and its `(sd-pam)` on most Linux
+  systems, keeps every generation on such a volume for as long as it runs: loom trusts no process by its name. macOS
   gives leases to no ordinary process, so there the scan is the only guard.
 - Out of scope: opening, by its path, a file inside a copy's private area, which only loom writes; `open_by_handle_at`;
   privileged writes that bypass paths, such as raw writes to the block device; and, where the volume grants no lease,
-  a process of another user or root that writes a file it opened before the copy was retired.
+  a process of another user or root that writes a file it opened before the copy was retired, a descriptor the user's
+  shell handed to `sudo` included, as in `sudo cmd >> file`.
 - A program that embeds loom shares its process. Where the volume grants leases, the lease sees what that program
   holds. Where it does not, the scan never counts loom's own process, so what the program holds is not seen.
 - Hard links are safe: freeing one name of a file with several frees no bytes the others hold.
