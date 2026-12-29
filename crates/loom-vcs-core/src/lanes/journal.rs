@@ -503,6 +503,7 @@ fn boot_id() -> Vec<u8> {
 #[cfg(windows)]
 mod windows_boot {
     use std::sync::OnceLock;
+    use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{ERROR_CHILD_MUST_BE_VOLATILE, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
@@ -597,23 +598,38 @@ mod windows_boot {
         (name.len() == 32 && name.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(name)
     }
 
-    /// The boot's name as this process read it.
-    pub(super) struct Remembered(OnceLock<Option<String>>);
+    /// How often a read that finds no name is made, and the pause between: the process that made the key writes the
+    /// name within microseconds of making it.
+    const READS: u32 = 8;
+    const PAUSE: Duration = Duration::from_millis(1);
+
+    /// The boot's name as this process read it. Only a name is kept: a process that kept "no name" would run unnamed
+    /// beside named ones, so their journals would never agree and every save would walk while it lives.
+    pub(super) struct Remembered(OnceLock<String>);
 
     impl Remembered {
         pub(super) const fn new() -> Self {
             Self(OnceLock::new())
         }
 
-        /// The name remembered, or the one `read` finds.
-        pub(super) fn get_or_read(&self, read: impl FnMut() -> Option<String>) -> Option<String> {
-            self.0.get_or_init(read).clone()
+        /// The name remembered, or the one `read` finds within a few tries.
+        pub(super) fn get_or_read(&self, mut read: impl FnMut() -> Option<String>) -> Option<String> {
+            if let Some(name) = self.0.get() {
+                return Some(name.clone());
+            }
+            let name = (0..READS).find_map(|tried| {
+                if tried > 0 {
+                    std::thread::sleep(PAUSE);
+                }
+                read()
+            })?;
+            Some(self.0.get_or_init(|| name).clone())
         }
     }
 
     /// The boot's name: 128 random bits, written by the first process to make the key in this boot and read by every
-    /// other. `None` while that first process has yet to write it, or when the key cannot be made or read, or is kept
-    /// on disk; the journal then names no boot and is not trusted across the change.
+    /// other. `None` when the key cannot be made or read, or is kept on disk; the journal then names no boot and is not
+    /// trusted across the change.
     pub(super) fn name() -> Option<String> {
         static NAME: Remembered = Remembered::new();
         NAME.get_or_read(read)
