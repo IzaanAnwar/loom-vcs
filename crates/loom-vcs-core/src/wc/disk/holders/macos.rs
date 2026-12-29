@@ -64,7 +64,7 @@ struct ProcRegionWithPathInfo {
 /// `PROC_UID_ONLY` from `<sys/proc_info.h>`: the processes whose effective user id is the one given.
 const PROC_UID_ONLY: u32 = 4;
 /// `PROC_RUID_ONLY`: the processes whose real user id is the one given.
-const PROC_RUID_ONLY: u32 = 6;
+const PROC_RUID_ONLY: u32 = 5;
 /// `SANDBOX_FILTER_NONE` from `<sandbox.h>`.
 const SANDBOX_FILTER_NONE: libc::c_int = 0;
 
@@ -131,28 +131,33 @@ fn name_of(pid: libc::c_int) -> String {
 fn users_pids(uid: libc::uid_t) -> (Vec<libc::c_int>, Vec<Refusal>) {
     let mut all = vec![];
     let mut refused = vec![];
-    let mut listing_failed = |kind: u32| {
-        let why = format!("proc_listpids {kind}: {}", std::io::Error::last_os_error());
-        refused.push(Refusal { pid: 0, command: String::new(), why });
-    };
     for kind in [PROC_UID_ONLY, PROC_RUID_ONLY] {
-        let count = unsafe { libc::proc_listpids(kind, uid, std::ptr::null_mut(), 0) };
-        if count <= 0 {
-            listing_failed(kind);
-            continue;
+        match listed(kind, uid) {
+            Ok(pids) => all.extend(pids),
+            Err(why) => refused.push(Refusal { pid: 0, command: String::new(), why }),
         }
-        let mut pids = vec![0 as libc::c_int; count as usize / size_of::<libc::c_int>() + 64];
-        let bytes = (pids.len() * size_of::<libc::c_int>()) as libc::c_int;
-        let got = unsafe { libc::proc_listpids(kind, uid, pids.as_mut_ptr().cast(), bytes) };
-        if got <= 0 {
-            listing_failed(kind);
-        }
-        pids.truncate(got.max(0) as usize / size_of::<libc::c_int>());
-        all.extend(pids.into_iter().filter(|pid| *pid > 0));
     }
     all.sort_unstable();
     all.dedup();
     (all, refused)
+}
+
+/// The processes `proc_listpids` names for one kind of filter.
+fn listed(kind: u32, uid: libc::uid_t) -> Result<Vec<libc::c_int>, String> {
+    let refused = || format!("proc_listpids {kind}: {}", std::io::Error::last_os_error());
+    let count = unsafe { libc::proc_listpids(kind, uid, std::ptr::null_mut(), 0) };
+    if count < 0 {
+        return Err(refused());
+    }
+    let mut pids = vec![0 as libc::c_int; count as usize / size_of::<libc::c_int>() + 64];
+    let bytes = (pids.len() * size_of::<libc::c_int>()) as libc::c_int;
+    let got = unsafe { libc::proc_listpids(kind, uid, pids.as_mut_ptr().cast(), bytes) };
+    if got < 0 {
+        return Err(refused());
+    }
+    pids.truncate(got as usize / size_of::<libc::c_int>());
+    pids.retain(|pid| *pid > 0);
+    Ok(pids)
 }
 
 /// What one process holds under any of `roots`; `Ok(None)` for a process gone or a zombie, which has let go of
@@ -273,4 +278,21 @@ fn vnode_path(info: &libc::vnode_info_path) -> PathBuf {
 fn text(chars: &[libc::c_char]) -> Option<String> {
     let bytes: Vec<u8> = chars.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
     String::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PROC_RUID_ONLY, PROC_UID_ONLY, listed, users_pids};
+
+    #[test]
+    fn this_process_is_listed_by_its_effective_and_its_real_user_id() {
+        let me = std::process::id() as libc::c_int;
+        let uid = unsafe { libc::getuid() };
+        for kind in [PROC_UID_ONLY, PROC_RUID_ONLY] {
+            let pids = listed(kind, uid).unwrap();
+            assert!(pids.contains(&me), "kind {kind}: {pids:?}");
+        }
+        let (pids, refused) = users_pids(uid);
+        assert!(pids.contains(&me) && refused.is_empty(), "{pids:?} {refused:?}");
+    }
 }
