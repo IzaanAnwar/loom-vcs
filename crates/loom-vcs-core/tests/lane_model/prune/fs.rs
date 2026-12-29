@@ -53,6 +53,14 @@ impl Fs {
         self.nodes[usize::from(obj)].kind
     }
 
+    /// Every file and the bytes it holds.
+    pub fn files(&self) -> impl Iterator<Item = (Obj, Bytes)> + '_ {
+        self.nodes.iter().enumerate().filter_map(|(i, node)| match node.kind {
+            Kind::File { bytes, .. } => Some((Obj::try_from(i).expect("few objects"), bytes)),
+            Kind::Dir { .. } => None,
+        })
+    }
+
     pub fn kind_mut(&mut self, obj: Obj) -> &mut Kind {
         &mut self.nodes[usize::from(obj)].kind
     }
@@ -74,6 +82,11 @@ impl Fs {
     pub fn named_anywhere_in(&self, dir: Obj, obj: Obj) -> bool {
         let node = &self.nodes[usize::from(dir)];
         node.now.values().chain(node.durable.values()).any(|o| *o == obj)
+    }
+
+    /// Whether `obj` has a name in any directory now.
+    pub fn is_named(&self, obj: Obj) -> bool {
+        self.nodes.iter().any(|node| node.now.values().any(|o| *o == obj))
     }
 
     pub fn name_of(&self, dir: Obj, obj: Obj) -> Option<Name> {

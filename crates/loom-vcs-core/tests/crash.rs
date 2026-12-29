@@ -95,14 +95,13 @@ fn kind_arg(kind: BackendKind) -> &'static str {
     }
 }
 
-/// Whether a child died at `point`: it printed the kill point's marker, then aborted the way this platform reports
-/// an abort. A child that failed any other way was not killed there.
+/// Whether a child died at `point`: it printed the kill point's marker, then stopped the way a kill point stops it
+/// on this platform. A child that failed any other way was not killed there.
 fn killed_at(out: &std::process::Output, point: &str) -> bool {
     #[cfg(unix)]
     let aborted = {
         use std::os::unix::process::ExitStatusExt as _;
-        // SIGABRT, the same number on every Unix this runs on.
-        out.status.signal() == Some(6)
+        out.status.signal() == Some(libc::SIGKILL)
     };
     #[cfg(windows)]
     // `std::process::abort` fails fast there: STATUS_STACK_BUFFER_OVERRUN, not the C runtime's exit code 3.

@@ -2,19 +2,21 @@
 //! and the pending publish is dropped.
 
 use loom_vcs_core::Error;
+use loom_vcs_core::lanes::backend::CopyBackend as _;
 use loom_vcs_core::lanes::decide::Obstruction;
 use loom_vcs_core::lanes::engine::{Op, Step, Why};
 use loom_vcs_core::lanes::history::History;
 use loom_vcs_core::lanes::lane::LaneState;
+use loom_vcs_core::lanes::memory::Outside;
 
+use super::disk::Disk;
 use super::fixture::{Store, run_to, text};
 
 /// An update killed before its act, after which another process took the name and the build left its slot: recovery
 /// finds nothing of loom's in either place and refuses. Abandoning archives the copy and frees its name; the entry at
 /// the name stays there byte for byte, backed up and recorded.
-#[test]
-fn a_publish_recovery_refuses_is_abandoned_and_the_entry_at_the_name_stays() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_publish_recovery_refuses_is_abandoned_and_the_entry_at_the_name_stays<D: Disk>() {
+    let mut store = Store::<D>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let place = store.lane(copy).place;
     store.move_change(&[("a.txt", "2")]);
@@ -22,7 +24,7 @@ fn a_publish_recovery_refuses_is_abandoned_and_the_entry_at_the_name_stays() {
     let build = store.lane(copy).pending.and_then(|p| p.next).expect("an update names its build");
     store.outside.take_name(&place, &[("theirs.txt", b"theirs")]).unwrap();
     assert!(store.outside.move_away(&place, &build.binding).unwrap());
-    let theirs = store.outside.area_view(&place).unwrap().name.expect("their entry is at the name");
+    let theirs = store.backend.entry_at_name(&place).unwrap().expect("their entry is at the name");
 
     let refused = store.lanes().update(copy).unwrap();
     assert_eq!(refused.obstruction, Some(Obstruction::ForeignAtName), "{refused:?}");
@@ -31,7 +33,7 @@ fn a_publish_recovery_refuses_is_abandoned_and_the_entry_at_the_name_stays() {
     let report = store.lanes().abandon(copy).unwrap();
     let lane = store.lane(copy);
     assert_eq!((lane.state, lane.pending, lane.live), (LaneState::Archived, None, None));
-    assert_eq!(store.outside.area_view(&place).unwrap().name, Some(theirs.clone()), "the entry is where it was");
+    assert_eq!(store.backend.entry_at_name(&place).unwrap(), Some(theirs.clone()), "the entry is where it was");
     assert_eq!(store.read(copy, "theirs.txt").as_deref(), Some("theirs"), "byte for byte");
     let trees = store.history.trees();
     let backed_up = report.backups.iter().any(|b| {
@@ -50,7 +52,7 @@ fn a_publish_recovery_refuses_is_abandoned_and_the_entry_at_the_name_stays() {
 /// slot and closes it, and the entry stays in the slot it was put in.
 #[test]
 fn an_abandoned_archive_leaves_the_copy_live_for_the_next_archive() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+    let mut store = Store::<Outside>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let place = store.lane(copy).place;
     let live = store.lane(copy).live;
@@ -75,9 +77,8 @@ fn an_abandoned_archive_leaves_the_copy_live_for_the_next_archive() {
 
 /// Abandoning is only for what no operation can finish: a copy at its name, or a publish recovery can finish, is
 /// refused and left as it was.
-#[test]
-fn what_an_operation_can_finish_is_never_abandoned() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn what_an_operation_can_finish_is_never_abandoned<D: Disk>() {
+    let mut store = Store::<D>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     assert!(matches!(store.lanes().abandon(copy), Err(Error::Refused(_))), "a copy at its name");
 
@@ -90,3 +91,8 @@ fn what_an_operation_can_finish_is_never_abandoned() {
     assert!(store.lanes().update(copy).unwrap().obstruction.is_none());
     assert_eq!(store.read(copy, "a.txt").as_deref(), Some("2"));
 }
+
+on_both_backends!(
+    a_publish_recovery_refuses_is_abandoned_and_the_entry_at_the_name_stays,
+    what_an_operation_can_finish_is_never_abandoned,
+);

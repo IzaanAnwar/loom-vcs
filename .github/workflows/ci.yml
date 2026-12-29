@@ -41,3 +41,224 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets --features loom-vcs-core/test-fault -- -D warnings
       - run: cargo test --locked --workspace --features loom-vcs-core/test-fault --no-fail-fast
+
+  xfs:
+    name: Copies on XFS with reflink (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      # The main job's ext4 cannot clone a file, so the directory backend also runs where a build clones.
+      - name: Mount a loop XFS volume with reflink
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q xfsprogs
+          truncate -s 4G "$RUNNER_TEMP/xfs.img"
+          mkfs.xfs -q -m reflink=1 "$RUNNER_TEMP/xfs.img"
+          sudo mkdir -p /mnt/xfs
+          sudo mount -o loop "$RUNNER_TEMP/xfs.img" /mnt/xfs
+          sudo chown "$(id -u):$(id -g)" /mnt/xfs
+          mkdir /mnt/xfs/tmp
+          echo clone > /mnt/xfs/tmp/source
+          cp --reflink=always /mnt/xfs/tmp/source /mnt/xfs/tmp/clone
+          rm /mnt/xfs/tmp/source /mnt/xfs/tmp/clone
+      - name: Working copies and lanes on XFS
+        env:
+          TMPDIR: /mnt/xfs/tmp
+        run: |
+          cargo test --locked -p loom-vcs-core --features test-fault --lib wc::
+          cargo test --locked -p loom-vcs-core --features test-fault --test lanes_engine --test lane_kills
+      # On tmpfs no write through a mapping ever moves a stamp, so only the bytes freeing reads tell a write apart.
+      - name: Freeing on tmpfs
+        run: |
+          mkdir -p /dev/shm/loom-tmp
+          export TMPDIR=/dev/shm/loom-tmp
+          cargo test --locked -p loom-vcs-core --features test-fault --lib wc::disk::freeing
+          cargo test --locked -p loom-vcs-core --features test-fault --test lanes_engine -- \
+            write_after_the_capture hidden_write written_between embedding_program as_it_is_set_aside \
+            declared_cache cache_only_directory
+
+  # Freeing frees a file only on a proof whose reach covers every writer its volume can have. Each step puts the
+  # temporary folder on a volume and runs the tests that judge it; evidence steps print what the kernel does there.
+  boundary:
+    name: Freeing boundary (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      JUDGE: wc::disk::freeing::tests::the_temporary_folder_s_volume_is_judged_as_the_job_expects
+      LEASE: wc::disk::freeing::tests::a_lease_is_refused_while_another_process_holds_the_file_for_writing
+      SCAN: wc::disk::holders::linux::tests::the_scan_says_whether_this_proc_shows_every_process
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      - name: Build the test binaries
+        run: |
+          cargo test --locked -p loom-vcs-core --features test-fault --lib --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .executable != null) | .executable' > "$RUNNER_TEMP/lib"
+          cat "$RUNNER_TEMP/lib"
+      - name: Install a FUSE file system and an NFS server
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bindfs nfs-kernel-server
+      - name: Controls, ext4 and tmpfs
+        run: |
+          lib=$(cat "$RUNNER_TEMP/lib")
+          LOOM_VCS_TEST_VOLUME=lease "$lib" --exact "$JUDGE"
+          mkdir -p /dev/shm/loom-tmp
+          LOOM_VCS_TEST_VOLUME=lease TMPDIR=/dev/shm/loom-tmp "$lib" --exact "$JUDGE"
+      # The backing folder stands in for another kernel: a writer there is invisible to a lease taken through FUSE.
+      - name: FUSE (bindfs)
+        if: ${{ !cancelled() }}
+        run: |
+          lib=$(cat "$RUNNER_TEMP/lib")
+          mkdir -p "$RUNNER_TEMP/backing"
+          sudo mkdir -p /mnt/fuse
+          sudo chown "$(id -u):$(id -g)" /mnt/fuse
+          bindfs --no-allow-other "$RUNNER_TEMP/backing" /mnt/fuse
+          echo f > "$RUNNER_TEMP/backing/f"
+          exec 3>>"$RUNNER_TEMP/backing/f"
+          python3 .github/lease.py /mnt/fuse/f "through FUSE, while a writer holds the backing file"
+          exec 3>&-
+          mkdir /mnt/fuse/tmp
+          LOOM_VCS_TEST_VOLUME=unproven:fuse TMPDIR=/mnt/fuse/tmp "$lib" --exact "$JUDGE"
+      - name: Overlay
+        if: ${{ !cancelled() }}
+        run: |
+          lib=$(cat "$RUNNER_TEMP/lib")
+          o="$RUNNER_TEMP/overlay"
+          mkdir -p "$o/lower" "$o/upper" "$o/work"
+          sudo mkdir -p /mnt/overlay
+          sudo mount -t overlay overlay -o "lowerdir=$o/lower,upperdir=$o/upper,workdir=$o/work" /mnt/overlay
+          sudo chown "$(id -u):$(id -g)" /mnt/overlay
+          printf abcd > /mnt/overlay/f
+          printf abcd > /mnt/overlay/g
+          python3 .github/lease.py /mnt/overlay/g "through overlay, with no other holder"
+          python3 .github/lease.py /mnt/overlay/f "through overlay, while a writable mapping whose descriptor closed is live" --map
+          mkdir /mnt/overlay/tmp
+          LOOM_VCS_TEST_VOLUME=unproven:overlay TMPDIR=/mnt/overlay/tmp "$lib" --exact "$JUDGE"
+      # A volume of its own, so that exporting it leaves the runner's root file system unexported.
+      - name: NFS, the exporting side and a client
+        if: ${{ !cancelled() }}
+        run: |
+          lib=$(cat "$RUNNER_TEMP/lib")
+          truncate -s 1G "$RUNNER_TEMP/exported.img"
+          mkfs.ext4 -q "$RUNNER_TEMP/exported.img"
+          sudo mkdir -p /mnt/exported /mnt/nfs
+          sudo mount -o loop "$RUNNER_TEMP/exported.img" /mnt/exported
+          sudo chown "$(id -u):$(id -g)" /mnt/exported
+          mkdir /mnt/exported/tmp
+          echo "/mnt/exported localhost(rw,no_subtree_check,insecure)" | sudo tee /etc/exports
+          sudo exportfs -ra
+          cat /proc/fs/nfs/exports
+          LOOM_VCS_TEST_VOLUME=unproven:exported TMPDIR=/mnt/exported/tmp "$lib" --exact "$JUDGE"
+      - name: NFS, the client side
+        if: ${{ !cancelled() }}
+        run: |
+          lib=$(cat "$RUNNER_TEMP/lib")
+          sudo mount -t nfs -o vers=3 localhost:/mnt/exported /mnt/nfs
+          LOOM_VCS_TEST_VOLUME=unproven:network TMPDIR=/mnt/nfs/tmp "$lib" --exact "$JUDGE"
+      # The tests run as the runner's user, as loom does, inside namespaces only root can make.
+      - name: A pid namespace of its own, and a writer outside it
+        if: ${{ !cancelled() }}
+        run: |
+          lib=$(cat "$RUNNER_TEMP/lib")
+          echo held > "$RUNNER_TEMP/held"
+          exec 3>>"$RUNNER_TEMP/held"
+          sudo unshare --pid --fork --mount-proc \
+            setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
+            env LOOM_VCS_TEST_HELD="$RUNNER_TEMP/held" LOOM_VCS_TEST_PROC=hidden "$lib" --exact "$LEASE" "$SCAN"
+          exec 3>&-
+      - name: A /proc that hides other processes
+        if: ${{ !cancelled() }}
+        run: |
+          lib=$(cat "$RUNNER_TEMP/lib")
+          sudo unshare --mount --propagation private sh -c \
+            'mount -t proc -o hidepid=invisible proc /proc &&
+             exec setpriv --reuid="$1" --regid="$2" --clear-groups env LOOM_VCS_TEST_PROC=hidden "$3" --exact "$4"' \
+            sh "$(id -u)" "$(id -g)" "$lib" "$SCAN"
+
+  boundary-macos:
+    name: Freeing boundary (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      JUDGE: wc::disk::freeing::tests::the_temporary_folder_s_volume_is_judged_as_the_job_expects
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      - name: Build the test binaries
+        run: |
+          cargo test --locked -p loom-vcs-core --features test-fault --lib --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .executable != null) | .executable' > "$RUNNER_TEMP/lib"
+          cat "$RUNNER_TEMP/lib"
+      - name: APFS, HFS+ and ExFAT disk images
+        run: |
+          lib=$(cat "$RUNNER_TEMP/lib")
+          LOOM_VCS_TEST_VOLUME=scan "$lib" --exact "$JUDGE"
+          hdiutil create -quiet -size 64m -fs HFS+ -volname loomhfs "$RUNNER_TEMP/hfs.dmg"
+          hdiutil attach -quiet "$RUNNER_TEMP/hfs.dmg"
+          mkdir /Volumes/loomhfs/tmp
+          LOOM_VCS_TEST_VOLUME=scan TMPDIR=/Volumes/loomhfs/tmp "$lib" --exact "$JUDGE"
+          hdiutil create -quiet -size 64m -fs ExFAT -volname loomexfat "$RUNNER_TEMP/exfat.dmg"
+          hdiutil attach -quiet "$RUNNER_TEMP/exfat.dmg"
+          mkdir /Volumes/loomexfat/tmp
+          LOOM_VCS_TEST_VOLUME=unproven:not-allow-listed TMPDIR=/Volumes/loomexfat/tmp "$lib" --exact "$JUDGE"
+      # Evidence only: whether the hosted runner can serve NFS to itself, and list SMB shares as an ordinary user.
+      - name: NFS loopback and SMB shares, evidence
+        if: ${{ !cancelled() }}
+        run: |
+          lib=$(cat "$RUNNER_TEMP/lib")
+          echo "/Volumes/loomhfs -network 127.0.0.0 -mask 255.0.0.0" | sudo tee /etc/exports
+          if sudo nfsd enable && sudo nfsd restart && sleep 5 && showmount -e localhost; then
+            mkdir -p "$RUNNER_TEMP/nfs"
+            if mount -t nfs -o vers=3,resvport localhost:/Volumes/loomhfs "$RUNNER_TEMP/nfs"; then
+              mount | grep "$RUNNER_TEMP/nfs"
+              if LOOM_VCS_TEST_VOLUME=unproven:network TMPDIR="$RUNNER_TEMP/nfs/tmp" "$lib" --exact "$JUDGE"; then
+                echo "evidence: the NFS client side is judged unproven:network"
+              else
+                echo "evidence: the NFS client side is judged otherwise"
+              fi
+            else
+              echo "evidence: the runner could not mount its own NFS export"
+            fi
+            if LOOM_VCS_TEST_VOLUME=unproven:exported TMPDIR=/Volumes/loomhfs/tmp "$lib" --exact "$JUDGE"; then
+              echo "evidence: the exporting side is judged unproven:exported"
+            else
+              echo "evidence: the exporting side is judged otherwise"
+            fi
+          else
+            echo "evidence: nfsd did not serve on the hosted runner"
+          fi
+          if sharing -l; then echo "evidence: sharing -l runs as an ordinary user"; else echo "evidence: sharing -l refused"; fi
+
+  swap:
+    name: Swap gate on this repository's tree (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      # The test builds fill target/ to a working developer's size, and every swap carries it.
+      - run: cargo test --locked --workspace --features loom-vcs-core/test-fault --no-run
+      - run: cargo build --locked --release -p loom-vcs-core --example swap_bench
+      - name: Updates of a copy of this tree with its target folder, and of the synthetic copy
+        run: |
+          bench=target/release/examples/swap_bench
+          {
+            echo '### Swap gate'
+            echo 'This tree, with target/:'
+            echo '```'
+            "$bench" tree "$RUNNER_TEMP/tree" . 15
+            echo '```'
+            echo 'Synthetic, 10,000 files:'
+            echo '```'
+            "$bench" swap "$RUNNER_TEMP/synthetic" 10000 15
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

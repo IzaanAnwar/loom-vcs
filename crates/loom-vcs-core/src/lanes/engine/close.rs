@@ -1,7 +1,7 @@
 //! Closing a copy: archive it, then prune it, bound to its `CopyId` from the start, so a name another copy takes in
 //! between never redirects the prune.
 
-use super::prune::{ArchiveOutcome, PruneOptions, PruneReport, prune};
+use super::prune::{ArchiveOutcome, PruneOptions, PruneReport, SetAsideReport, prune};
 use super::{Lanes, lane_at};
 use crate::lanes::backend::CopyBackend;
 use crate::lanes::history::History;
@@ -69,7 +69,8 @@ pub fn close(
         } else {
             ArchiveOutcome::NotArchived(obstruction)
         });
-        return Ok(PruneReport { copy, archive, found: report.found, generations: vec![] });
+        let (found, set_aside) = (report.found, SetAsideReport::default());
+        return Ok(PruneReport { copy, archive, found, set_aside, generations: vec![] });
     }
     let mut pruned = prune(history, backend, copy, options)?;
     pruned.archive = Some(ArchiveOutcome::Archived);

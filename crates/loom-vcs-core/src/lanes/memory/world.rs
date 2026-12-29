@@ -8,7 +8,8 @@ use std::rc::Rc;
 
 use super::trees::tree_of;
 use crate::lanes::backend::{Epoch, HeldBy, Holder};
-use crate::lanes::history::{FileBytes, Trees};
+use crate::lanes::decide::prune::Aside;
+use crate::lanes::history::{ContentId, File, FileBytes, Trees};
 use crate::lanes::ids::{GenId, TreeId};
 use crate::lanes::lane::{BackendKind, Binding};
 use crate::{Error, Result};
@@ -47,6 +48,15 @@ pub(super) struct Area {
     pub built: BTreeMap<u64, GenId>,
     /// What a sweep judged at each path, by identity.
     pub settled: BTreeMap<AreaPath, u64>,
+    /// The files prunes set aside, by name.
+    pub set_aside: BTreeMap<String, SetAside>,
+}
+
+/// A file a prune set aside: the path it had in its generation, its bytes, and what the set-aside record says of it.
+pub(super) struct SetAside {
+    pub path: String,
+    pub file: File,
+    pub recorded: Option<Aside<ContentId>>,
 }
 
 /// Entries by path, with the paths whose entry was made, replaced or removed and not judged since: what a sweep reads,
@@ -343,6 +353,21 @@ impl State {
         Ok(())
     }
 
+    /// A process that held a file open since before a prune set it aside writes into it: the file a prune set aside from
+    /// `path` of a generation of this copy.
+    pub fn write_set_aside(&mut self, place: &Binding, path: &str, bytes: &[u8]) -> Result<()> {
+        let area = self.area_of_mut(place)?;
+        let aside = area.set_aside.values_mut().find(|aside| aside.path == path);
+        let aside = aside.ok_or_else(|| Error::NotFound(format!("nothing set aside from {path}")))?;
+        aside.file.bytes = bytes.into();
+        Ok(())
+    }
+
+    /// The paths of what the copy's prunes set aside and no run freed yet.
+    pub fn set_aside_paths(&self, place: &Binding) -> Result<Vec<String>> {
+        Ok(self.area_of(place)?.set_aside.values().map(|aside| aside.path.clone()).collect())
+    }
+
     /// A writer that writes into `generation` when loom next runs the step `during`.
     pub fn write_during(&mut self, during: During, generation: &Binding, path: &str, bytes: Option<&[u8]>) {
         let (generation, path, bytes) = (generation.clone(), path.into(), bytes.map(Into::into));
@@ -518,6 +543,12 @@ impl State {
 
     pub(super) fn area_of(&self, place: &Binding) -> Result<&Area> {
         self.areas.get(&number_of(place)?).ok_or_else(|| Error::NotFound(format!("area of {place:?}")))
+    }
+
+    /// The name the generation has in the prune area of `place`, while it is there.
+    pub(super) fn prune_name(&self, place: &Binding, generation: &Binding) -> Result<Option<u64>> {
+        let it = Entry::Generation(number_of(generation)?);
+        Ok(self.area_of(place)?.prune.iter().find(|(_, entry)| **entry == it).map(|(name, _)| *name))
     }
 
     pub(super) fn area_of_mut(&mut self, place: &Binding) -> Result<&mut Area> {

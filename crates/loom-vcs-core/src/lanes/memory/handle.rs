@@ -7,10 +7,12 @@ use std::rc::Rc;
 use super::world::{Act, AreaView, During, State};
 use crate::Result;
 use crate::lanes::backend::{
-    AreaItem, Capture, CopyBackend, CopyLock, Epoch, HeldBy, Holders, Moved, PruneCapture, RootRemoval, Size,
+    AreaItem, Capture, CopyBackend, CopyLock, Epoch, FreedAside, HeldBy, Holders, Located, Moved, PruneCapture,
+    PruneRoot, RootRemoval, SavedAside, Size,
 };
 use crate::lanes::decide::Found;
-use crate::lanes::decide::prune::{Left, Location};
+use crate::lanes::decide::locality::Reach;
+use crate::lanes::decide::prune::Left;
 use crate::lanes::decide::recovery::Evidence;
 use crate::lanes::history::{FileBytes, Trees};
 use crate::lanes::ids::{CopyId, GenId, TreeId};
@@ -77,6 +79,16 @@ impl Outside {
     /// A writer writing into a generation it holds, wherever that generation now is.
     pub fn write(&self, generation: &Binding, path: &str, bytes: Option<&[u8]>) -> Result<()> {
         self.state.borrow_mut().write(generation, path, bytes)
+    }
+
+    /// A process that held a file open since before a prune set it aside writes into it.
+    pub fn write_set_aside(&self, place: &Binding, path: &str, bytes: &[u8]) -> Result<()> {
+        self.state.borrow_mut().write_set_aside(place, path, bytes)
+    }
+
+    /// The paths of what the copy's prunes set aside and no run freed yet.
+    pub fn set_aside_paths(&self, place: &Binding) -> Result<Vec<String>> {
+        self.state.borrow().set_aside_paths(place)
     }
 
     /// Another process moves the copy away and puts its own entry, holding `files`, at the name.
@@ -217,6 +229,14 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().area(place)
     }
 
+    fn look(&mut self, place: &Binding) -> Result<()> {
+        self.state.borrow_mut().look(place)
+    }
+
+    fn looked(&mut self, place: &Binding) -> Result<bool> {
+        self.state.borrow_mut().looked(place)
+    }
+
     fn written(&self, place: &Binding) -> Result<Vec<(GenId, Epoch)>> {
         self.state.borrow().written(place)
     }
@@ -245,11 +265,15 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().lock_prune(place)
     }
 
-    fn holders(&mut self, generation: &Gen) -> Result<Holders> {
-        self.state.borrow_mut().holders(generation)
+    fn reach(&mut self, place: &Binding) -> Result<Reach> {
+        self.state.borrow_mut().reach(place)
     }
 
-    fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<(Location, String)> {
+    fn holders(&mut self, generation: &Gen, reach: &Reach) -> Result<Holders> {
+        self.state.borrow_mut().holders(generation, reach)
+    }
+
+    fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<Located> {
         self.state.borrow_mut().locate(place, retired)
     }
 
@@ -264,24 +288,38 @@ impl CopyBackend for MemoryBackend {
     fn capture_for_prune(
         &mut self,
         trees: &mut dyn Trees,
+        root: &PruneRoot,
         generation: &Gen,
         since: &TreeId,
         mode: Capture,
     ) -> Result<PruneCapture> {
-        self.state.borrow_mut().capture_for_prune(trees, generation, since, mode)
+        self.state.borrow_mut().capture_for_prune(trees, root, generation, since, mode)
     }
 
-    fn remove_captured(
+    fn set_aside_captured(
         &mut self,
         trees: &dyn Trees,
+        root: &PruneRoot,
         generation: &Gen,
         committed: &PruneCapture,
     ) -> Result<Vec<(String, Left)>> {
-        self.state.borrow_mut().remove_captured(trees, generation, committed)
+        self.state.borrow_mut().set_aside_captured(trees, root, generation, committed)
     }
 
-    fn remove_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval> {
-        self.state.borrow_mut().remove_root(place, generation)
+    fn free_set_aside(&mut self, trees: &mut dyn Trees, place: &Binding, reach: &Reach) -> Result<FreedAside> {
+        self.state.borrow_mut().free_set_aside(trees, place, reach)
+    }
+
+    fn saved_aside(&mut self, place: &Binding, saved: &[SavedAside]) -> Result<()> {
+        self.state.borrow_mut().saved_aside(place, saved)
+    }
+
+    fn root_in_place(&mut self, place: &Binding, root: &PruneRoot) -> Result<bool> {
+        self.state.borrow_mut().root_in_place(place, root)
+    }
+
+    fn remove_root(&mut self, place: &Binding, root: PruneRoot, generation: &Gen) -> Result<RootRemoval> {
+        self.state.borrow_mut().remove_root(place, root, generation)
     }
 
     fn forget_build(&mut self, place: &Binding, generation: &Gen) -> Result<()> {

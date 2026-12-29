@@ -9,18 +9,53 @@ use crate::lanes::decide::publish::{BUILD_ATTEMPTS, LOST_BEFORE_LOCK};
 use crate::lanes::engine::Chain;
 use crate::lanes::engine::{retired, transact, wanted_tree};
 use crate::lanes::history::ChangeTree;
-use crate::lanes::ids::GenId;
+use crate::lanes::ids::{GenId, TreeId};
 use crate::lanes::lane::{Gen, Lane, LaneState, Pending, PendingKind, Retired};
 use crate::{Error, Result};
 
 impl Run<'_> {
     /// Carries the copy's edits, and what was written into its retired generations, into its change, then decides
     /// whether there is anything to publish. Nothing to publish ends this publish, not the operation: after a
-    /// recovered one, the operation itself still runs.
+    /// recovered one, the operation itself still runs. A run that builds nothing saves again when the look found files
+    /// in the live generation that a process can write without moving their stamps, which the live capture beside the
+    /// look could not know to read.
     pub(super) fn save(&mut self) -> Result<Option<Step>> {
+        let place = self.lane()?.place;
+        self.backend.look(&place)?;
+        let (captured, target) = loop {
+            let (captured, unseen_writes) = self.carry()?;
+            let target = match self.state.kind {
+                PendingKind::Archive => None,
+                _ => Some(wanted_tree(self.history.change_tree(&self.history.head()?, &self.lane()?.change)?)),
+            };
+            let builds = matches!(&target, Some(Ok(tree)) if *tree != captured);
+            if builds || !unseen_writes {
+                break (captured, target);
+            }
+        };
+        match target {
+            None => {
+                let (number, _) = transact::save(self.history, |c| Ok(c.lanes.allocate()))?;
+                self.state.archive_slot = Some(GenId(number));
+                Ok(Some(Step::WritePending))
+            }
+            Some(Err(obstruction)) => Ok(self.stop(obstruction)),
+            Some(Ok(tree)) if tree == captured => Ok(self.done()),
+            Some(Ok(tree)) => {
+                self.state.target = Some(tree);
+                Ok(Some(Step::Build))
+            }
+        }
+    }
+
+    /// Captures the live generation beside the look, then, once the look has ended, the retired ones written since
+    /// their last capture, into their changes. Returns the live generation's capture, and whether the look found files
+    /// in it that its capture could not know were written.
+    fn carry(&mut self) -> Result<(TreeId, bool)> {
         let lane = self.lane()?;
         let live = lane.live.clone().ok_or_else(|| Error::Refused("the copy has no live generation".into()))?;
-        let written = self.backend.written(&lane.place)?;
+        // Listed before the live capture, so a write during it leaves a later epoch than the one acknowledged.
+        let live_written = self.backend.written(&lane.place)?;
         let captured = self.backend.capture(self.history.trees_mut(), &live, &live.seen, Capture::Whole)?;
         let copy = self.state.copy;
         let (carried, _, backups) = transact::save_keeping(self.history, Some(&lane.change), |c| {
@@ -34,26 +69,15 @@ impl Run<'_> {
         })?;
         self.state.report.backups.extend(backups);
         // The live generation's writes are in the change now, so the backend need not list them again.
-        if carried && let Some((_, epoch)) = written.iter().find(|(id, _)| *id == live.id) {
+        if carried && let Some((_, epoch)) = live_written.iter().find(|(id, _)| *id == live.id) {
             self.backend.captured(&live, *epoch)?;
         }
+        // Listed again once the look has ended, so what it saw steers the retired generations' captures.
+        let unseen_writes = self.backend.looked(&lane.place)?;
+        let written = self.backend.written(&lane.place)?;
         let (_, backups) = retired::capture_written(self.history, self.backend, copy, &written)?;
         self.state.report.backups.extend(backups);
-        if self.state.kind == PendingKind::Archive {
-            let (number, _) = transact::save(self.history, |c| Ok(c.lanes.allocate()))?;
-            self.state.archive_slot = Some(GenId(number));
-            return Ok(Some(Step::WritePending));
-        }
-        let head = self.history.head()?;
-        let target = match wanted_tree(self.history.change_tree(&head, &lane.change)?) {
-            Ok(tree) => tree,
-            Err(obstruction) => return Ok(self.stop(obstruction)),
-        };
-        if target == captured {
-            return Ok(self.done());
-        }
-        self.state.target = Some(target);
-        Ok(Some(Step::Build))
+        Ok((captured, unseen_writes))
     }
 
     /// Builds the target under a number never used before, in its own slot. A slot something else took costs one

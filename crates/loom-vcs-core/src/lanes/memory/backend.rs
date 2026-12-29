@@ -5,14 +5,17 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::world::{Area, AreaPath, During, Entry, Generation, State, binding, number_of};
+use super::world::{Area, AreaPath, During, Entry, Generation, SetAside, State, binding, number_of};
 use crate::lanes::backend::{
-    AreaItem, Bytes, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, Holders, Measure, Moved, PruneCapture,
-    RootRemoval, Size,
+    AreaItem, Bytes, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, FreedAside, Holders, Located, Measure, Moved,
+    PruneCapture, PruneRoot, RootRemoval, SavedAside, Size,
 };
 use crate::lanes::decide::Found;
 use crate::lanes::decide::area::{AreaEntry, Logged};
-use crate::lanes::decide::prune::{self, Captured, Held, Left, Location, Met, Read, Stat};
+use crate::lanes::decide::locality::Reach;
+use crate::lanes::decide::prune::{
+    self, Aside, AsideFound, Captured, Free, Held, Holding, Left, Location, Met, Read, Stat,
+};
 use crate::lanes::decide::recovery::Evidence;
 use crate::lanes::history::{File, FileBytes, FileKind, Trees};
 use crate::lanes::ids::{CopyId, GenId, TreeId};
@@ -109,6 +112,15 @@ impl CopyBackend for State {
 
     fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, mode: Capture) -> Result<TreeId> {
         self.read_into(trees, &generation.binding, since, mode)
+    }
+
+    /// Every write reaches a memory generation's counter, so there is nothing to look at.
+    fn look(&mut self, _place: &Binding) -> Result<()> {
+        Ok(())
+    }
+
+    fn looked(&mut self, _place: &Binding) -> Result<bool> {
+        Ok(false)
     }
 
     /// Only this copy's generations written since their last saved capture are looked at; the build log, not the
@@ -219,35 +231,45 @@ impl CopyBackend for State {
         take_lock(&self.prune_locked, number_of(place)?, "prune of copy")
     }
 
-    /// Memory sees every holder.
-    fn holders(&mut self, generation: &Gen) -> Result<Holders> {
-        let read = self.generation(&generation.binding)?;
-        Ok(Holders { seen: read.holders.clone(), complete: !read.holders_hidden })
+    /// Memory is one machine's: every write to it is loom's to see, as a lease's kernel sees every open.
+    fn reach(&mut self, _place: &Binding) -> Result<Reach> {
+        Ok(Reach::Lease)
     }
 
-    fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<(Location, String)> {
+    /// Memory sees every holder but one a test hides.
+    fn holders(&mut self, generation: &Gen, _reach: &Reach) -> Result<Holders> {
+        let read = self.generation(&generation.binding)?;
+        Ok(Holders { seen: read.holders.clone(), complete: !read.holders_hidden, hidden: None, refused: vec![] })
+    }
+
+    fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<Located> {
         self.run_scheduled(During::Locate)?;
-        let it = Entry::Generation(number_of(&retired.generation.binding)?);
+        let identity = number_of(&retired.generation.binding)?;
         let area = self.area_of(place)?;
-        if area.slots.get(&retired.slot) == Some(&it) {
-            return Ok((Location::Slot, format!("slots/{}", retired.slot)));
+        if area.slots.get(&retired.slot) == Some(&Entry::Generation(identity)) {
+            return Ok(Located { location: Location::Slot, at: format!("slots/{}", retired.slot), root: None });
         }
-        let Some((name, _)) = area.prune.iter().find(|(_, entry)| **entry == it) else {
-            return Ok((Location::Nowhere, String::new()));
+        let Some(name) = self.prune_name(place, &retired.generation.binding)? else {
+            return Ok(Located { location: Location::Nowhere, at: String::new(), root: None });
         };
         let empty = self.generation(&retired.generation.binding)?.is_empty();
-        Ok((Location::Prune { empty }, format!("prune/{name:x}")))
+        let root = PruneRoot::new(HeldRoot { name, identity });
+        Ok(Located { location: Location::Prune { empty }, at: format!("prune/{name:x}"), root: Some(root) })
     }
 
     fn move_to_prune(&mut self, place: &Binding, retired: &Retired) -> Result<Moved> {
         self.run_scheduled(During::Move)?;
-        let it = Entry::Generation(number_of(&retired.generation.binding)?);
+        let identity = number_of(&retired.generation.binding)?;
+        let it = Entry::Generation(identity);
         let name = self.new_identity();
         let area = self.area_of_mut(place)?;
         let Some(moved) = area.slots.remove(&retired.slot) else { return Ok(Moved::Gone) };
         area.prune.insert(name, moved);
         if moved == it {
-            return Ok(Moved::Moved);
+            return Ok(Moved::Moved {
+                root: PruneRoot::new(HeldRoot { name, identity }),
+                at: format!("prune/{name:x}"),
+            });
         }
         self.run_scheduled(During::MoveBack)?;
         let area = self.area_of_mut(place)?;
@@ -272,6 +294,7 @@ impl CopyBackend for State {
     fn capture_for_prune(
         &mut self,
         trees: &mut dyn Trees,
+        _root: &PruneRoot,
         generation: &Gen,
         since: &TreeId,
         mode: Capture,
@@ -292,8 +315,11 @@ impl CopyBackend for State {
         for path in read.files.keys() {
             // A file made during the read was never read: it stays out of the set, so the walk leaves it.
             let (Some(after), Some(seen)) = (stat_of(read, path), before.get(path)) else { continue };
+            let key = path_key(path);
             // A cache is listed, never read: its stamp at the listing is what the walk checks.
-            let captured = if self.is_cache(path) && trees.file(&read.base, path)?.is_none() {
+            let in_cache = self.is_cache(path) && trees.file(&read.base, path)?.is_none();
+            let captured = if in_cache {
+                set.caches.insert(key.clone());
                 Captured::Saved { ctime: seen.ctime }
             } else if read.unreadable.contains(path) {
                 Captured::Left(Left::Unreadable)
@@ -307,13 +333,18 @@ impl CopyBackend for State {
                         not_admitted.push((path.clone(), trees.file(since, path)?));
                     }
                 }
-                Captured::Saved { .. } => {
+                Captured::Saved { .. } if !in_cache => {
+                    let file = as_written(trees, &read.base, path, &read.files[path])?;
+                    if let Some(file) = &file {
+                        set.read.insert(key.clone(), file.content_id());
+                    }
                     if self.backs_up(trees, read, path)? {
-                        backed_up.push((path.clone(), as_written(trees, &read.base, path, &read.files[path])?));
+                        backed_up.push((path.clone(), file));
                     }
                 }
+                Captured::Saved { .. } => {}
             }
-            set.entries.insert(path_key(path), captured);
+            set.entries.insert(key, captured);
         }
         // What a read that was not admitted saw may be torn: the change keeps what the last capture saved, as for a
         // file no read could open.
@@ -327,33 +358,47 @@ impl CopyBackend for State {
         Ok(PruneCapture { tree, ignored, set })
     }
 
-    fn remove_captured(
+    /// Sets each saved written file aside under its generation and path, with the content the committed capture read,
+    /// and drops deletions and cache files. The base's files are the base tree's, which the store keeps.
+    fn set_aside_captured(
         &mut self,
         trees: &dyn Trees,
+        _root: &PruneRoot,
         generation: &Gen,
         committed: &PruneCapture,
     ) -> Result<Vec<(String, Left)>> {
         self.run_scheduled(During::Walk)?;
         let set = &committed.set;
         let read = self.generation(&generation.binding)?;
+        let identity = number_of(&generation.binding)?;
+        let area = read.area.ok_or_else(|| Error::Refused(format!("generation {} is not loom's", generation.id)))?;
         let mut left = vec![];
-        let mut removed = vec![];
+        let (mut removed, mut set_aside) = (vec![], vec![]);
         for (path, bytes) in &read.files {
-            if bytes.is_none() {
+            let Some(bytes) = bytes else {
                 removed.push(path.clone());
                 continue;
-            }
+            };
             let ctime = i128::from(read.stamps.get(path).copied().unwrap_or(0));
             let met = Met { directory: false, same_mount: true, ctime };
-            let held = self.held(trees, read, committed, path)?;
-            match prune::may_remove(met, set.entries.get(path_key(path).as_ref()).copied(), held) {
-                Ok(()) => removed.push(path.clone()),
-                Err(why) => left.push((path.clone(), why)),
+            let key = path_key(path);
+            let held = committed.held(trees, &key, path)?;
+            match (prune::may_remove(met, set.entries.get(&key).copied(), held), set.read.get(&key)) {
+                (Ok(()), Some(saved)) if held == Held::Saved => {
+                    let kind = trees.file(&read.base, path)?.map_or(FileKind::Normal, |file| file.kind);
+                    let file = File { kind, bytes: bytes.clone() };
+                    let aside = SetAside { path: path.clone(), file, recorded: Some(Aside::Saved(*saved)) };
+                    set_aside.push((format!("{identity}:{path}"), aside));
+                    removed.push(path.clone());
+                }
+                (Ok(()), _) if held == Held::Cache => removed.push(path.clone()),
+                (Ok(()), _) => left.push((path.clone(), Left::NotSaved)),
+                (Err(why), _) => left.push((path.clone(), why)),
             }
         }
-        // The base's files are the base tree's, which the store keeps.
         let base = Met { directory: true, same_mount: true, ctime: 0 };
         let base_removed = prune::may_remove(base, set.entries.get(BASE).copied(), Held::Saved).is_ok();
+        self.areas.get_mut(&area).ok_or_else(|| Error::NotFound(format!("area {area}")))?.set_aside.extend(set_aside);
         let read = self.generation_mut(&generation.binding)?;
         for path in removed {
             read.files.remove(&path);
@@ -363,13 +408,64 @@ impl CopyBackend for State {
         Ok(left)
     }
 
-    fn remove_root(&mut self, place: &Binding, generation: &Gen) -> Result<RootRemoval> {
+    /// Frees each set-aside file by `prune::may_free`. No process holds a memory file open, so each is unused.
+    fn free_set_aside(&mut self, trees: &mut dyn Trees, place: &Binding, _reach: &Reach) -> Result<FreedAside> {
+        let area = self.area_of_mut(place)?;
+        let mut freed = FreedAside::default();
+        let mut backed_up = vec![];
+        let names: Vec<String> = area.set_aside.keys().cloned().collect();
+        for name in names {
+            let aside = &area.set_aside[&name];
+            let content = aside.file.content_id();
+            match prune::may_free(&AsideFound {
+                recorded: aside.recorded,
+                holding: Holding::Nobody,
+                content: Some(content),
+            }) {
+                Free::Free => {
+                    area.set_aside.remove(&name);
+                    freed.freed += 1;
+                }
+                Free::BackUp => {
+                    let named = aside.recorded.is_some();
+                    let path = if named { aside.path.clone() } else { name.clone() };
+                    let taken = backed_up.iter().any(|(p, _)| *p == path);
+                    backed_up.push((if taken { name.clone() } else { path }, Some(aside.file.clone())));
+                    freed.saved.push(SavedAside { name: name.clone(), content: named.then_some(content) });
+                    freed.left.push((name, Left::NotSaved));
+                }
+                Free::Keep(why) => freed.left.push((name, why)),
+            }
+        }
+        freed.waiting = area.set_aside.values().map(|aside| aside.file.bytes.len() as u64).sum();
+        if !backed_up.is_empty() {
+            let empty = trees.empty_tree()?;
+            freed.backup = Some(trees.edit(&empty, &backed_up)?);
+        }
+        Ok(freed)
+    }
+
+    fn saved_aside(&mut self, place: &Binding, saved: &[SavedAside]) -> Result<()> {
+        let area = self.area_of_mut(place)?;
+        for SavedAside { name, content } in saved {
+            if let Some(aside) = area.set_aside.get_mut(name) {
+                aside.recorded = Some(content.map_or(Aside::BackedUp, Aside::Saved));
+            }
+        }
+        Ok(())
+    }
+
+    fn root_in_place(&mut self, place: &Binding, root: &PruneRoot) -> Result<bool> {
+        let HeldRoot { name, identity } = *root.held::<HeldRoot>()?;
+        Ok(self.area_of(place)?.prune.get(&name) == Some(&Entry::Generation(identity)))
+    }
+
+    fn remove_root(&mut self, place: &Binding, root: PruneRoot, generation: &Gen) -> Result<RootRemoval> {
         self.run_scheduled(During::RemoveRoot)?;
-        let identity = number_of(&generation.binding)?;
-        let it = Entry::Generation(identity);
-        let Some(name) = self.area_of(place)?.prune.iter().find(|(_, entry)| **entry == it).map(|(n, _)| *n) else {
-            return Ok(RootRemoval::Gone);
-        };
+        if !self.root_in_place(place, &root)? {
+            return Ok(RootRemoval::MovedOut);
+        }
+        let HeldRoot { name, identity } = *root.held::<HeldRoot>()?;
         if !self.generation(&generation.binding)?.is_empty() {
             return Ok(RootRemoval::NotEmpty);
         }
@@ -394,6 +490,14 @@ impl CopyBackend for State {
         let n = read.files.values().flatten().map(|bytes| bytes.len() as u64).sum();
         Ok(Size { bytes: Bytes { n, how: Measure::Unshared }, shared_names: 0 })
     }
+}
+
+/// A root a prune run holds: the generation, and its name in the prune area when the run located it. Memory reads and
+/// removes by the generation itself, wherever it is, as a descriptor would.
+#[derive(Clone, Copy)]
+struct HeldRoot {
+    name: u64,
+    identity: u64,
 }
 
 /// What a process wrote at `path`, as a tree holds it: a write keeps the kind the file had, as on a file system.
@@ -464,22 +568,6 @@ impl State {
     /// Whether a file's bytes go into the prune's backup: it is ignored, not a cache's, and its base does not track it.
     fn backs_up(&self, trees: &dyn Trees, read: &Generation, path: &str) -> Result<bool> {
         Ok(self.is_ignored(path) && !self.is_cache(path) && trees.file(&read.base, path)?.is_none())
-    }
-
-    /// What keeps a written file's bytes once the walk removes it: the committed change or backup, holding exactly the
-    /// bytes it has now at its path, or else a declared cache it is under and its base does not track. Every write
-    /// moves a memory file's stamp, so while the stamp is the one the read admitted, these are the bytes it read.
-    fn held(&self, trees: &dyn Trees, read: &Generation, committed: &PruneCapture, path: &str) -> Result<Held> {
-        let written = as_written(trees, &read.base, path, &read.files[path])?;
-        for tree in std::iter::once(&committed.tree).chain(&committed.ignored) {
-            if written.is_some() && trees.file(tree, path)? == written {
-                return Ok(Held::Saved);
-            }
-        }
-        if self.is_cache(path) && trees.file(&read.base, path)?.is_none() {
-            return Ok(Held::Cache);
-        }
-        Ok(Held::Nowhere)
     }
 
     /// Where an area entry is: its slot, or its name in the prune area, found by identity.
