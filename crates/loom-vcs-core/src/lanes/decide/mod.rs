@@ -5,6 +5,7 @@
 //! touches a disk.
 
 pub mod area;
+pub mod locality;
 pub mod prune;
 pub mod publish;
 pub mod recovery;

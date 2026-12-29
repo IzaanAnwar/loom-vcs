@@ -10,15 +10,53 @@ use std::path::{Path, PathBuf};
 use super::Sighting;
 use crate::lanes::backend::{HeldBy, Refusal};
 
-/// Whether loom runs where processes are hidden from it rather than refused: never on Linux, where a process loom may
-/// not inspect is refused, which the scan reads as an incomplete view.
-pub(super) fn sandboxed() -> bool {
-    false
+/// The inode of the first pid namespace, `PROC_PID_INIT_INO`: a child namespace's is allocated above it, never equal.
+const INIT_PID_NAMESPACE: &str = "pid:[4026531836]";
+
+/// Why `/proc` does not show loom every process of the machine, if it does not: loom runs in a pid namespace of its own,
+/// whose `/proc` shows only that namespace, or `/proc` is mounted to hide other processes.
+pub(super) fn hidden() -> Option<String> {
+    match std::fs::read_link("/proc/self/ns/pid") {
+        Ok(ns) if ns.as_os_str() == INIT_PID_NAMESPACE => {}
+        Ok(ns) => return Some(format!("loom runs in a pid namespace of its own, {}", ns.display())),
+        Err(e) => return Some(format!("/proc/self/ns/pid: {e}")),
+    }
+    let mounts = match std::fs::read_to_string("/proc/self/mountinfo") {
+        Ok(mounts) => mounts,
+        Err(e) => return Some(format!("/proc/self/mountinfo: {e}")),
+    };
+    proc_hides(&mounts).map(|option| format!("/proc is mounted with {option}"))
+}
+
+/// The option of the last `proc` mount on `/proc` that hides processes: `hidepid` other than `0` or `off`, or
+/// `subset`.
+fn proc_hides(mountinfo: &str) -> Option<String> {
+    let options = mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (fields, rest) = line.split_once(" - ")?;
+            let mut rest = rest.split(' ');
+            let (fs, _source, options) = (rest.next()?, rest.next()?, rest.next()?);
+            (fields.split(' ').nth(4)? == "/proc" && fs == "proc").then_some(options)
+        })
+        .last()?;
+    options
+        .split(',')
+        .find(|option| {
+            option.strip_prefix("hidepid=").is_some_and(|v| v != "0" && v != "off") || option.starts_with("subset=")
+        })
+        .map(str::to_string)
+}
+
+/// Loom's own pid as this `/proc` numbers processes, which differs from its own namespace's number when that `/proc`
+/// belongs to another pid namespace.
+pub(super) fn own_pid() -> u32 {
+    std::fs::read_link("/proc/self").ok().and_then(|link| link.to_str()?.parse().ok()).unwrap_or_else(std::process::id)
 }
 
 /// What processes of this user hold under any of `roots`, and each one that could not be inspected in full.
 pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, Vec<Refusal>) {
-    let uid = unsafe { libc::getuid() };
+    let uid = unsafe { libc::geteuid() };
     let mut sightings = vec![];
     let mut refused = vec![];
     let procs = match std::fs::read_dir("/proc") {
@@ -171,6 +209,33 @@ mod tests {
         std::fs::remove_file(scratch.path().join("status")).unwrap();
         let unread = is_users(scratch.path(), 1000).unwrap_err();
         assert!(unread.starts_with("status: "), "a status that cannot be read says so: {unread}");
+    }
+
+    #[test]
+    fn a_proc_mount_hides_processes_with_hidepid_or_subset() {
+        let line = |options: &str| {
+            format!("25 1 8:1 / / rw - ext4 /dev/sda1 rw\n22 1 0:21 / /proc rw - proc proc {options}\n")
+        };
+        assert_eq!(proc_hides(&line("rw")), None);
+        assert_eq!(proc_hides(&line("rw,hidepid=0")), None);
+        assert_eq!(proc_hides(&line("rw,hidepid=off")), None);
+        assert_eq!(proc_hides(&line("rw,hidepid=invisible")).as_deref(), Some("hidepid=invisible"));
+        assert_eq!(proc_hides(&line("rw,hidepid=2")).as_deref(), Some("hidepid=2"));
+        assert_eq!(proc_hides(&line("rw,subset=pid")).as_deref(), Some("subset=pid"));
+        let stacked = format!("{}32 22 0:40 / /proc rw - proc proc rw\n", line("rw,hidepid=2"));
+        assert_eq!(proc_hides(&stacked), None, "the last mount on /proc is the one seen");
+    }
+
+    /// A job that runs this test in a pid namespace of its own, or under a `/proc` that hides processes, says so; a
+    /// scan there is never complete. Loom's own pid is the one this `/proc` gives it.
+    #[test]
+    fn the_scan_says_whether_this_proc_shows_every_process() {
+        let expected = std::env::var("LOOM_VCS_TEST_PROC").unwrap_or_else(|_| "whole".into());
+        let root = std::env::temp_dir();
+        let holders = super::super::Scan::of(std::slice::from_ref(&root)).holders(&root);
+        assert_eq!(holders.hidden.is_some(), expected == "hidden", "{holders:?}");
+        assert!(holders.hidden.is_none() || !holders.complete);
+        assert!(Path::new(&format!("/proc/{}", own_pid())).exists());
     }
 
     /// The first process runs as root: this user's scan passes it over rather than reading it as refused.

@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::decide::Found;
 use super::decide::area::AreaEntry;
+use super::decide::locality::Reach;
 use super::decide::prune::{Captured, Held, Left, Location};
 use super::decide::recovery::Evidence;
 use super::history::{ContentId, Trees};
@@ -94,9 +95,13 @@ pub trait CopyBackend {
 
     /// Held by one prune or close of the copy at a time, while lane operations take the copy lock as usual.
     fn lock_prune(&mut self, place: &Binding) -> Result<Box<dyn CopyLock>>;
+    /// What freeing may rest on in the volume of the copy's area, decided afresh: a run asks once, at its start, and
+    /// both its look at each generation and its freeing act on that answer.
+    fn reach(&mut self, place: &Binding) -> Result<Reach>;
     /// Processes seen holding the generation, and whether every process could be inspected: a reason to skip it,
-    /// never a proof that none holds it.
-    fn holders(&mut self, generation: &Gen) -> Result<Holders>;
+    /// never a proof that none holds it. Where `reach` is a lease, the lease freeing takes covers what the scan
+    /// misses, so the view counts as complete.
+    fn holders(&mut self, generation: &Gen, reach: &Reach) -> Result<Holders>;
     /// Where a retired generation is, by identity: its slot, then each entry of the prune area. Also says where that
     /// is, for the report, and holds its root when it is in the prune area.
     fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<Located>;
@@ -137,9 +142,10 @@ pub trait CopyBackend {
     /// then flushes the prune area.
     fn remove_root(&mut self, place: &Binding, root: PruneRoot, generation: &Gen) -> Result<RootRemoval>;
     /// Frees what earlier runs set aside, by `decide::prune::may_free`: a file only while no other process holds it,
-    /// and with the bytes the record says were saved. Bytes that moved since, and entries no record names, come back
-    /// for a backup the caller commits before it calls `saved_aside`.
-    fn free_set_aside(&mut self, trees: &mut dyn Trees, place: &Binding) -> Result<FreedAside>;
+    /// by the proof `reach` names, and with the bytes the record says were saved. Bytes that moved since, and entries
+    /// no record names, come back for a backup the caller commits before it calls `saved_aside`. Where `reach` proves
+    /// nothing, every entry is kept.
+    fn free_set_aside(&mut self, trees: &mut dyn Trees, place: &Binding, reach: &Reach) -> Result<FreedAside>;
     /// Records that the backup of what `free_set_aside` returned is committed, so a later run frees each entry while
     /// its bytes are still the ones backed up, and never backs up again an entry no record named.
     fn saved_aside(&mut self, place: &Binding, saved: &[SavedAside]) -> Result<()>;
@@ -167,31 +173,12 @@ pub struct Holders {
     /// False when some process could not be inspected, and nothing else covers what it may hold: where the volume
     /// grants write leases, the lease taken before each set-aside file is freed does.
     pub complete: bool,
-    /// Loom itself runs in a sandbox, which hides other processes from it.
-    pub sandboxed: bool,
+    /// Why loom cannot see every process from where it runs: a macOS sandbox, a pid namespace of its own, or a `/proc`
+    /// that hides processes.
+    pub hidden: Option<String>,
     /// The first processes the kernel would not show in full, and what it refused, so a person sees why the view is
     /// incomplete.
     pub refused: Vec<Refusal>,
-    /// What would let a later prune free what an incomplete view keeps.
-    pub next: Option<NextStep>,
-}
-
-/// What a person or an agent can do so that a later prune frees what this one kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NextStep {
-    /// Put the copies' area on a volume that grants write leases, a local ext4, XFS or btrfs: there a lease on each
-    /// file, not a look at every process, guards what is freed.
-    AreaOnLeaseVolume,
-}
-
-impl std::fmt::Display for NextStep {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::AreaOnLeaseVolume => {
-                f.write_str("put the copies' area on a volume that grants write leases (a local ext4, XFS or btrfs)")
-            }
-        }
-    }
 }
 
 /// A process of this user the scan could not read in full.
@@ -326,6 +313,9 @@ pub struct FreedAside {
     /// Entries the record named that went with a lost set-aside area: their bytes were saved before they were set
     /// aside, but whatever reached them after is gone, and the report says so.
     pub lost: u64,
+    /// The paths in their generations of kept entries whose stamps moved since they were set aside: a late write may
+    /// be in one, so a person can look.
+    pub written_after: Vec<String>,
 }
 
 /// A set-aside entry whose bytes a backup holds.

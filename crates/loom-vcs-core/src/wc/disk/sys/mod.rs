@@ -9,7 +9,7 @@ mod stat;
 
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
@@ -34,6 +34,12 @@ const DIR_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFO
 impl AsRawFd for Dir {
     fn as_raw_fd(&self) -> libc::c_int {
         self.0.as_raw_fd()
+    }
+}
+
+impl AsFd for Dir {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
     }
 }
 
@@ -294,8 +300,9 @@ pub fn holds_write_lease(file: &std::fs::File) -> io::Result<bool> {
     platform::holds_write_lease(file.as_raw_fd())
 }
 
-/// Whether a user other than the file's owner may write it: its group or other write bits, or, on macOS, an extended
-/// ACL, which can grant a write its bits do not show. A POSIX ACL's grants show in the group bits as its mask.
+/// Whether a user other than the file's owner may write it: its group or other write bits, or an extended ACL, which
+/// can grant a write its bits do not show.
+#[cfg(target_os = "macos")]
 pub fn others_may_write(file: &std::fs::File) -> io::Result<bool> {
     use std::os::unix::fs::PermissionsExt;
     let mode = file.metadata()?.permissions().mode();

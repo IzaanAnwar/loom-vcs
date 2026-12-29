@@ -11,6 +11,7 @@ use crate::lanes::backend::{
     PruneRoot, RootRemoval, SavedAside, Size,
 };
 use crate::lanes::decide::Found;
+use crate::lanes::decide::locality::Reach;
 use crate::lanes::decide::prune::Left;
 use crate::lanes::decide::recovery::Evidence;
 use crate::lanes::history::{FileBytes, Trees};
@@ -264,8 +265,12 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().lock_prune(place)
     }
 
-    fn holders(&mut self, generation: &Gen) -> Result<Holders> {
-        self.state.borrow_mut().holders(generation)
+    fn reach(&mut self, place: &Binding) -> Result<Reach> {
+        self.state.borrow_mut().reach(place)
+    }
+
+    fn holders(&mut self, generation: &Gen, reach: &Reach) -> Result<Holders> {
+        self.state.borrow_mut().holders(generation, reach)
     }
 
     fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<Located> {
@@ -301,8 +306,8 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().set_aside_captured(trees, root, generation, committed)
     }
 
-    fn free_set_aside(&mut self, trees: &mut dyn Trees, place: &Binding) -> Result<FreedAside> {
-        self.state.borrow_mut().free_set_aside(trees, place)
+    fn free_set_aside(&mut self, trees: &mut dyn Trees, place: &Binding, reach: &Reach) -> Result<FreedAside> {
+        self.state.borrow_mut().free_set_aside(trees, place, reach)
     }
 
     fn saved_aside(&mut self, place: &Binding, saved: &[SavedAside]) -> Result<()> {

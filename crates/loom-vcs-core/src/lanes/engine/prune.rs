@@ -22,6 +22,7 @@ use super::{Backup, Why, lane_at};
 use crate::lanes::backend::{
     CopyBackend, CopyLock, FreedAside, Holders, Located, Moved, PruneCapture, PruneRoot, RootRemoval, Size,
 };
+use crate::lanes::decide::locality::{Reach, Unproven};
 use crate::lanes::decide::prune::{self, Capture, Left, Next, State as PruneState};
 use crate::lanes::history::History;
 use crate::lanes::ids::{CopyId, GenId};
@@ -56,6 +57,11 @@ pub struct SetAsideReport {
     pub backups: Vec<Backup>,
     /// Entries the record named that went with a lost set-aside area.
     pub lost: u64,
+    /// The paths in their generations of kept entries whose stamps moved since they were set aside.
+    pub written_after: Vec<String>,
+    /// Why nothing in the volume proves an entry unused, which kept every one: the volume, the reason and the next
+    /// step.
+    pub unproven: Option<Unproven>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +134,9 @@ pub enum Kept {
     CapturedMeanwhile,
     /// A publish still pending names it or its slot: the operation that wrote it finishes first.
     Pending,
+    /// Nothing proves a file unused in the copy's volume, which another machine or kernel may write, so nothing is
+    /// moved or set aside; `--held` does not change that. The generation's size says what is kept.
+    Unproven(Unproven),
 }
 
 /// What a prune may override.
@@ -181,6 +190,8 @@ pub struct PausedPrune {
     copy: CopyId,
     place: Binding,
     options: PruneOptions,
+    /// What freeing may rest on in the copy's volume, decided once as the run starts.
+    reach: Reach,
     _prune_lock: Box<dyn CopyLock>,
     copy_lock: Option<Box<dyn CopyLock>>,
     /// Generations not started yet, the next one last.
@@ -254,12 +265,14 @@ impl<'a> Pruning<'a> {
             let found = area::sweep(history, backend, copy)?;
             (found, history.head()?.lanes.retired(history.nodes(), copy)?)
         };
-        let set_aside = free_set_aside(history, backend, &place)?;
+        let reach = backend.reach(&place)?;
+        let set_aside = free_set_aside(history, backend, &place, &reach)?;
         queue.reverse();
         let state = PausedPrune {
             copy,
             place,
             options,
+            reach,
             _prune_lock: prune_lock,
             copy_lock: None,
             queue,
@@ -413,11 +426,17 @@ impl<'a> Pruning<'a> {
         })
     }
 
-    /// Looks for processes using the generation; ends its run when one is seen, or when some process could not be
+    /// Ends the generation's run before anything moves when nothing in the copy's volume proves a file unused. Then
+    /// looks for processes using the generation; ends its run when one is seen, or when some process could not be
     /// inspected, unless the run may free it anyway. A view that missed some processes is never taken as "nobody
     /// holds it".
     fn held(&mut self, flight: &mut InFlight) -> Result<Option<Done>> {
-        flight.report.holders = self.backend.holders(&flight.retired.generation)?;
+        if let Reach::Unproven(unproven) = &self.state.reach {
+            let unproven = unproven.clone();
+            flight.report.size_before = Some(self.backend.size(&flight.retired.generation)?);
+            return Ok(Some(Done::Finished(Disposition::Kept(Kept::Unproven(unproven)))));
+        }
+        flight.report.holders = self.backend.holders(&flight.retired.generation, &self.state.reach)?;
         let holders = &flight.report.holders;
         let kept = match (holders.seen.is_empty(), holders.complete) {
             _ if self.state.options.held => None,
@@ -521,9 +540,18 @@ impl<'a> Pruning<'a> {
 /// Frees what earlier runs set aside, without the copy lock, since it reads every set-aside file. What came back to be
 /// backed up is committed under the copy lock before the backend records it saved, so no entry is freed on a backup
 /// that a crash lost.
-fn free_set_aside(history: &mut dyn History, backend: &mut dyn CopyBackend, place: &Binding) -> Result<SetAsideReport> {
-    let FreedAside { freed, left, backup, saved, broken, waiting, lost } =
-        backend.free_set_aside(history.trees_mut(), place)?;
+fn free_set_aside(
+    history: &mut dyn History,
+    backend: &mut dyn CopyBackend,
+    place: &Binding,
+    reach: &Reach,
+) -> Result<SetAsideReport> {
+    let FreedAside { freed, left, backup, saved, broken, waiting, lost, written_after } =
+        backend.free_set_aside(history.trees_mut(), place, reach)?;
+    let unproven = match reach {
+        Reach::Unproven(unproven) if !left.is_empty() => Some(unproven.clone()),
+        _ => None,
+    };
     let mut backups = vec![];
     if let Some(tree) = backup {
         let backup = Backup { tree, why: Why::SetAside };
@@ -537,7 +565,7 @@ fn free_set_aside(history: &mut dyn History, backend: &mut dyn CopyBackend, plac
         backend.saved_aside(place, &saved)?;
         backups.push(backup);
     }
-    Ok(SetAsideReport { freed, left, broken, waiting, backups, lost })
+    Ok(SetAsideReport { freed, left, broken, waiting, backups, lost, written_after, unproven })
 }
 
 /// What a commit did.

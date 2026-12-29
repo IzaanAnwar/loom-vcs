@@ -332,7 +332,8 @@ fn a_later_look_in_the_same_process_sees_no_holder_of_a_root_an_earlier_run_kept
     assert_eq!(left_paths(&report.generations[0].disposition), vec![("new.txt".to_string(), Left::UnknownIdentity)]);
 
     let generation = store.retired(copy).remove(0).generation;
-    assert_eq!(store.backend.holders(&generation).unwrap().seen, vec![], "loom holds nothing of it");
+    let reach = loom_vcs_core::lanes::decide::locality::Reach::Lease;
+    assert_eq!(store.backend.holders(&generation, &reach).unwrap().seen, vec![], "loom holds nothing of it");
     assert_eq!(one(&mut store, copy).disposition, Disposition::Freed);
     assert_eq!(store.change_file("new.txt").as_deref(), Some("new"));
 }
@@ -384,8 +385,8 @@ fn a_write_after_the_capture_by_a_process_the_scan_cannot_inspect_is_never_lost(
     a_hidden_write_after_the_capture_is_never_lost(true);
 }
 
-/// As above on a volume that grants no leases, where freeing rests on the holder scan, which the hidden process makes
-/// incomplete.
+/// As above on a volume that grants no leases, where nothing proves a file unused on Linux: every retired generation
+/// is kept whole, with the reason, and nothing is set aside.
 #[cfg(all(target_os = "linux", feature = "test-fault"))]
 #[test]
 fn a_hidden_write_after_the_capture_is_never_lost_where_the_volume_grants_no_leases() {
@@ -406,11 +407,16 @@ fn a_hidden_write_after_the_capture_is_never_lost(leases: bool) {
     let file = DiskBackend::slot_path(&place, slot).unwrap().join("m.txt");
     let mut holder = crate::on_disk::Holder::start("hidden", &file, &["cccc"]);
     if !leases {
+        use loom_vcs_core::lanes::decide::locality::Why;
         let kept = run(&mut store, copy, false);
         let generation = &kept.generations[0];
-        assert_eq!(generation.disposition, Disposition::Kept(Kept::HoldersUnknown), "{kept:?}");
-        assert!(generation.holders.refused.iter().any(|r| r.pid == holder.pid()), "names the hidden process: {kept:?}");
-        assert_eq!(generation.holders.next, Some(loom_vcs_core::lanes::backend::NextStep::AreaOnLeaseVolume));
+        let Disposition::Kept(Kept::Unproven(unproven)) = &generation.disposition else { panic!("{kept:?}") };
+        assert_eq!(unproven.why, Why::NoLeases);
+        assert!(set_aside(&place).is_empty(), "nothing is set aside where nothing proves it unused");
+        assert!(
+            run(&mut store, copy, true).generations[0].disposition == generation.disposition,
+            "--held changes nothing"
+        );
         holder.write("dddd");
         drop(holder);
         for _ in 0..3 {
@@ -618,6 +624,96 @@ fn a_cache_only_directory_is_set_aside_whole_and_its_tree_removed_by_the_next_ru
     assert_eq!(count, 10_020, "with every file and directory in it");
     run(&mut store, copy, false);
     assert_eq!(set_aside(&place), vec![], "the next run removes its tree");
+}
+
+/// The facts of a local volume on this platform, which `shared` turns into a FUSE one, as a VM host's share is, or
+/// `exported` into one this machine exports.
+#[cfg(unix)]
+fn volume(
+    shared: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    exported: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> loom_vcs_core::wc::disk::Volume {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    use loom_vcs_core::lanes::decide::locality::{Export, Platform, VolumeFacts};
+    std::sync::Arc::new(move |_: std::os::fd::BorrowedFd<'_>, _: &std::path::Path| {
+        let mac = cfg!(target_os = "macos");
+        let (magic, type_name) = match (shared.load(SeqCst), mac) {
+            (true, true) => (0, "macfuse"),
+            (true, false) => (0x6573_5546, "virtiofs"),
+            (false, true) => (0, "apfs"),
+            (false, false) => (0xEF53, "ext4"),
+        };
+        Ok(VolumeFacts {
+            platform: if mac { Platform::MacOs } else { Platform::Linux },
+            magic,
+            type_name: type_name.into(),
+            mnt_local: true,
+            from_disk: true,
+            exported: exported.load(SeqCst).then_some(Export::Nfs),
+            leases: false,
+            volume: format!("{type_name} share at /workspace"),
+        })
+    })
+}
+
+/// Where nothing proves a file unused, as in a folder a VM host shares in, a prune keeps every retired generation
+/// whole and sets nothing aside, `--held` included; making the copy there says so at once, and each report names the
+/// volume, the reason and what is kept.
+#[cfg(unix)]
+#[test]
+fn a_prune_keeps_every_generation_whole_where_nothing_proves_a_file_unused() {
+    use loom_vcs_core::lanes::decide::locality::Why;
+    let shared = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut store = Store::<crate::on_disk::Directory>::with(&[("a.txt", "1")]);
+    store.backend.settings_mut().volume = volume(shared, std::sync::Arc::default());
+    let change = store.change.clone();
+    let (copy, made) = store.lanes().create("main", &change).unwrap();
+    let said = made.unproven.expect("making a copy there says nothing proves a file unused").to_string();
+    assert!(said.contains(" share at /workspace: it is a FUSE file system"), "{said}");
+    store.move_change(&[("a.txt", "2")]);
+    store.lanes().update(copy).unwrap();
+    let place = store.lane(copy).place;
+
+    for held in [false, true] {
+        let report = run(&mut store, copy, held);
+        let generation = &report.generations[0];
+        let Disposition::Kept(Kept::Unproven(unproven)) = &generation.disposition else { panic!("{report:?}") };
+        assert_eq!(unproven.why, Why::Fuse);
+        assert!(generation.size_before.is_some(), "the report says what is kept: {report:?}");
+        assert!(set_aside(&place).is_empty(), "nothing is set aside");
+    }
+    assert_eq!(store.retired(copy).len(), 1, "the generation stays");
+}
+
+/// Exports are read at every run: entries set aside while the volume was local are kept once this machine exports
+/// it, and a kept entry written after it was set aside is named by its path, so a late write is never unseen.
+#[cfg(unix)]
+#[test]
+fn entries_set_aside_while_the_volume_was_local_are_kept_once_it_is_exported() {
+    use loom_vcs_core::lanes::decide::locality::{Export, Why};
+    let exported = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mut store, copy, _) = retired_one::<crate::on_disk::Directory>();
+    store.backend.settings_mut().volume = volume(std::sync::Arc::default(), exported.clone());
+    let place = store.lane(copy).place;
+    assert_eq!(one(&mut store, copy).disposition, Disposition::Freed);
+    let (late, _) = set_aside(&place).into_iter().find(|(_, bytes)| bytes == b"late").expect("late.txt is set aside");
+
+    exported.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::write(&late, b"later").unwrap();
+    let kept = run(&mut store, copy, false);
+    assert_eq!(kept.set_aside.freed, 0, "{kept:?}");
+    assert!(kept.set_aside.left.iter().all(|(_, why)| *why == Left::Unproven), "{kept:?}");
+    assert_eq!(kept.set_aside.unproven.as_ref().map(|u| &u.why), Some(&Why::Exported(Export::Nfs)));
+    assert_eq!(kept.set_aside.written_after, ["late.txt"], "{kept:?}");
+    assert!(set_aside(&place).iter().any(|(_, bytes)| bytes == b"later"), "kept, late write and all");
+
+    exported.store(false, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..2 {
+        run(&mut store, copy, false);
+    }
+    assert_eq!(set_aside(&place), vec![], "freed once the volume is local again");
+    assert!(saved_or_kept(&store, &place, "late.txt", b"later"), "the late write is backed up");
 }
 
 /// A descriptor a process keeps only as a Mach fileport is a holder, so the scan lists fileports too.

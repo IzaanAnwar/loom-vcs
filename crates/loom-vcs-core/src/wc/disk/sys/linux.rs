@@ -120,11 +120,6 @@ pub fn holds_write_lease(fd: libc::c_int) -> io::Result<bool> {
     Ok(lease == libc::F_WRLCK)
 }
 
-/// Linux ACLs are POSIX ACLs, whose grants show in the mode's group bits.
-pub fn has_extended_acl(_: libc::c_int) -> io::Result<bool> {
-    Ok(false)
-}
-
 /// Linux has no directory clone.
 pub fn clone_dir(_: &Dir, _: &CStr, _: &Dir, _: &CStr) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))

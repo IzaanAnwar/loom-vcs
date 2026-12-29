@@ -2,10 +2,11 @@
 //! every process of this user was inspected: a retired generation lies in the area, which only this user may enter, so
 //! another user's process holds one only if it entered it while it was at the copy's name, or if it is privileged. A
 //! process of this user the kernel refuses to show, as it refuses one that made itself non-dumpable or a sandboxed one,
-//! makes the view incomplete. Descriptors in flight between processes are what a complete view can still miss. Loom's
-//! own process is never a holder: what it has open under a generation, it opened to read or prune that generation, and a
-//! program that embeds loom shares its process, so what that program holds is never seen here; the lease that freeing
-//! takes sees it.
+//! makes the view incomplete, and so does running where processes are hidden: a sandbox, a pid namespace of loom's
+//! own, or a `/proc` that hides them. Descriptors in flight between processes are what a complete view can still miss.
+//! Loom's own process is never a holder: what it has open under a generation, it opened to read or prune that
+//! generation, and a program that embeds loom shares its process, so what that program holds is never seen here; the
+//! lease that freeing takes on Linux sees it. Only macOS frees a file on this scan.
 //!
 //! The same scan names the files a process can write without moving their stamps: through a shared writable mapping,
 //! or a descriptor opened for writing, which may have asked the kernel not to update the times. A save reads those
@@ -28,8 +29,8 @@ use crate::lanes::backend::{HeldBy, Holder, Holders, Refusal};
 /// How many refusals a report names: one is enough to say why, a few show whether it is one process or many.
 const REFUSALS_NAMED: usize = 8;
 
-/// One thing a process of this user holds: its current directory, a descriptor or a mapping, at a path as the kernel
-/// reports it.
+/// One thing a process of this user holds: its current directory, a descriptor, a fileport or a mapping, at a path as
+/// the kernel reports it.
 struct Sighting {
     pid: u32,
     command: String,
@@ -37,6 +38,9 @@ struct Sighting {
     path: PathBuf,
     /// The process can write the file through it.
     writes: bool,
+    /// The device and inode number of what it holds, as the kernel reports them.
+    #[cfg(target_os = "macos")]
+    inode: (u64, u64),
 }
 
 /// What one look at every process of this user saw under some roots.
@@ -45,22 +49,47 @@ pub struct Scan {
     roots: Vec<PathBuf>,
     sightings: Vec<Sighting>,
     complete: bool,
-    sandboxed: bool,
+    hidden: Option<String>,
     refused: Vec<Refusal>,
 }
 
 impl Scan {
     /// Looks at every other process of this user once, keeping what lies under any of `roots`.
     pub fn of(roots: &[PathBuf]) -> Scan {
-        let roots: Vec<PathBuf> =
-            roots.iter().map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.clone())).collect();
-        let (mut sightings, mut refused) = platform::scan(&roots);
-        sightings.retain(|s| s.pid != std::process::id());
-        refused.retain(|r| r.pid != std::process::id());
-        let sandboxed = platform::sandboxed();
-        let complete = refused.is_empty() && !sandboxed;
+        let roots = resolved(roots);
+        #[cfg(target_os = "macos")]
+        let found = platform::scan(&roots, &HashSet::new());
+        #[cfg(target_os = "linux")]
+        let found = platform::scan(&roots);
+        Scan::of_found(roots, found)
+    }
+
+    /// As `of`, also keeping what is one of `inodes`, by device and inode number, wherever the kernel says it is: a
+    /// file reached by another of its names is still that file.
+    #[cfg(target_os = "macos")]
+    pub fn of_files(roots: &[PathBuf], inodes: &HashSet<(u64, u64)>) -> Scan {
+        let roots = resolved(roots);
+        let inodes = inodes.iter().map(|&inode| platform::inode(inode)).collect();
+        let found = platform::scan(&roots, &inodes);
+        Scan::of_found(roots, found)
+    }
+
+    fn of_found(roots: Vec<PathBuf>, (mut sightings, mut refused): (Vec<Sighting>, Vec<Refusal>)) -> Scan {
+        let own = platform::own_pid();
+        sightings.retain(|s| s.pid != own);
+        refused.retain(|r| r.pid != own);
+        let hidden = platform::hidden();
+        let complete = refused.is_empty() && hidden.is_none();
         refused.truncate(REFUSALS_NAMED);
-        Scan { roots, sightings, complete, sandboxed, refused }
+        Scan { roots, sightings, complete, hidden, refused }
+    }
+
+    /// Whether a process holds the file named `name` under `root`, by that path or by its device and inode number.
+    #[cfg(target_os = "macos")]
+    pub fn holds(&self, root: &Path, name: &str, inode: (u64, u64)) -> bool {
+        let path = self.resolved(root).map(|root| root.join(name));
+        let inode = platform::inode(inode);
+        self.sightings.iter().any(|s| s.inode == inode || path.as_ref().is_some_and(|path| s.path == *path))
     }
 
     /// The processes holding anything under `root`, one per process and way of holding.
@@ -71,7 +100,7 @@ impl Scan {
                 seen.push(Holder { pid: s.pid, command: s.command.clone(), how: s.how });
             }
         }
-        Holders { seen, complete: self.complete, sandboxed: self.sandboxed, refused: self.refused.clone(), next: None }
+        Holders { seen, complete: self.complete, hidden: self.hidden.clone(), refused: self.refused.clone() }
     }
 
     /// The paths under `root`, relative to it, of the files a process can write through a mapping or a descriptor.
@@ -95,6 +124,11 @@ impl Scan {
         let wanted = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         self.roots.iter().find(|r| **r == wanted).map(PathBuf::as_path)
     }
+}
+
+/// Each root with its links resolved, as the kernel reports paths.
+fn resolved(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots.iter().map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.clone())).collect()
 }
 
 /// Processes of this user whose current directory, descriptors or mappings lie under `root`.
