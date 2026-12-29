@@ -30,8 +30,13 @@ from others, a sandboxed one, and a program that embeds loom.
 
 - Where the volume grants no such lease, as each volume is tried once to find out, a prune frees a file only when a
   scan of the processes saw every process of the copy's user, none of them can write it, and no other user may write
-  it: neither its group or other write bits nor an ACL allow it. A process of this user the kernel will not show, and a
-  scan from inside a sandbox, keep the generation, and the report says why.
+  it: neither its group or other write bits nor an ACL allow it. A process is the user's when its effective user id
+  is; one that runs as another user or root, a setuid program such as `sudo` included, is passed over. A process of
+  this user the kernel will not show, one whose user id cannot be read, and a scan from inside a sandbox keep the
+  generation, and the report names each such process and what the kernel refused. On Linux the report also gives the
+  next step: put the copies' area on a volume that grants leases, a local ext4, XFS or btrfs. Linux volumes without
+  leases (NFS, FUSE, leases turned off) are rare, and on them loom keeps a generation rather than risk a write. macOS
+  gives leases to no ordinary process, so there the scan is the only guard.
 - Out of scope: opening, by its path, a file inside a copy's private area, which only loom writes; `open_by_handle_at`;
   privileged writes that bypass paths, such as raw writes to the block device; and, where the volume grants no lease,
   a process of another user or root that writes a file it opened before the copy was retired.

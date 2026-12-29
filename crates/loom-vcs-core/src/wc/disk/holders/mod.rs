@@ -71,7 +71,7 @@ impl Scan {
                 seen.push(Holder { pid: s.pid, command: s.command.clone(), how: s.how });
             }
         }
-        Holders { seen, complete: self.complete, sandboxed: self.sandboxed, refused: self.refused.clone() }
+        Holders { seen, complete: self.complete, sandboxed: self.sandboxed, refused: self.refused.clone(), next: None }
     }
 
     /// The paths under `root`, relative to it, of the files a process can write through a mapping or a descriptor.

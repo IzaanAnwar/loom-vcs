@@ -1,8 +1,9 @@
 //! Linux: every process of this user, through `/proc`: each thread's current directory, the root, each descriptor and
-//! each file-backed mapping. A process is this user's when any of its user ids is, read from its status, which the
-//! kernel shows for every process: a process that made itself non-dumpable has its other entries owned by root and
-//! refused to this user, and that makes the view incomplete, as does anything else of this user's that cannot be read.
-//! Descriptors parked in socket queues cannot be seen.
+//! each file-backed mapping. A process is this user's when its effective user id is, read from its status, which the
+//! kernel shows for every process; another user's processes are passed over, root's included, as a setuid program
+//! such as `sudo` started by this user is. A process of this user that made itself non-dumpable has its other entries
+//! owned by root and refused to this user, and that makes the view incomplete, as does anything else of this user's
+//! that cannot be read, its status included. Descriptors parked in socket queues cannot be seen.
 
 use std::path::{Path, PathBuf};
 
@@ -55,11 +56,13 @@ pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, Vec<Refusal>) {
     (sightings, refused)
 }
 
-/// Whether any of the user ids in `/proc/<pid>/status` is `uid`; what failed when the status cannot be read.
+/// Whether the effective user id in `/proc/<pid>/status`, the second of its `Uid:` line, is `uid`; what failed when
+/// the status cannot be read.
 fn is_users(dir: &Path, uid: libc::uid_t) -> Result<bool, String> {
     let status = std::fs::read_to_string(dir.join("status")).map_err(|e| format!("status: {e}"))?;
     let ids = status.lines().find_map(|line| line.strip_prefix("Uid:")).ok_or("status: no Uid line")?;
-    Ok(ids.split_whitespace().any(|id| id.parse() == Ok(uid)))
+    let effective = ids.split_whitespace().nth(1).and_then(|id| id.parse::<libc::uid_t>().ok());
+    effective.map(|id| id == uid).ok_or_else(|| "status: no effective user id".to_string())
 }
 
 /// A process gone since the listing, or a zombie, has let go of everything it held.
@@ -153,17 +156,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_process_is_this_user_s_by_any_of_its_user_ids() {
+    fn a_process_is_this_user_s_by_its_effective_user_id() {
         let scratch = tempfile::tempdir().unwrap();
-        for (ids, users) in
-            [("1000\t1000\t1000\t1000", Some(true)), ("0\t1000\t0\t0", Some(true)), ("0\t0\t0\t0", Some(false))]
-        {
+        for (ids, users) in [
+            ("1000\t1000\t1000\t1000", Some(true)),
+            ("0\t1000\t0\t0", Some(true)),
+            ("1000\t0\t0\t0", Some(false)),
+            ("0\t0\t0\t0", Some(false)),
+            ("1000", None),
+        ] {
             std::fs::write(scratch.path().join("status"), format!("Name:\ta\nUid:\t{ids}\nGid:\t0\n")).unwrap();
             assert_eq!(is_users(scratch.path(), 1000).ok(), users, "{ids}");
         }
         std::fs::remove_file(scratch.path().join("status")).unwrap();
         let unread = is_users(scratch.path(), 1000).unwrap_err();
         assert!(unread.starts_with("status: "), "a status that cannot be read says so: {unread}");
+    }
+
+    /// The first process runs as root: this user's scan passes it over rather than reading it as refused.
+    #[test]
+    fn a_root_process_is_passed_over() {
+        assert_ne!(unsafe { libc::getuid() }, 0, "the test runs as an ordinary user");
+        assert_eq!(is_users(Path::new("/proc/1"), unsafe { libc::getuid() }), Ok(false));
     }
 
     #[test]

@@ -172,6 +172,26 @@ pub struct Holders {
     /// The first processes the kernel would not show in full, and what it refused, so a person sees why the view is
     /// incomplete.
     pub refused: Vec<Refusal>,
+    /// What would let a later prune free what an incomplete view keeps.
+    pub next: Option<NextStep>,
+}
+
+/// What a person or an agent can do so that a later prune frees what this one kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextStep {
+    /// Put the copies' area on a volume that grants write leases, a local ext4, XFS or btrfs: there a lease on each
+    /// file, not a look at every process, guards what is freed.
+    AreaOnLeaseVolume,
+}
+
+impl std::fmt::Display for NextStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AreaOnLeaseVolume => {
+                f.write_str("put the copies' area on a volume that grants write leases (a local ext4, XFS or btrfs)")
+            }
+        }
+    }
 }
 
 /// A process of this user the scan could not read in full.

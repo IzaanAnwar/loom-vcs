@@ -22,7 +22,7 @@ use super::sys::{self, Dir, Kind, Stat, Time};
 use super::walk::{Class, Rules, Tracked, join, walk_all};
 use super::{Copy, DiskBackend, points};
 use crate::lanes::backend::{
-    Bytes, Capture, CaptureSet, Holders, Located, Measure, Moved, PruneCapture, PruneRoot, RootRemoval, Size,
+    Bytes, Capture, CaptureSet, Holders, Located, Measure, Moved, NextStep, PruneCapture, PruneRoot, RootRemoval, Size,
 };
 use crate::lanes::decide::prune::{self, Captured, Held, Left, Location, Met};
 use crate::lanes::history::{File, FileKind, Trees};
@@ -130,9 +130,13 @@ impl DiskBackend {
         let copy = self.copy_of(&identity)?;
         let mut holders = match copy.path_of(&identity)? {
             Some(path) => holders_of(path),
-            None => Holders { seen: vec![], complete: true, sandboxed: false, refused: vec![] },
+            None => Holders { seen: vec![], complete: true, sandboxed: false, refused: vec![], next: None },
         };
         holders.complete |= self.leases_on(&copy)?;
+        // On Linux a view still incomplete here is one on a volume without leases, which a volume with them ends.
+        if cfg!(target_os = "linux") && !holders.complete && !holders.refused.is_empty() {
+            holders.next = Some(NextStep::AreaOnLeaseVolume);
+        }
         points::at(points::PRUNE_SCANNED);
         Ok(holders)
     }

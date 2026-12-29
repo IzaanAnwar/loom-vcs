@@ -407,7 +407,10 @@ fn a_hidden_write_after_the_capture_is_never_lost(leases: bool) {
     let mut holder = crate::on_disk::Holder::start("hidden", &file, &["cccc"]);
     if !leases {
         let kept = run(&mut store, copy, false);
-        assert_eq!(kept.generations[0].disposition, Disposition::Kept(Kept::HoldersUnknown), "{kept:?}");
+        let generation = &kept.generations[0];
+        assert_eq!(generation.disposition, Disposition::Kept(Kept::HoldersUnknown), "{kept:?}");
+        assert!(generation.holders.refused.iter().any(|r| r.pid == holder.pid()), "names the hidden process: {kept:?}");
+        assert_eq!(generation.holders.next, Some(loom_vcs_core::lanes::backend::NextStep::AreaOnLeaseVolume));
         holder.write("dddd");
         drop(holder);
         for _ in 0..3 {
