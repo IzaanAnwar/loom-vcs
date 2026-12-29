@@ -291,6 +291,30 @@ fn a_save_after_its_journal_is_lost_walks_the_copy<H: TestHistory>() {
     }
 }
 
+/// A save that can neither read nor reset its journal, here for a link in its directory's place, walks the copy and
+/// says why in its report.
+#[cfg(unix)]
+#[test]
+fn a_save_that_cannot_read_its_journal_walks_the_copy_and_says_why() {
+    let mut store = MemoryStore::with(&[("a.txt", "1"), ("b.txt", "1")]);
+    let files = with_journal_files(&mut store);
+    let copy = store.create("main");
+    saved(&mut store, copy, &Dirty::nothing());
+    let dir = journal_dir(files.path());
+    let elsewhere = files.path().join("elsewhere");
+    std::fs::rename(&dir, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+    store.write(copy, "a.txt", "2");
+    store.write(copy, "b.txt", "2");
+
+    let reads = store.backend.reads();
+    let report = saved(&mut store, copy, &Dirty::nothing());
+    assert!(report.journal_unreadable.is_some(), "{report:?}");
+    assert_eq!(store.backend.reads() - reads, 2, "the save walked the copy and read both writes");
+    assert_eq!(store.change_file("a.txt").as_deref(), Some("2"));
+    assert_eq!(store.change_file("b.txt").as_deref(), Some("2"));
+}
+
 /// A hook's append comes before the copy's lock, so a save that cannot have the copy keeps what its caller named for
 /// the next save: with the journal in a file, and with the copy's private area lost while the lock is held.
 fn a_save_behind_a_held_copy_lock_leaves_its_hint_for_the_next_save<H: TestHistory>() {

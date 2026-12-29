@@ -39,7 +39,7 @@ impl Journal for MemoryJournal {
     fn open(&mut self) -> Result<OpenEntries> {
         let entries = self.0.borrow();
         let dirty = entries.open.iter().fold(Dirty::nothing(), |all, (_, dirty)| all.with(dirty));
-        Ok(OpenEntries { dirty, through: Through { journal: Some(0), below: entries.next } })
+        Ok(OpenEntries { dirty, through: Through { journal: Some(0), below: entries.next }, unreadable: None })
     }
 
     fn clear_through(&mut self, through: &Through) -> Result<()> {

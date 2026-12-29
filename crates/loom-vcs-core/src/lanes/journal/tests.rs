@@ -330,6 +330,7 @@ fn a_read_that_cannot_reset_the_journal_walks_and_clears_nothing() {
     let read = journal.open().unwrap();
     journal.clear_through(&read.through).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(read.unreadable.is_some(), "a read that walks says why");
     assert_eq!((read.dirty, read.through.journal), (Dirty::Unknown, None));
     assert_eq!(journal.open().unwrap().dirty, Dirty::Unknown);
 }
@@ -350,7 +351,9 @@ fn a_link_in_place_of_the_journal_directory_is_refused() {
     }
     let mut journal = FileJournal::at(&link);
     assert!(journal.append(&paths(1, &["a.txt"])).is_err());
-    assert_eq!(journal.open().unwrap().through.journal, None);
+    let read = journal.open().unwrap();
+    assert_eq!(read.through.journal, None);
+    assert!(read.unreadable.is_some_and(|why| !why.is_empty()), "a read that walks says why");
 }
 
 /// The journal's lock held, as another process's append or clear holds it, until dropped.

@@ -58,6 +58,9 @@ pub struct Report {
     pub backups: Vec<Backup>,
     /// Why the sweep due after the operation failed. The operation stands; the next one runs the sweep again.
     pub sweep_failed: Option<String>,
+    /// Why a save could neither read nor reset the copy's save journal, such as a link in its directory's place or a
+    /// copy that cannot be written. The save walked the whole copy, and every save will until this is put right.
+    pub journal_unreadable: Option<String>,
     /// What the operation read of the copy is in the history for good: carried into the change, kept in a backup of
     /// a change that is gone or immutable, or found to hold nothing new. Not while the change is divergent: the
     /// backup is not carried yet, so the journal keeps the paths for the save after a person picks a commit.
@@ -199,7 +202,10 @@ impl<'a> Lanes<'a> {
         // reads what its caller named even when a save that ran since its append took the entry.
         let open = journal.open()?;
         run.read_only(open.dirty.with(dirty));
-        let saved = run.finish_save()?;
+        let mut saved = run.finish_save()?;
+        if let Saved::Done(report) = &mut saved {
+            report.journal_unreadable.clone_from(&open.unreadable);
+        }
         if let Saved::Done(report) = &saved
             && report.in_history
         {

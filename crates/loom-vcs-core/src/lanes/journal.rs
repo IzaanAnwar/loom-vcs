@@ -54,6 +54,9 @@ use crate::{Error, Result};
 pub struct OpenEntries {
     pub dirty: Dirty,
     pub through: Through,
+    /// Why the journal could neither be read nor reset, so the save walks the whole copy and every save after it will,
+    /// until it can; `None` when it could.
+    pub unreadable: Option<String>,
 }
 
 /// Where a read of a journal ended: what a clear after it may drop.
@@ -197,14 +200,14 @@ impl FileJournal {
         let read = self.read(dir)?;
         if read.trusted() {
             let through = Through { journal: read.parsed.id, below: read.parsed.next };
-            return Ok(OpenEntries { dirty: read.parsed.dirty(), through });
+            return Ok(OpenEntries { dirty: read.parsed.dirty(), through, unreadable: None });
         }
         let id = std::iter::repeat_with(random_id).find(|id| ![read.parsed.id, read.token].contains(&Some(*id)));
         let id = id.ok_or_else(|| Error::Bug("no fresh journal id".into()))?;
         self.write_journal(dir, id, 1, &[Entry { number: 0, dirty: Dirty::Unknown }])?;
         self.write_token(dir, id)?;
         dir.sync(self.flush())?;
-        Ok(OpenEntries { dirty: Dirty::Unknown, through: Through { journal: Some(id), below: 1 } })
+        Ok(OpenEntries { dirty: Dirty::Unknown, through: Through { journal: Some(id), below: 1 }, unreadable: None })
     }
 
     /// What makes a write of the journal durable.
@@ -256,13 +259,14 @@ impl Journal for FileJournal {
                 .and_then(|()| self.locked(|dir| self.read_or_reset(dir))),
             read => read,
         };
-        match read {
-            Ok(Some(open)) => Ok(open),
-            Err(Error::Busy(why)) => Err(Error::Busy(why)),
-            Ok(None) | Err(_) => {
-                Ok(OpenEntries { dirty: Dirty::Unknown, through: Through { journal: None, below: 0 } })
-            }
-        }
+        let unreadable = match read {
+            Ok(Some(open)) => return Ok(open),
+            Err(Error::Busy(why)) => return Err(Error::Busy(why)),
+            Ok(None) => format!("the save journal's directory {} is gone again", self.dir.display()),
+            Err(e) => e.to_string(),
+        };
+        let through = Through { journal: None, below: 0 };
+        Ok(OpenEntries { dirty: Dirty::Unknown, through, unreadable: Some(unreadable) })
     }
 
     fn clear_through(&mut self, through: &Through) -> Result<()> {
