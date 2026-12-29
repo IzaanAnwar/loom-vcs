@@ -14,6 +14,7 @@ use crate::lanes::backend::{
     RootRemoval, SavedAside, Size,
 };
 use crate::lanes::decide::Found;
+use crate::lanes::decide::locality::Reach;
 use crate::lanes::decide::prune::Left;
 use crate::lanes::decide::recovery::Evidence;
 use crate::lanes::history::Trees;
@@ -176,8 +177,13 @@ impl CopyBackend for DiskBackend {
         Ok(Box::new(self.copy(place)?.area.lock_prune()?))
     }
 
-    fn holders(&mut self, generation: &Gen) -> Result<Holders> {
-        self.generation_holders(generation)
+    fn reach(&mut self, place: &Binding) -> Result<Reach> {
+        let copy = self.copy(place)?;
+        self.reach_of(&copy)
+    }
+
+    fn holders(&mut self, generation: &Gen, reach: &Reach) -> Result<Holders> {
+        self.generation_holders(generation, reach)
     }
 
     fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<Located> {
@@ -213,8 +219,8 @@ impl CopyBackend for DiskBackend {
         self.set_aside_saved(trees, root.held()?, committed)
     }
 
-    fn free_set_aside(&mut self, trees: &mut dyn Trees, place: &Binding) -> Result<FreedAside> {
-        self.free_aside(trees, place)
+    fn free_set_aside(&mut self, trees: &mut dyn Trees, place: &Binding, reach: &Reach) -> Result<FreedAside> {
+        self.free_aside(trees, place, reach)
     }
 
     fn saved_aside(&mut self, place: &Binding, saved: &[SavedAside]) -> Result<()> {

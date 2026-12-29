@@ -22,8 +22,9 @@ use super::sys::{self, Dir, Kind, Stat, Time};
 use super::walk::{Class, Rules, Tracked, join, walk_all};
 use super::{Copy, DiskBackend, points};
 use crate::lanes::backend::{
-    Bytes, Capture, CaptureSet, Holders, Located, Measure, Moved, NextStep, PruneCapture, PruneRoot, RootRemoval, Size,
+    Bytes, Capture, CaptureSet, Holders, Located, Measure, Moved, PruneCapture, PruneRoot, RootRemoval, Size,
 };
+use crate::lanes::decide::locality::Reach;
 use crate::lanes::decide::prune::{self, Captured, Held, Left, Location, Met};
 use crate::lanes::history::{File, FileKind, Trees};
 use crate::lanes::ids::TreeId;
@@ -123,20 +124,16 @@ impl DiskBackend {
         sys::fence(&copy.area.prune).map_err(io)
     }
 
-    /// The processes seen holding the generation. Where the volume grants leases, a process the scan could not inspect
+    /// The processes seen holding the generation. Where freeing rests on leases, a process the scan could not inspect
     /// does not keep it: no file the walk sets aside is freed while anyone else holds it open or mapped.
-    pub(super) fn generation_holders(&mut self, generation: &Gen) -> Result<Holders> {
+    pub(super) fn generation_holders(&mut self, generation: &Gen, reach: &Reach) -> Result<Holders> {
         let identity = super::binding::identity_of(&generation.binding)?;
         let copy = self.copy_of(&identity)?;
         let mut holders = match copy.path_of(&identity)? {
             Some(path) => holders_of(path),
-            None => Holders { seen: vec![], complete: true, sandboxed: false, refused: vec![], next: None },
+            None => Holders { seen: vec![], complete: true, hidden: None, refused: vec![] },
         };
-        holders.complete |= self.leases_on(&copy)?;
-        // On Linux a view still incomplete here is one on a volume without leases, which a volume with them ends.
-        if cfg!(target_os = "linux") && !holders.complete && !holders.refused.is_empty() {
-            holders.next = Some(NextStep::AreaOnLeaseVolume);
-        }
+        holders.complete |= *reach == Reach::Lease;
         points::at(points::PRUNE_SCANNED);
         Ok(holders)
     }
@@ -256,8 +253,10 @@ impl DiskBackend {
         freeing::record_set_aside(&copy.area, &committed.set)?;
         points::at(points::PRUNE_ASIDE_RECORDED);
         let mount = held.root.stat().map_err(Error::io("stat a generation's root"))?.mount;
-        let mut walk = Removal { mount, trees, committed, freeing: &copy.area.freeing, left: vec![] };
-        walk.under(&held.root, "")?;
+        let mut walk = Removal { mount, trees, committed, freeing: &copy.area.freeing, left: vec![], stamps: vec![] };
+        let walked = walk.under(&held.root, "");
+        freeing::record_stamps(&copy.area, &walk.stamps)?;
+        walked?;
         Ok(walk.left)
     }
 
@@ -359,6 +358,8 @@ struct Removal<'a> {
     committed: &'a PruneCapture,
     freeing: &'a Dir,
     left: Vec<(String, Left)>,
+    /// Each file set aside, by its name in `freeing/`, with its stamp as the walk checked it.
+    stamps: Vec<(String, freeing::Stamp)>,
 }
 
 impl Removal<'_> {
@@ -429,7 +430,12 @@ impl Removal<'_> {
                 dir.rmdir_at(&name)
             } else if let Some(key) = key.as_ref().filter(|_| stat.kind == Kind::File && held == Held::Saved) {
                 points::at_entry(points::PRUNE_SET_ASIDE, &path);
-                self.set_aside(dir, &name, &freeing::name_of(key)?, stat.ino)
+                let aside = freeing::name_of(key)?;
+                let set = self.set_aside(dir, &name, &aside, stat.ino);
+                if set.is_ok() {
+                    self.stamps.push((aside.to_string_lossy().into_owned(), freeing::Stamp::of(&stat)));
+                }
+                set
             } else {
                 points::at_entry(points::PRUNE_UNLINK, &path);
                 dir.unlink_at(&name)

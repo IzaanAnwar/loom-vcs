@@ -90,6 +90,8 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       JUDGE: wc::disk::freeing::tests::the_temporary_folder_s_volume_is_judged_as_the_job_expects
+      LEASE: wc::disk::freeing::tests::a_lease_is_refused_while_another_process_holds_the_file_for_writing
+      SCAN: wc::disk::holders::linux::tests::the_scan_says_whether_this_proc_shows_every_process
     steps:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain
@@ -159,6 +161,25 @@ jobs:
           lib=$(cat "$RUNNER_TEMP/lib")
           sudo mount -t nfs -o vers=3 localhost:/mnt/exported /mnt/nfs
           LOOM_VCS_TEST_VOLUME=unproven:network TMPDIR=/mnt/nfs/tmp "$lib" --exact "$JUDGE"
+      # The tests run as the runner's user, as loom does, inside namespaces only root can make.
+      - name: A pid namespace of its own, and a writer outside it
+        if: ${{ !cancelled() }}
+        run: |
+          lib=$(cat "$RUNNER_TEMP/lib")
+          echo held > "$RUNNER_TEMP/held"
+          exec 3>>"$RUNNER_TEMP/held"
+          sudo unshare --pid --fork --mount-proc \
+            setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
+            env LOOM_VCS_TEST_HELD="$RUNNER_TEMP/held" LOOM_VCS_TEST_PROC=hidden "$lib" --exact "$LEASE" "$SCAN"
+          exec 3>&-
+      - name: A /proc that hides other processes
+        if: ${{ !cancelled() }}
+        run: |
+          lib=$(cat "$RUNNER_TEMP/lib")
+          sudo unshare --mount --propagation private sh -c \
+            'mount -t proc -o hidepid=invisible proc /proc &&
+             exec setpriv --reuid="$1" --regid="$2" --clear-groups env LOOM_VCS_TEST_PROC=hidden "$3" --exact "$4"' \
+            sh "$(id -u)" "$(id -g)" "$lib" "$SCAN"
 
   boundary-macos:
     name: Freeing boundary (macos-latest)

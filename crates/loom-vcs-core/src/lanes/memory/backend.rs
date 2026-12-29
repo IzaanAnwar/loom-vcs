@@ -12,6 +12,7 @@ use crate::lanes::backend::{
 };
 use crate::lanes::decide::Found;
 use crate::lanes::decide::area::{AreaEntry, Logged};
+use crate::lanes::decide::locality::Reach;
 use crate::lanes::decide::prune::{
     self, Aside, AsideFound, Captured, Free, Held, Holding, Left, Location, Met, Read, Stat,
 };
@@ -230,16 +231,15 @@ impl CopyBackend for State {
         take_lock(&self.prune_locked, number_of(place)?, "prune of copy")
     }
 
-    /// Memory sees every holder.
-    fn holders(&mut self, generation: &Gen) -> Result<Holders> {
+    /// Memory is one machine's: every write to it is loom's to see, as a lease's kernel sees every open.
+    fn reach(&mut self, _place: &Binding) -> Result<Reach> {
+        Ok(Reach::Lease)
+    }
+
+    /// Memory sees every holder but one a test hides.
+    fn holders(&mut self, generation: &Gen, _reach: &Reach) -> Result<Holders> {
         let read = self.generation(&generation.binding)?;
-        Ok(Holders {
-            seen: read.holders.clone(),
-            complete: !read.holders_hidden,
-            sandboxed: false,
-            refused: vec![],
-            next: None,
-        })
+        Ok(Holders { seen: read.holders.clone(), complete: !read.holders_hidden, hidden: None, refused: vec![] })
     }
 
     fn locate(&mut self, place: &Binding, retired: &Retired) -> Result<Located> {
@@ -409,7 +409,7 @@ impl CopyBackend for State {
     }
 
     /// Frees each set-aside file by `prune::may_free`. No process holds a memory file open, so each is unused.
-    fn free_set_aside(&mut self, trees: &mut dyn Trees, place: &Binding) -> Result<FreedAside> {
+    fn free_set_aside(&mut self, trees: &mut dyn Trees, place: &Binding, _reach: &Reach) -> Result<FreedAside> {
         let area = self.area_of_mut(place)?;
         let mut freed = FreedAside::default();
         let mut backed_up = vec![];

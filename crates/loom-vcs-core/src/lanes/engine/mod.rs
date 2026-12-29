@@ -17,6 +17,7 @@ mod transact;
 
 use crate::lanes::backend::CopyBackend;
 use crate::lanes::decide::Obstruction;
+use crate::lanes::decide::locality::{Reach, Unproven};
 use crate::lanes::history::{ChangeTree, History};
 use crate::lanes::ids::{ChangeId, CopyId, TreeId};
 use crate::lanes::lane::{Lane, LaneState};
@@ -52,6 +53,9 @@ pub struct Report {
     pub behind: Option<Behind>,
     /// The backups this operation saved, each with why.
     pub backups: Vec<Backup>,
+    /// Set when a copy is made where nothing proves a retired generation's files unused, so a prune keeps every one
+    /// whole: said once at the start, while a person can still choose another volume.
+    pub unproven: Option<Unproven>,
 }
 
 /// A tree kept whole in the history, because no change could take it.
@@ -127,7 +131,11 @@ impl<'a> Lanes<'a> {
     /// Makes a copy named `name` that follows `change`. The name is claimed first, so two copies never share one.
     pub fn create(&mut self, name: &str, change: &ChangeId) -> Result<(CopyId, Report)> {
         let copy = self.reserve(name, change)?;
-        let report = self.start(copy, Op::Create)?.finish()?;
+        let mut report = self.start(copy, Op::Create)?.finish()?;
+        let place = self.lane(copy)?.place;
+        if let Reach::Unproven(unproven) = self.backend.reach(&place)? {
+            report.unproven = Some(unproven);
+        }
         Ok((copy, report))
     }
 

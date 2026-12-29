@@ -92,6 +92,9 @@ pub enum Left {
     /// On a volume without leases, the look at the processes could not see every one of this user's, so who holds it
     /// is unknown: it is kept, and the generation's report names the processes that refused.
     HoldersUnknown,
+    /// Nothing proves it unused in its volume now, which another machine may write: it is kept, and the report says
+    /// why.
+    Unproven,
 }
 
 /// What the set-aside area's record says of one entry, with the content type the backend compares.

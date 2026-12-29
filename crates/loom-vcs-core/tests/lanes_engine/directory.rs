@@ -283,11 +283,6 @@ impl Holder {
         Holder(child)
     }
 
-    #[cfg(target_os = "linux")]
-    pub fn pid(&self) -> u32 {
-        self.0.id()
-    }
-
     /// Has the process write `bytes` at the start of the file through its writable mapping, and waits until it has.
     #[cfg(target_os = "linux")]
     pub fn write(&mut self, bytes: &str) {

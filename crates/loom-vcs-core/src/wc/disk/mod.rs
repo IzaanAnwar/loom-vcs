@@ -13,7 +13,8 @@
 //! - `area`: the private area, its build log and its locks; `settled`: what the last sweep judged.
 //! - `walk`, `read`, `capture`: reading a generation into trees; `stats`: what the last read saw, so the next reads
 //!   only what changed; `watch`: which retired generations a save reads; `build`: making one.
-//! - `prune`: saving a retired generation and removing only what was saved; `holders`: the processes seen holding one.
+//! - `prune`: saving a retired generation and removing only what was saved; `holders`: the processes seen holding one;
+//!   `freeing`: freeing what a prune set aside; `locality`: what a volume's freeing may rest on.
 //! - `probe`: what the volume can do, tried once; `points`: where inside a step a crash test stops or acts.
 
 mod area;
@@ -25,6 +26,7 @@ mod freeing;
 mod holders;
 mod identity;
 pub mod ignores;
+mod locality;
 pub mod points;
 mod probe;
 mod prune;
@@ -36,6 +38,7 @@ mod walk;
 mod watch;
 
 use std::collections::{HashMap, HashSet};
+use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -50,6 +53,7 @@ pub use self::prune::PRUNE_GRANULE;
 pub use self::read::counting_reads;
 use self::sys::Dir;
 pub use self::sys::{Fence, Time};
+use crate::lanes::decide::locality::VolumeFacts;
 use crate::lanes::ids::GenId;
 use crate::lanes::lane::Binding;
 use crate::{Error, Result};
@@ -71,16 +75,22 @@ pub struct Settings {
     /// Stamps a stat record's own file with the volume's time and returns it: the time the record compares each
     /// file's stamps with.
     pub stamp: Stamp,
-    /// Whether the volume holding an area grants write leases as freeing needs them, tried once per volume: where it
-    /// does not, a set-aside file is freed only on a complete holder scan.
+    /// Whether the volume holding an area grants write leases as freeing needs them, tried once per volume in its
+    /// set-aside folder.
     pub leases: Leases,
+    /// What a copy's volume is: its file system, whether it is local and whether this machine exports it, read from
+    /// the set-aside folder's descriptor at the start of every prune.
+    pub volume: Volume,
 }
 
 /// See `Settings::stamp`.
 pub type Stamp = Arc<dyn Fn(&std::fs::File) -> std::io::Result<Time> + Send + Sync>;
 
-/// See `Settings::leases`. Given the area's path.
+/// See `Settings::leases`. Given the set-aside folder's path.
 pub type Leases = Arc<dyn Fn(&std::path::Path) -> Result<bool> + Send + Sync>;
+
+/// See `Settings::volume`. Given the set-aside folder's descriptor and path.
+pub type Volume = Arc<dyn Fn(BorrowedFd<'_>, &std::path::Path) -> Result<VolumeFacts> + Send + Sync>;
 
 impl Settings {
     /// The settings for copies in `copies` with their areas in `areas`, nothing ignored, this machine's clock and the
@@ -98,6 +108,7 @@ impl Settings {
             now: Arc::new(now),
             stamp: Arc::new(stats::volume_time),
             leases: Arc::new(freeing::grants_leases),
+            volume: Arc::new(locality::volume),
         }
     }
 }

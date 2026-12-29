@@ -169,16 +169,16 @@ impl Scratch {
     }
 }
 
-/// What each lease probe answered, by the area it was asked about, for the report of a failed check.
+/// What each lease probe answered, by the folder it was asked about, for the report of a failed check.
 static PROBED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(vec![]);
 
 fn settings(scratch: &Path) -> Settings {
     let mut settings = Settings::new(scratch.join("copies"), scratch.join("areas"));
     settings.now = Arc::new(|| FAR_FUTURE);
     let probe = settings.leases.clone();
-    settings.leases = Arc::new(move |area: &Path| {
-        let answer = probe(area);
-        PROBED.lock().unwrap().push((area.to_path_buf(), format!("{answer:?}")));
+    settings.leases = Arc::new(move |at: &Path| {
+        let answer = probe(at);
+        PROBED.lock().unwrap().push((at.to_path_buf(), format!("{answer:?}")));
         answer
     });
     settings
