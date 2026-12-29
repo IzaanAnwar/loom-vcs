@@ -84,6 +84,11 @@ impl Fs {
         node.now.values().chain(node.durable.values()).any(|o| *o == obj)
     }
 
+    /// Whether `obj` has a name in any directory now.
+    pub fn is_named(&self, obj: Obj) -> bool {
+        self.nodes.iter().any(|node| node.now.values().any(|o| *o == obj))
+    }
+
     pub fn name_of(&self, dir: Obj, obj: Obj) -> Option<Name> {
         self.nodes[usize::from(dir)].now.iter().find(|(_, o)| **o == obj).map(|(n, _)| *n)
     }

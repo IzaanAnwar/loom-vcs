@@ -245,9 +245,10 @@ impl PruneModel {
                     s.fs.unlink(FREEING, name);
                     s.seen.insert(Seen::AsideFreed);
                     // Freeing compares content, so a file swapped in with bytes some saved file held loses nothing.
+                    // A file a power cut left under its old name too loses nothing: that name keeps it for the walk.
                     let held_to_write = s.hidden && obj == A;
                     let unsaved = bytes(s, obj).is_some_and(|b| !s.stored.iter().any(|(_, saved)| *saved == b));
-                    s.lost |= held_to_write || unsaved;
+                    s.lost |= !s.fs.is_named(obj) && (held_to_write || unsaved);
                 }
                 Some(Step::FreeNext)
             }
