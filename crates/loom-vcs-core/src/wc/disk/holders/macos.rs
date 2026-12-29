@@ -1,6 +1,8 @@
 //! macOS: every process of this user, through `proc_pidinfo`: its current and root directories, each descriptor's
-//! vnode path, and each file-backed mapping. Another user's processes are passed over, and descriptors held in Mach
-//! fileports or `SCM_RIGHTS` messages cannot be listed.
+//! vnode path, and each file-backed mapping. A process runs as this user when its effective user id is this user's;
+//! another user's processes are passed over, root's included, as a setuid program such as `sudo` started by this user
+//! is: the area's mode keeps other users out, and root is beyond what a scan without leases can answer for.
+//! Descriptors held in Mach fileports or `SCM_RIGHTS` messages cannot be listed.
 
 use std::ffi::{CStr, c_void};
 use std::mem::size_of;
@@ -63,8 +65,6 @@ struct ProcRegionWithPathInfo {
 
 /// `PROC_UID_ONLY` from `<sys/proc_info.h>`: the processes whose effective user id is the one given.
 const PROC_UID_ONLY: u32 = 4;
-/// `PROC_RUID_ONLY`: the processes whose real user id is the one given.
-const PROC_RUID_ONLY: u32 = 5;
 /// `SANDBOX_FILTER_NONE` from `<sandbox.h>`.
 const SANDBOX_FILTER_NONE: libc::c_int = 0;
 
@@ -106,7 +106,8 @@ pub(super) fn scan(roots: &[PathBuf]) -> (Vec<Sighting>, Vec<Refusal>) {
             Ok(None) => continue,
             Err(Refused { why, .. }) => (vec![], Some(why)),
         };
-        if let Some(why) = why {
+        // The kernel refuses another user's process; one listed as this user's may have run a setuid program since.
+        if let Some(why) = why.filter(|_| leaves_view_incomplete(effective_uid(pid), uid)) {
             refused.push(Refusal { pid: pid as u32, command: name_of(pid), why });
         }
         sightings.extend(seen.into_iter().map(|(command, how, path, writes)| Sighting {
@@ -127,37 +128,46 @@ fn name_of(pid: libc::c_int) -> String {
     String::from_utf8_lossy(&name[..got.max(0) as usize]).into_owned()
 }
 
-/// Every process whose real or effective user id is `uid`, and each listing the kernel refused.
+/// Every process whose effective user id is `uid`, and the listing if the kernel refused it.
 fn users_pids(uid: libc::uid_t) -> (Vec<libc::c_int>, Vec<Refusal>) {
-    let mut all = vec![];
-    let mut refused = vec![];
-    for kind in [PROC_UID_ONLY, PROC_RUID_ONLY] {
-        match listed(kind, uid) {
-            Ok(pids) => all.extend(pids),
-            Err(why) => refused.push(Refusal { pid: 0, command: String::new(), why }),
-        }
+    match listed(uid) {
+        Ok(pids) => (pids, vec![]),
+        Err(why) => (vec![], vec![Refusal { pid: 0, command: String::new(), why }]),
     }
-    all.sort_unstable();
-    all.dedup();
-    (all, refused)
 }
 
-/// The processes `proc_listpids` names for one kind of filter.
-fn listed(kind: u32, uid: libc::uid_t) -> Result<Vec<libc::c_int>, String> {
-    let refused = || format!("proc_listpids {kind}: {}", std::io::Error::last_os_error());
-    let count = unsafe { libc::proc_listpids(kind, uid, std::ptr::null_mut(), 0) };
+/// The processes `proc_listpids` names as running with the effective user id `uid`.
+fn listed(uid: libc::uid_t) -> Result<Vec<libc::c_int>, String> {
+    let refused = || format!("proc_listpids: {}", std::io::Error::last_os_error());
+    let count = unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
     if count < 0 {
         return Err(refused());
     }
     let mut pids = vec![0 as libc::c_int; count as usize / size_of::<libc::c_int>() + 64];
     let bytes = (pids.len() * size_of::<libc::c_int>()) as libc::c_int;
-    let got = unsafe { libc::proc_listpids(kind, uid, pids.as_mut_ptr().cast(), bytes) };
+    let got = unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, pids.as_mut_ptr().cast(), bytes) };
     if got < 0 {
         return Err(refused());
     }
     pids.truncate(got as usize / size_of::<libc::c_int>());
     pids.retain(|pid| *pid > 0);
     Ok(pids)
+}
+
+/// A process's effective user id: `pbsi_uid` is the effective one, and xnu exempts `PROC_PIDT_SHORTBSDINFO` from the
+/// same-user check the other flavours make. `Ok(None)` when the process is gone.
+fn effective_uid(pid: libc::c_int) -> Result<Option<libc::uid_t>, Refused> {
+    Ok(info::<libc::proc_bsdshortinfo>(pid, libc::PROC_PIDT_SHORTBSDINFO, 0)?.map(|short| short.pbsi_uid))
+}
+
+/// Whether a refused process leaves the view incomplete: it does while it runs as `uid` or its user id cannot be read,
+/// and not once it is gone or runs as another user.
+fn leaves_view_incomplete(euid: Result<Option<libc::uid_t>, Refused>, uid: libc::uid_t) -> bool {
+    match euid {
+        Ok(Some(euid)) => euid == uid,
+        Ok(None) => false,
+        Err(_) => true,
+    }
 }
 
 /// What one process holds under any of `roots`; `Ok(None)` for a process gone or a zombie, which has let go of
@@ -282,17 +292,40 @@ fn text(chars: &[libc::c_char]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PROC_RUID_ONLY, PROC_UID_ONLY, listed, users_pids};
+    use super::*;
 
     #[test]
-    fn this_process_is_listed_by_its_effective_and_its_real_user_id() {
+    fn this_process_is_listed_by_its_effective_user_id() {
         let me = std::process::id() as libc::c_int;
-        let uid = unsafe { libc::getuid() };
-        for kind in [PROC_UID_ONLY, PROC_RUID_ONLY] {
-            let pids = listed(kind, uid).unwrap();
-            assert!(pids.contains(&me), "kind {kind}: {pids:?}");
-        }
-        let (pids, refused) = users_pids(uid);
+        let (pids, refused) = users_pids(unsafe { libc::getuid() });
         assert!(pids.contains(&me) && refused.is_empty(), "{pids:?} {refused:?}");
+    }
+
+    /// `launchd` runs as root: the kernel refuses to show it to this user, yet says whose it is.
+    #[test]
+    fn a_root_process_the_kernel_refuses_is_passed_over_by_its_effective_user_id() {
+        let uid = unsafe { libc::getuid() };
+        assert_ne!(uid, 0, "the test runs as an ordinary user");
+        assert!(matches!(info::<libc::proc_bsdinfo>(1, libc::PROC_PIDTBSDINFO, 0), Err(Refused { .. })));
+        assert_eq!(effective_uid(1).ok(), Some(Some(0)));
+        assert!(!leaves_view_incomplete(effective_uid(1), uid));
+        assert_eq!(effective_uid(std::process::id() as libc::c_int).ok(), Some(Some(uid)));
+    }
+
+    #[test]
+    fn a_refusal_leaves_the_view_incomplete_unless_the_process_runs_as_another_user_or_is_gone() {
+        let unreadable = || Err(Refused { why: "refused".into(), errno: Some(libc::EPERM) });
+        assert!(leaves_view_incomplete(Ok(Some(501)), 501), "this user's own process");
+        assert!(leaves_view_incomplete(unreadable(), 501), "a user id that cannot be read");
+        assert!(!leaves_view_incomplete(Ok(Some(0)), 501), "root, or a setuid program run as root");
+        assert!(!leaves_view_incomplete(Ok(None), 501), "gone");
+    }
+
+    /// The scan answers for every process of this user here, a setuid `sudo` this user started included.
+    #[test]
+    fn a_scan_where_no_process_of_this_user_hides_is_complete() {
+        let (_, refused) = scan(&[std::env::temp_dir()]);
+        let refused: Vec<_> = refused.into_iter().filter(|r| r.pid != std::process::id()).collect();
+        assert!(refused.is_empty(), "{refused:?}");
     }
 }
