@@ -620,6 +620,29 @@ fn a_cache_only_directory_is_set_aside_whole_and_its_tree_removed_by_the_next_ru
     assert_eq!(set_aside(&place), vec![], "the next run removes its tree");
 }
 
+/// A set-aside area lost between runs takes what it held with it: the next run says how many recorded entries went,
+/// once.
+#[cfg(unix)]
+#[test]
+fn a_lost_set_aside_area_is_reported_with_the_entries_its_record_named() {
+    use loom_vcs_core::wc::disk::DiskBackend;
+    let mut store = Store::<crate::on_disk::Directory>::with(&[("a.txt", "1"), ("b.txt", "1")]);
+    let copy = store.create("main");
+    store.move_change(&[("a.txt", "2"), ("b.txt", "2")]);
+    store.lanes().update(copy).unwrap();
+    let place = store.lane(copy).place;
+    assert_eq!(one(&mut store, copy).disposition, Disposition::Freed);
+    let set = set_aside(&place).len() as u64;
+    assert!(set > 0, "the run set files aside");
+
+    std::fs::remove_dir_all(DiskBackend::freeing_path(&place).unwrap()).unwrap();
+    let settings = store.backend.settings_mut().clone();
+    store.backend = DiskBackend::new(settings);
+    let report = run(&mut store, copy, false);
+    assert_eq!(report.set_aside.lost, set, "{report:?}");
+    assert_eq!(run(&mut store, copy, false).set_aside.lost, 0, "reported once");
+}
+
 #[cfg(unix)]
 fn walkdir_count(dir: &std::path::Path) -> usize {
     std::fs::read_dir(dir)

@@ -54,6 +54,8 @@ pub struct SetAsideReport {
     pub waiting: u64,
     /// The backup of bytes that moved since they were set aside, or that no record names.
     pub backups: Vec<Backup>,
+    /// Entries the record named that went with a lost set-aside area.
+    pub lost: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -520,7 +522,7 @@ impl<'a> Pruning<'a> {
 /// backed up is committed under the copy lock before the backend records it saved, so no entry is freed on a backup
 /// that a crash lost.
 fn free_set_aside(history: &mut dyn History, backend: &mut dyn CopyBackend, place: &Binding) -> Result<SetAsideReport> {
-    let FreedAside { freed, left, backup, saved, broken, waiting } =
+    let FreedAside { freed, left, backup, saved, broken, waiting, lost } =
         backend.free_set_aside(history.trees_mut(), place)?;
     let mut backups = vec![];
     if let Some(tree) = backup {
@@ -535,7 +537,7 @@ fn free_set_aside(history: &mut dyn History, backend: &mut dyn CopyBackend, plac
         backend.saved_aside(place, &saved)?;
         backups.push(backup);
     }
-    Ok(SetAsideReport { freed, left, broken, waiting, backups })
+    Ok(SetAsideReport { freed, left, broken, waiting, backups, lost })
 }
 
 /// What a commit did.

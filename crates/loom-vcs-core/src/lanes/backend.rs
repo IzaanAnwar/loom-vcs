@@ -323,6 +323,9 @@ pub struct FreedAside {
     pub broken: Vec<String>,
     /// The size of what is still set aside, for a later run to free, counted as the files' lengths.
     pub waiting: u64,
+    /// Entries the record named that went with a lost set-aside area: their bytes were saved before they were set
+    /// aside, but whatever reached them after is gone, and the report says so.
+    pub lost: u64,
 }
 
 /// A set-aside entry whose bytes a backup holds.
