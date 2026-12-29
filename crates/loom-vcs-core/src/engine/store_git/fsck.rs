@@ -120,6 +120,11 @@ pub(crate) fn fsck(store: &GitStore, depth: FsckDepth) -> Result<FsckReport> {
                 Err(e) => report.problems.push(format!("the trees cannot be checked: {e}")),
             }
         }
+        if !store.provenance.vouched() {
+            report
+                .problems
+                .push("provenance.log was lost: who wrote each commit before it was made again is unknown".to_string());
+        }
         if let Ok(buf) = std::fs::read(store.provenance.path()) {
             let scanned = provenance::scan(&buf);
             for range in scanned.torn {

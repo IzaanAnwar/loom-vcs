@@ -9,6 +9,11 @@
 //! A crash mid-append leaves a torn tail. Readers skip bytes that do not form a valid record and resynchronise at the
 //! next one, so later appends after a torn tail stay readable. Recovery copies a torn tail into `torn/` for
 //! inspection; the log itself is never truncated.
+//!
+//! Only trust is written down. The store's creation writes the log's first record, one with no commit id, saying the
+//! log was made with the store. Only a log that starts with it may answer "this store did not write that commit". An
+//! append makes a log that is gone again, so commits go on, but never writes that record: a log made again after a
+//! loss answers every commit it does not name with "who wrote it is unknown".
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -23,6 +28,16 @@ const HEADER: usize = 12;
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 
 pub(crate) type Attributes = BTreeMap<String, String>;
+
+/// The first record's attributes: the log was made with the store, so it names every commit the store wrote.
+fn made_with_the_store() -> Attributes {
+    [("made".to_string(), "with the store".to_string())].into()
+}
+
+/// Whether `buf`, a whole log, starts with the record its store's creation wrote.
+fn vouched(buf: &[u8]) -> bool {
+    record_at(buf, 0).is_some_and(|((id, attrs), _)| id.is_empty() && attrs == made_with_the_store())
+}
 
 fn encode(id: &[u8], attrs: &Attributes) -> Vec<u8> {
     let mut payload = vec![u8::try_from(id.len()).unwrap_or(u8::MAX)];
@@ -128,23 +143,40 @@ pub(crate) fn scan(buf: &[u8]) -> Scan {
 #[derive(Debug)]
 pub(crate) struct ProvenanceLog {
     path: PathBuf,
-    /// Records read so far, by commit id (the first record for an id wins: it is the commit's writer), and how far
-    /// into the file they were read.
-    index: Mutex<(u64, HashMap<Vec<u8>, Attributes>)>,
+    index: Mutex<Index>,
+}
+
+/// What lookups have read of the log so far.
+#[derive(Debug, Default)]
+struct Index {
+    /// How far into the file records were read.
+    read_to: u64,
+    /// Records by commit id; the first record for an id wins, as it is the commit's writer.
+    records: HashMap<Vec<u8>, Attributes>,
+    /// The log starts with the record its store's creation wrote.
+    vouched: bool,
 }
 
 impl ProvenanceLog {
     pub(crate) const FILE: &'static str = "provenance.log";
 
     pub(crate) fn new(root: &Path) -> Self {
-        Self { path: root.join(Self::FILE), index: Mutex::new((0, HashMap::new())) }
+        Self { path: root.join(Self::FILE), index: Mutex::default() }
+    }
+
+    /// Makes the log of a store being made, holding only the record that vouches for it. Its name is made durable with
+    /// the store's.
+    pub(crate) fn make(root: &Path) -> Result<()> {
+        let path = root.join(Self::FILE);
+        std::fs::write(&path, encode(b"", &made_with_the_store())).map_err(Error::io(path.display()))
     }
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Appends one record in a single write, so concurrent appenders never interleave inside a record.
+    /// Appends one record in a single write, so concurrent appenders never interleave inside a record. A log that is
+    /// gone is made again, without the record that would vouch for what came before it.
     pub(crate) fn append(&self, id: &[u8], attrs: &Attributes) -> Result<()> {
         let record = encode(id, attrs);
         let mut f = std::fs::OpenOptions::new()
@@ -156,12 +188,12 @@ impl ProvenanceLog {
     }
 
     /// The attributes recorded for a commit, reading only what was appended since the last lookup; `None` for a
-    /// commit this store did not write. The store makes the log when it is made, so a log that is gone was lost, and
-    /// who wrote each commit is unknown: an error, never "not this store's".
+    /// commit this store did not write. Only a log that starts with its store's first record may say so: a log that is
+    /// gone, or was made again since, leaves who wrote the commit unknown, an error and never "not this store's".
     pub(crate) fn get(&self, id: &[u8]) -> Result<Option<Attributes>> {
         let mut guard = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        let (read_to, index) = &mut *guard;
-        if let Some(found) = index.get(id) {
+        let index = &mut *guard;
+        if let Some(found) = index.records.get(id) {
             return Ok(Some(found.clone()));
         }
         let mut f = match std::fs::File::open(&self.path) {
@@ -174,20 +206,35 @@ impl ProvenanceLog {
             }
             Err(e) => return Err(Error::io(self.path.display())(e)),
         };
-        f.seek(SeekFrom::Start(*read_to)).map_err(Error::io(self.path.display()))?;
+        f.seek(SeekFrom::Start(index.read_to)).map_err(Error::io(self.path.display()))?;
         let mut buf = vec![];
         f.read_to_end(&mut buf).map_err(Error::io(self.path.display()))?;
+        if index.read_to == 0 {
+            index.vouched = vouched(&buf);
+        }
         let found = scan(&buf);
         // Stop before a trailing invalid range: it may be an append still in flight, read again next time.
         let complete = match found.torn.last() {
             Some(r) if r.end == buf.len() => r.start,
             _ => buf.len(),
         };
-        for (rid, attrs) in found.records {
-            index.entry(rid).or_insert(attrs);
+        for (rid, attrs) in found.records.into_iter().filter(|(rid, _)| !rid.is_empty()) {
+            index.records.entry(rid).or_insert(attrs);
         }
-        *read_to += complete as u64;
-        Ok(index.get(id).cloned())
+        index.read_to += complete as u64;
+        match index.records.get(id) {
+            Some(found) => Ok(Some(found.clone())),
+            None if index.vouched => Ok(None),
+            None => Err(Error::NotFound(format!(
+                "who wrote a commit: the provenance log {} was made again after a loss, so it names only later commits",
+                self.path.display()
+            ))),
+        }
+    }
+
+    /// Whether the log starts with the record its store's creation wrote; `false` when it is gone or unreadable.
+    pub(crate) fn vouched(&self) -> bool {
+        std::fs::read(&self.path).is_ok_and(|buf| vouched(&buf))
     }
 
     /// Copies a torn tail (an append cut short by a crash) into `torn_dir`, leaving the log as it is. Returns the
@@ -221,6 +268,7 @@ mod tests {
     #[test]
     fn records_read_back_and_the_first_writer_of_a_commit_wins() {
         let dir = tempfile::tempdir().unwrap();
+        ProvenanceLog::make(dir.path()).unwrap();
         let log = ProvenanceLog::new(dir.path());
         log.append(b"c1", &attrs("a")).unwrap();
         log.append(b"c2", &attrs("b")).unwrap();
@@ -234,9 +282,29 @@ mod tests {
         assert_eq!(log.get(b"c3").unwrap(), Some(attrs("c")));
     }
 
+    /// Only the log its store's creation made says a commit is not this store's. One an append made again after a loss
+    /// answers every commit it does not name with an error, also after a torn tail and with records of its own.
+    #[test]
+    fn only_the_log_made_with_the_store_says_a_commit_is_not_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        ProvenanceLog::make(dir.path()).unwrap();
+        let made = ProvenanceLog::new(dir.path());
+        assert_eq!(made.get(b"c1").unwrap(), None);
+        assert!(made.vouched());
+        std::fs::remove_file(made.path()).unwrap();
+        let again = ProvenanceLog::new(dir.path());
+        assert!(again.get(b"c1").is_err(), "a log that is gone");
+        again.append(b"c2", &attrs("b")).unwrap();
+        assert_eq!(again.get(b"c2").unwrap(), Some(attrs("b")));
+        assert!(again.get(b"c1").is_err(), "a log made again names only later commits");
+        assert!(ProvenanceLog::new(dir.path()).get(b"c1").is_err(), "read afresh");
+        assert!(!again.vouched());
+    }
+
     #[test]
     fn a_torn_append_is_set_aside_and_records_after_it_stay_readable() {
         let dir = tempfile::tempdir().unwrap();
+        ProvenanceLog::make(dir.path()).unwrap();
         let log = ProvenanceLog::new(dir.path());
         log.append(b"c1", &attrs("a")).unwrap();
         let whole = encode(b"c2", &attrs("b"));
@@ -254,7 +322,7 @@ mod tests {
         assert_eq!(fresh.get(b"c2").unwrap(), None);
         assert_eq!(fresh.get(b"c3").unwrap(), Some(attrs("c")));
         let scanned = scan(&std::fs::read(log.path()).unwrap());
-        assert_eq!(scanned.records.len(), 2);
+        assert_eq!(scanned.records.len(), 3, "the record made with the store, c1 and c3");
         assert_eq!(scanned.torn.len(), 1);
     }
 

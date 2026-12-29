@@ -90,6 +90,19 @@ fn fsck_reports_a_commit_that_git_gc_could_remove() {
     assert!(report.problems.iter().any(|p| p.contains(&c.commit_id) && p.contains("git gc")), "{report:?}");
 }
 
+/// A provenance log made again after a loss is a problem fsck names: who wrote each earlier commit is unknown.
+#[test]
+fn fsck_reports_a_provenance_log_made_again_after_a_loss() {
+    let env = Env::new(BackendKind::Git);
+    let root = env.store.root_commit_id();
+    env.store.write_change(&Rev::Commit(&root), &[("f", Some(b"x"))], "c", &prov("a")).unwrap();
+    assert!(env.store.fsck(FsckDepth::Full).unwrap().problems.is_empty());
+    std::fs::remove_file(env.store.root().join("provenance.log")).unwrap();
+    env.store.write_change(&Rev::Commit(&root), &[("g", Some(b"y"))], "d", &prov("a")).unwrap();
+    let report = env.store.fsck(FsckDepth::Full).unwrap();
+    assert!(report.problems.iter().any(|p| p.contains("provenance.log was lost")), "{report:?}");
+}
+
 #[test]
 fn keep_refs_stay_bounded_and_every_commit_stays_reachable() {
     let env = env_with(KeepPolicy { max_keep_refs: 4, check_every: 1 });

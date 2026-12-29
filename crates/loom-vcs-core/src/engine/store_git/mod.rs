@@ -261,8 +261,7 @@ impl GitStore {
             ))
         })?;
         // Made here, so its name is as durable as the store. What is added to it later is flushed by the file alone.
-        let provenance = root.join(ProvenanceLog::FILE);
-        std::fs::write(&provenance, "").map_err(Error::io(provenance.display()))?;
+        ProvenanceLog::make(root)?;
         DiskNodes::init(root)?;
         // `store.toml` certifies the layout, so everything it certifies is durable first.
         durable::sync_tree(root)?;
