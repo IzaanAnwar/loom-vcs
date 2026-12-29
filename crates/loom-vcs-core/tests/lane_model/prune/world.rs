@@ -72,6 +72,16 @@ pub fn act(s: &mut State, event: Action, model: &PruneModel) -> bool {
             s.hidden_writes.insert(value);
             true
         }
+        Action::OtherKernelWrite => {
+            let value = WRITTEN + s.writes;
+            let Kind::File { bytes, .. } = s.fs.kind_mut(A) else { return false };
+            *bytes = (value, value);
+            s.writes += 1;
+            s.remote = true;
+            s.versions.insert((A, (value, value)));
+            s.hidden_writes.insert(value);
+            true
+        }
         Action::LoseRecord => {
             s.records.clear();
             s.record_lost = true;
@@ -93,7 +103,8 @@ pub fn act(s: &mut State, event: Action, model: &PruneModel) -> bool {
         | Action::Cut { .. }
         | Action::Tick
         | Action::AcquireHidden
-        | Action::Release => unreachable!("not an event"),
+        | Action::Release
+        | Action::Share => unreachable!("not an event"),
     }
 }
 

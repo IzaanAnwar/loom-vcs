@@ -476,6 +476,7 @@ fn model_ended(outcome: Outcome, left: &BTreeSet<(Option<Name>, LeftKind)>) -> E
             Kept::MovedOut => "moved out",
             Kept::IdentityMismatch => "identity mismatch",
             Kept::CapturedMeanwhile => "captured meanwhile",
+            Kept::Unproven => "unproven",
         }),
         Outcome::Missing => Ended::Missing,
     }
@@ -499,6 +500,7 @@ fn engine_ended(disposition: &Disposition) -> Ended {
             EngineKept::PruneAreaUnsafe => "prune area unsafe",
             EngineKept::ChangeDivergent => "change divergent",
             EngineKept::Pending => "pending",
+            EngineKept::Unproven(_) => "unproven",
         }),
         Disposition::Missing { .. } => Ended::Missing,
     }

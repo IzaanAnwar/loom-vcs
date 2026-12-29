@@ -308,6 +308,7 @@ fn each_prune_guard_removed_gives_a_counterexample() {
         (PruneWeakening::FreeWithNoRecord, Writes, "nothing lost"),
         (PruneWeakening::SetAsideBeforeRecordFlushed, Names, "set aside with a record"),
         (PruneWeakening::RecordBeforeFreeingSync, Cut, "set aside with a record"),
+        (PruneWeakening::FreeOnSharedVolume, Writes, "nothing lost"),
     ];
     for (weakening, scenario, property) in cases {
         let checker = prune_until(scenario, weakening, property);
