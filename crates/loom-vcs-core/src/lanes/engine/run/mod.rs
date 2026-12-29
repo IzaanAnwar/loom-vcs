@@ -6,12 +6,15 @@ mod publishing;
 
 pub(super) use self::publishing::{abandoned, retire};
 
+use std::time::Instant;
+
 use super::area;
 use super::transact::{self, Change};
-use super::{Backup, Behind, Chain, Op, Report, Why, lane_at, wanted_tree};
+use super::{Backup, Behind, Chain, Op, Report, Saved, Why, lane_at, wanted_tree};
 use crate::lanes::backend::{CopyBackend, CopyLock};
 use crate::lanes::decide::recovery::{self, Recovery};
 use crate::lanes::decide::{Found, Obstruction, publish};
+use crate::lanes::dirty::Dirty;
 use crate::lanes::history::{ChangeTree, History, PublisherLock};
 use crate::lanes::ids::{CopyId, GenId, TreeId};
 use crate::lanes::lane::{Gen, Lane, LaneState, PendingKind};
@@ -47,8 +50,12 @@ pub struct Paused {
     copy: CopyId,
     op: Op,
     at: Step,
-    /// The kind of the publish in progress: the op's, or a pending one's under recovery.
-    kind: PendingKind,
+    /// The kind of the publish in progress: the op's, or a pending one's under recovery. `None` while saving, which
+    /// publishes no generation.
+    kind: Option<PendingKind>,
+    /// What the save step reads of the live generation: for a save, what its journal and its caller say was
+    /// written; for every other operation the whole generation.
+    reads: Dirty,
     target: Option<TreeId>,
     building: Option<Gen>,
     /// The fresh slot an archive moves the copy into.
@@ -63,6 +70,8 @@ pub struct Paused {
     rebuilds: u32,
     /// Held after a few rebuilds, until the publish is recorded.
     publisher: Option<Box<dyn PublisherLock>>,
+    /// Why a save ended without saving, because of a publish an earlier run left pending.
+    deferred: Option<String>,
     _lock: Box<dyn CopyLock>,
 }
 
@@ -83,14 +92,16 @@ impl<'a> Run<'a> {
         backend: &'a mut dyn CopyBackend,
         copy: CopyId,
         op: Op,
+        until: Option<Instant>,
     ) -> Result<Self> {
         let place = lane_at(history, copy)?.place;
-        let _lock = backend.lock_copy(&place)?;
+        let _lock = backend.lock_copy(&place, until)?;
         let state = Paused {
             copy,
             op,
             at: Step::Cleanup,
             kind: kind_of(op),
+            reads: Dirty::Unknown,
             target: None,
             building: None,
             archive_slot: None,
@@ -100,9 +111,15 @@ impl<'a> Run<'a> {
             report: Report::default(),
             rebuilds: 0,
             publisher: None,
+            deferred: None,
             _lock,
         };
         Ok(Self { history, backend, state })
+    }
+
+    /// Has the save step read only what `dirty` says was written.
+    pub(super) fn read_only(&mut self, dirty: Dirty) {
+        self.state.reads = dirty;
     }
 
     pub(super) fn resume(history: &'a mut dyn History, backend: &'a mut dyn CopyBackend, state: Paused) -> Self {
@@ -119,8 +136,19 @@ impl<'a> Run<'a> {
         self.state.at
     }
 
-    /// Runs one step. Returns the report once the operation is over.
+    /// Runs one step. Returns the report once the operation is over. A step that met a record node a sweep removed
+    /// runs again on the new head: every step can run again, as it does after a crash.
     pub fn step(&mut self) -> Result<Option<Report>> {
+        loop {
+            let since = self.history.head()?.op;
+            match self.attempt() {
+                Err(Error::Stale(_)) if transact::moved_on(self.history, &since)? => {}
+                done => return done,
+            }
+        }
+    }
+
+    fn attempt(&mut self) -> Result<Option<Report>> {
         let next = match self.state.at {
             Step::Cleanup => self.cleanup()?,
             Step::Recover | Step::Check => self.observe()?,
@@ -143,6 +171,20 @@ impl<'a> Run<'a> {
             }
             None => self.report().map(Some),
         }
+    }
+
+    /// Runs every remaining step of a save: done, or deferred by a publish an earlier run left pending, with what
+    /// recording that publish found.
+    pub(super) fn finish_save(mut self) -> Result<Saved> {
+        let report = loop {
+            if let Some(report) = self.step()? {
+                break report;
+            }
+        };
+        Ok(match self.state.deferred.take() {
+            Some(why) => Saved::Deferred { why, recovered: report.recovered },
+            None => Saved::Done(report),
+        })
     }
 
     /// Runs every remaining step.
@@ -176,6 +218,7 @@ impl<'a> Run<'a> {
                 ChangeTree::One(tree) if tree == live.seen => Behind::Current,
                 ChangeTree::One(tree) => Behind::Behind { tree },
                 ChangeTree::Gone => Behind::ChangeGone,
+                ChangeTree::Immutable(_) => Behind::ChangeImmutable,
                 ChangeTree::Divergent => Behind::ChangeDivergent,
             }),
             _ => None,
@@ -193,16 +236,28 @@ impl<'a> Run<'a> {
         Ok(value)
     }
 
+    /// Ends a save without saving, keeping its report: what its sweep and any recording found is still reported.
+    fn defer(&mut self, why: &str) -> Option<Step> {
+        self.state.deferred = Some(why.to_string());
+        None
+    }
+
     fn stop(&mut self, obstruction: Obstruction) -> Option<Step> {
         self.state.report.obstruction = Some(obstruction);
         None
     }
 
     /// The end of a publish. After a recovered one, the op itself starts over from the cleanup, with nothing of the
-    /// recovered publish's build, slot or chained update.
-    fn done(&mut self) -> Option<Step> {
+    /// recovered publish's build, slot or chained update; a save defers instead, so a hook never waits on more than
+    /// recording what an earlier run left.
+    fn done(&mut self) -> Result<Option<Step>> {
         if !self.state.recovering || self.state.report.obstruction.is_some() {
-            return None;
+            return Ok(None);
+        }
+        if self.state.op == Op::Save {
+            return Ok(self.defer(
+                "a publish an earlier run left pending was recorded; what was written waits for the next save",
+            ));
         }
         self.state.recovering = false;
         self.state.kind = kind_of(self.state.op);
@@ -210,7 +265,7 @@ impl<'a> Run<'a> {
         self.state.building = None;
         self.state.archive_slot = None;
         self.state.report.chain = Chain::None;
-        Some(Step::Cleanup)
+        Ok(Some(Step::Cleanup))
     }
 
     /// What a publish found as it finished. For a recovered publish it is a finding, and the operation still runs;
@@ -244,14 +299,26 @@ impl<'a> Run<'a> {
         Ok(Some(if self.state.recovering { Step::Recover } else { Step::Ready }))
     }
 
-    /// Matches what is at the name and the pending publish's slot, and goes where the recovery table says.
+    /// Matches what is at the name and the pending publish's slot, and goes where the recovery table says. A save
+    /// only records: a recovery that must act on the copy is left for the next update, and the save defers.
     fn observe(&mut self) -> Result<Option<Step>> {
         let lane = self.lane()?;
         let pending = lane.pending.ok_or_else(|| Error::Refused("no publish is pending".into()))?;
         let evidence = self.backend.observe(&lane.place, &pending)?;
-        self.state.kind = pending.kind;
+        self.state.kind = Some(pending.kind);
         self.state.building = pending.next.clone();
         Ok(match recovery::decide(pending.kind, evidence) {
+            Recovery::PublishAgain
+            | Recovery::RenameAgain
+            | Recovery::SwapBackThenRetireNext(_)
+            | Recovery::RenameForeignBack
+                if self.state.op == Op::Save =>
+            {
+                return Ok(self.defer(
+                    "a publish an earlier run left pending needs an update to finish it: run update on this copy. \
+                     Until then each save defers, and what was written waits in the journal",
+                ));
+            }
             Recovery::Finish(obstruction) => {
                 self.state.finish_with = obstruction;
                 Some(Step::Finish)
@@ -279,16 +346,20 @@ impl<'a> Run<'a> {
     }
 
     fn ready(&mut self) -> Result<Option<Step>> {
+        // A save reads the live generation by identity, wherever it is: what is at the name does not matter.
+        if self.state.kind.is_none() {
+            return Ok(Some(Step::Save));
+        }
         let lane = self.lane()?;
         if self.state.op == Op::Create {
             return match lane.state {
                 LaneState::Reserved => self.ready_to_create(&lane),
-                LaneState::Active => Ok(self.done()),
+                LaneState::Active => self.done(),
                 LaneState::Archived => Ok(self.stop(Obstruction::NotActive)),
             };
         }
         match (self.state.op, lane.state) {
-            (Op::Archive, LaneState::Archived) => return Ok(self.done()),
+            (Op::Archive, LaneState::Archived) => return self.done(),
             (Op::Archive, LaneState::Reserved) => return self.close_reserved(),
             _ => {}
         }
@@ -300,11 +371,14 @@ impl<'a> Run<'a> {
     }
 
     /// A create builds only while nothing is at the copy's name. Its rename never replaces, so a build made while the
-    /// name is taken would only retire again, a whole generation on every retry.
+    /// name is taken would only retire again, a whole generation on every retry. The copy's save journal is made
+    /// here, under the copy lock and before the act puts the copy at its name: once a hook can write, a journal that
+    /// is gone was lost, and reads as `Unknown`.
     fn ready_to_create(&mut self, lane: &Lane) -> Result<Option<Step>> {
         if self.backend.observe_name(&lane.place, None)? != Found::Absent {
             return Ok(self.stop(Obstruction::ForeignAtName));
         }
+        self.backend.make_journal(&lane.place)?;
         Ok(match wanted_tree(self.history.change_tree(&self.history.head()?, &lane.change)?) {
             Ok(tree) => {
                 self.state.target = Some(tree);
@@ -325,14 +399,15 @@ impl<'a> Run<'a> {
             lane.state = LaneState::Archived;
             c.put(&lane)
         })?;
-        Ok(self.done())
+        self.done()
     }
 }
 
-fn kind_of(op: Op) -> PendingKind {
+fn kind_of(op: Op) -> Option<PendingKind> {
     match op {
-        Op::Create => PendingKind::Create,
-        Op::Update => PendingKind::Update,
-        Op::Archive => PendingKind::Archive,
+        Op::Create => Some(PendingKind::Create),
+        Op::Update => Some(PendingKind::Update),
+        Op::Archive => Some(PendingKind::Archive),
+        Op::Save => None,
     }
 }

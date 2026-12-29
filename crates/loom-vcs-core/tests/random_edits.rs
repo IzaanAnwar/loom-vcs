@@ -22,7 +22,7 @@ use std::process::{Child, ChildStderr, Command, Stdio};
 
 use common::{Env, prov};
 use files::{put, read_entry, remove};
-use loom_vcs_core::engine::{BackendKind, Rev};
+use loom_vcs_core::engine::{BackendKind, Rev, UndoTarget};
 use loom_vcs_core::fault::{KILLED_AT, PAUSED_AT};
 use model::*;
 
@@ -45,9 +45,9 @@ const POINTS: &[&str] = &[
     "wc.snapshot.after",
     "tx.write.before",
     "tx.publish.before",
-    "op_heads.add.before",
-    "op_heads.remove_old.before",
-    "op_heads.remove_old.after",
+    "head.rename.before",
+    "head.renamed",
+    "head.barrier.before",
     "tx.publish.after",
     "wc.finish.before",
     "wc.check_out.before",
@@ -717,7 +717,7 @@ impl World {
         let operation = self.random.pick(&recent).clone();
         let undoable = ["snapshot", "rebase", "new change"].iter().any(|what| operation.description.starts_with(what));
         if undoable {
-            let done = store.undo(&operation.id, &prov("undo"));
+            let done = store.undo(UndoTarget::Op(&operation.id), &common::NoLandings, &prov("undo"));
             self.steps.push(format!("undo {:?}: {:?}", operation.description, done.is_ok()));
         }
     }

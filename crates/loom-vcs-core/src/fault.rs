@@ -121,34 +121,39 @@ pub fn content_key(path: &std::path::Path) -> std::io::Result<String> {
     Ok(format!("{}.{}.{}", file_key(path)?, meta.len(), modified.map_or(0, |d| d.as_nanos())))
 }
 
-/// Appends one flush to the journal, when a crash test asked for one: a file with the content it has now, a directory
-/// with the entries it has now.
+/// Appends one flush to the journal, when a crash test asked for one.
 #[inline]
 pub fn journal_flush(kind: Flushed, path: &std::path::Path) {
     #[cfg(feature = "test-fault")]
     if let Some(log) = std::env::var_os("LOOM_VCS_FLUSH_LOG") {
         use std::io::Write as _;
-        let mut line = match kind {
-            Flushed::File => format!("file\t{}", path.display()),
-            Flushed::Dir => format!("dir\t{}", path.display()),
-            Flushed::Order => format!("order\t{}", path.display()),
-            Flushed::Barrier => format!("barrier\t{}", path.display()),
-        };
-        if let Ok(key) = if kind == Flushed::File { content_key(path) } else { file_key(path) } {
-            line.push_str(&format!("\t{key}"));
-        }
-        for entry in std::fs::read_dir(path).into_iter().flatten().flatten().filter(|_| kind == Flushed::Dir) {
-            if let Ok(key) = file_key(&entry.path()) {
-                line.push_str(&format!("\t{}={key}", entry.file_name().to_string_lossy()));
-            }
-        }
-        line.push('\n');
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
-            let _ = f.write_all(line.as_bytes());
+            let _ = f.write_all(journal_line(kind, path).as_bytes());
         }
     }
     #[cfg(not(feature = "test-fault"))]
     let _ = (kind, path);
+}
+
+/// One flush as the journal records it: a file with the content it has now, a directory with the entries it has now.
+#[cfg(feature = "test-fault")]
+pub fn journal_line(kind: Flushed, path: &std::path::Path) -> String {
+    let mut line = match kind {
+        Flushed::File => format!("file\t{}", path.display()),
+        Flushed::Dir => format!("dir\t{}", path.display()),
+        Flushed::Order => format!("order\t{}", path.display()),
+        Flushed::Barrier => format!("barrier\t{}", path.display()),
+    };
+    if let Ok(key) = if kind == Flushed::File { content_key(path) } else { file_key(path) } {
+        line.push_str(&format!("\t{key}"));
+    }
+    for entry in std::fs::read_dir(path).into_iter().flatten().flatten().filter(|_| kind == Flushed::Dir) {
+        if let Ok(key) = file_key(&entry.path()) {
+            line.push_str(&format!("\t{}={key}", entry.file_name().to_string_lossy()));
+        }
+    }
+    line.push('\n');
+    line
 }
 
 /// Runs `git`, which flushes what it writes before it names it (`git_cmd`), and journals the refs and objects it made.

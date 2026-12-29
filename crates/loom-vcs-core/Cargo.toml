@@ -25,7 +25,7 @@ unicode-normalization = "0.1.26"
 libc = "0.2.177"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Registry"] }
 
 [dev-dependencies]
 loom-vcs-fixtures = { path = "../loom-vcs-fixtures" }
@@ -37,6 +37,12 @@ tempfile = "3"
 name = "loom-vcs-crash-child"
 path = "src/bin/crash_child.rs"
 required-features = ["test-fault"]
+
+# The model checks are pure logic, the same on every system: CI runs them once, by name, on Linux and optimised.
+[[test]]
+name = "model_check"
+path = "tests/model_check.rs"
+test = false
 
 [lints]
 workspace = true

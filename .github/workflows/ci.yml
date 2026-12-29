@@ -39,5 +39,9 @@ jobs:
       # rust-toolchain.toml pins the version; rustup installs it on first use.
       - run: rustup show active-toolchain
       - run: cargo fmt --all --check
-      - run: cargo clippy --locked --workspace --all-targets --features loom-vcs-core/test-fault -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets --test model_check --features loom-vcs-core/test-fault -- -D warnings
       - run: cargo test --locked --workspace --features loom-vcs-core/test-fault --no-fail-fast
+      # The model checks give the same answer on every system, so they run once, optimised, printing each model's
+      # size and run time, which its bounds are set by.
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked --release -p loom-vcs-core --test model_check -- --nocapture

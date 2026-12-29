@@ -2,44 +2,39 @@
 //! observation after the act decided.
 
 use super::{Run, Step, kind_of};
-use crate::lanes::backend::Capture;
+use crate::lanes::backend::{Capture, Epoch};
 use crate::lanes::decide::Obstruction;
 use crate::lanes::decide::prune::State as PruneState;
 use crate::lanes::decide::publish::{BUILD_ATTEMPTS, LOST_BEFORE_LOCK};
-use crate::lanes::engine::Chain;
-use crate::lanes::engine::{retired, transact, wanted_tree};
+use crate::lanes::engine::{Chain, Op, retired, transact, wanted_tree};
 use crate::lanes::history::ChangeTree;
-use crate::lanes::ids::GenId;
+use crate::lanes::ids::{GenId, TreeId};
 use crate::lanes::lane::{Gen, Lane, LaneState, Pending, PendingKind, Retired};
 use crate::{Error, Result};
 
 impl Run<'_> {
-    /// Carries the copy's edits, and what was written into its retired generations, into its change, then decides
-    /// whether there is anything to publish. Nothing to publish ends this publish, not the operation: after a
-    /// recovered one, the operation itself still runs.
+    /// Carries the copy's edits, and what was written into its retired generations, into its change; then, unless
+    /// this run only saves, decides whether there is anything to publish. Nothing to publish ends this publish, not
+    /// the operation: after a recovered one, the operation itself still runs.
     pub(super) fn save(&mut self) -> Result<Option<Step>> {
         let lane = self.lane()?;
-        let live = lane.live.clone().ok_or_else(|| Error::Refused("the copy has no live generation".into()))?;
+        let saving = self.state.kind.is_none();
         let written = self.backend.written(&lane.place)?;
-        let captured = self.backend.capture(self.history.trees_mut(), &live, &live.seen, Capture::Whole)?;
-        let copy = self.state.copy;
-        let (carried, _, backups) = transact::save_keeping(self.history, Some(&lane.change), |c| {
-            let carried = c.keep(&live.seen, &captured)?.advances_base();
-            if carried && captured != live.seen {
-                let mut lane = c.lane(copy)?;
-                lane.live = Some(Gen { seen: captured.clone(), ..live.clone() });
-                c.put(&lane)?;
+        let (captured, advanced) = match &lane.live {
+            Some(live) => {
+                let (captured, advanced) = self.carry_live(&lane, live, &written)?;
+                (Some(captured), advanced)
             }
-            Ok(carried)
-        })?;
+            None if saving => (None, true),
+            None => return Err(Error::Refused("the copy has no live generation".into())),
+        };
+        let (_, backups) = retired::capture_written(self.history, self.backend, self.state.copy, &written)?;
         self.state.report.backups.extend(backups);
-        // The live generation's writes are in the change now, so the backend need not list them again.
-        if carried && let Some((_, epoch)) = written.iter().find(|(id, _)| *id == live.id) {
-            self.backend.captured(&live, *epoch)?;
+        self.state.report.in_history = advanced;
+        if saving {
+            return Ok(None);
         }
-        let (_, backups) = retired::capture_written(self.history, self.backend, copy, &written)?;
-        self.state.report.backups.extend(backups);
-        if self.state.kind == PendingKind::Archive {
+        if self.state.kind == Some(PendingKind::Archive) {
             let (number, _) = transact::save(self.history, |c| Ok(c.lanes.allocate()))?;
             self.state.archive_slot = Some(GenId(number));
             return Ok(Some(Step::WritePending));
@@ -49,11 +44,44 @@ impl Run<'_> {
             Ok(tree) => tree,
             Err(obstruction) => return Ok(self.stop(obstruction)),
         };
-        if target == captured {
-            return Ok(self.done());
+        if Some(&target) == captured.as_ref() {
+            return self.done();
         }
         self.state.target = Some(target);
         Ok(Some(Step::Build))
+    }
+
+    /// Captures what the save reads of the live generation and carries it into the change, or into a backup when
+    /// the change cannot take it. Returns the capture, and whether it became the base of the next one: not while
+    /// the change is divergent. A whole capture that did is acknowledged up to the epoch `written` listed, so the
+    /// backend need not list those writes again; a capture of some paths acknowledges nothing.
+    fn carry_live(&mut self, lane: &Lane, live: &Gen, written: &[(GenId, Epoch)]) -> Result<(TreeId, bool)> {
+        // Only a save reads less than the whole generation: what its journal and its caller name.
+        let reads = if self.state.kind.is_none() { self.state.reads.paths_in(live.id) } else { None };
+        let trees = self.history.trees_mut();
+        let captured = match &reads {
+            None => self.backend.capture(trees, live, &live.seen, Capture::Whole)?,
+            Some(paths) if paths.is_empty() => live.seen.clone(),
+            Some(paths) => self.backend.capture_paths(trees, live, &live.seen, paths)?,
+        };
+        let copy = self.state.copy;
+        let (advanced, _, backups) = transact::save_keeping(self.history, Some(&lane.change), |c| {
+            let advanced = c.keep(&live.seen, &captured)?.advances_base();
+            if advanced && captured != live.seen {
+                let mut lane = c.lane(copy)?;
+                lane.live = Some(Gen { seen: captured.clone(), ..live.clone() });
+                c.put(&lane)?;
+            }
+            Ok(advanced)
+        })?;
+        self.state.report.backups.extend(backups);
+        if advanced
+            && reads.is_none()
+            && let Some((_, epoch)) = written.iter().find(|(id, _)| *id == live.id)
+        {
+            self.backend.captured(live, *epoch)?;
+        }
+        Ok((captured, advanced))
     }
 
     /// Builds the target under a number never used before, in its own slot. A slot something else took costs one
@@ -79,7 +107,8 @@ impl Run<'_> {
     /// written only while the change still resolves to the built tree; if another writer moved it, the build is
     /// removed and made again from the new tree.
     pub(super) fn write_pending(&mut self) -> Result<Option<Step>> {
-        let (kind, next) = (self.state.kind, self.state.building.clone());
+        let kind = self.state.kind.ok_or_else(|| Error::Bug("a save writes no pending publish".into()))?;
+        let next = self.state.building.clone();
         let slot = match (&next, self.state.archive_slot) {
             (Some(built), _) => built.id,
             (None, Some(slot)) => slot,
@@ -118,7 +147,7 @@ impl Run<'_> {
         if self.state.rebuilds >= LOST_BEFORE_LOCK && self.state.publisher.is_none() {
             self.state.publisher = Some(self.history.lock_publisher()?);
         }
-        Ok(Some(if self.state.kind == PendingKind::Create { Step::Ready } else { Step::Save }))
+        Ok(Some(if self.state.kind == Some(PendingKind::Create) { Step::Ready } else { Step::Save }))
     }
 
     pub(super) fn act(&mut self) -> Result<Option<Step>> {
@@ -163,25 +192,28 @@ impl Run<'_> {
         self.state.reacted.clear();
         self.state.report.published |= kind != PendingKind::Archive;
         self.finish_with_found();
-        Ok(if kind == PendingKind::Update { Some(Step::WindowCapture) } else { self.done() })
+        if kind == PendingKind::Update {
+            return Ok(Some(Step::WindowCapture));
+        }
+        self.done()
     }
 
     /// Captures each retired generation once more, so writes that landed in the publish window reach the change. If
-    /// any did, one more update publishes them, at most once per operation.
+    /// any did, one more update publishes them, at most once per operation; never in a save, which builds nothing.
     pub(super) fn window_capture(&mut self) -> Result<Option<Step>> {
         let place = self.lane()?.place;
         let written = self.backend.written(&place)?;
         let (carried, backups) = retired::capture_written(self.history, self.backend, self.state.copy, &written)?;
         self.state.report.backups.extend(backups);
-        if !carried || self.state.report.obstruction.is_some() {
-            return Ok(self.done());
+        if !carried || self.state.report.obstruction.is_some() || self.state.op == Op::Save {
+            return self.done();
         }
         if self.state.report.chain == Chain::Published {
             self.state.report.chain = Chain::LimitReached;
-            return Ok(self.done());
+            return self.done();
         }
         self.state.report.chain = Chain::Published;
-        self.state.kind = PendingKind::Update;
+        self.state.kind = Some(PendingKind::Update);
         Ok(Some(Step::Ready))
     }
 
@@ -197,20 +229,24 @@ impl Run<'_> {
         })?;
         self.state.reacted.clear();
         self.finish_with_found();
-        Ok(self.done())
+        self.done()
     }
 
     /// The build left loom's area before the act, so nothing was published and no record names it: if it comes back,
-    /// the sweep finds it in the build log and records it as abandoned. The operation then runs from the start.
+    /// the sweep finds it in the build log and records it as abandoned. The operation then runs from the start; a
+    /// save, which reaches this only recovering an earlier run's publish, defers.
     pub(super) fn drop_next(&mut self) -> Result<Option<Step>> {
         self.save_lane(|c, mut lane| {
             lane.pending = None;
             c.put(&lane)
         })?;
+        self.state.building = None;
+        if self.state.op == Op::Save {
+            return self.done();
+        }
         self.state.recovering = false;
         self.state.reacted.clear();
         self.state.kind = kind_of(self.state.op);
-        self.state.building = None;
         Ok(Some(Step::Cleanup))
     }
 }

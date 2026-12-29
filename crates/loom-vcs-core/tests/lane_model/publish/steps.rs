@@ -118,11 +118,12 @@ fn sweep(w: &mut World, weak: Weakening) {
     }
 }
 
-/// A publish is over. After recovering an earlier run's publish, the operation itself runs, unless it is obstructed.
+/// A publish is over. After recovering an earlier run's publish, the operation itself runs, unless it is obstructed
+/// or is a save, which defers.
 fn finished(w: &mut World) -> Option<Step> {
     let obstructed = w.lane.obstruction.is_some();
     let process = w.process.as_mut().expect("running");
-    if !process.recovering || obstructed {
+    if !process.recovering || obstructed || process.op == Op::Save {
         return None;
     }
     *process = Process {
@@ -192,8 +193,19 @@ fn observe(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
         _ if p.at == Step::Check && weak == Weakening::NoIdentityCheck => Recovery::Finish(None),
         decision => decision,
     };
+    // A save only records: a recovery that acts on the copy is left for the next update, and the save defers.
+    let acts = matches!(
+        decision,
+        Recovery::PublishAgain
+            | Recovery::RenameAgain
+            | Recovery::SwapBackThenRetireNext(_)
+            | Recovery::RenameForeignBack
+    );
+    if p.op == Op::Save && acts {
+        return None;
+    }
     let process = w.process.as_mut().expect("running");
-    process.kind = pending.kind;
+    process.kind = Some(pending.kind);
     process.building = pending.slot;
     Some(match decision {
         Recovery::Finish(obstruction) => {
@@ -233,6 +245,10 @@ fn obstruct(w: &mut World, obstruction: Obstruction) -> Option<Step> {
 }
 
 fn ready(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
+    // A save reads the live generation wherever it is.
+    if p.kind.is_none() {
+        return Some(Step::Save);
+    }
     look(w, weak);
     match (p.op, w.lane.state) {
         // A create's rename never replaces: a build made while the name is taken would only retire again.
@@ -262,15 +278,18 @@ fn ready(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
 /// Carries the live generation's edits and what was written into retired generations, then decides whether there is
 /// anything to publish.
 fn save(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
-    let (g, seen) = w.lane.live.expect("an active lane");
-    let read = w.content[&g];
-    if read.value != seen {
-        w.lane.tree = carry(w.lane.tree, seen, read.value);
-        w.lane.live = Some((g, read.value));
-        w.content.get_mut(&g).expect("read").written = false;
+    if let Some((g, seen)) = w.lane.live {
+        let read = w.content[&g];
+        if read.value != seen {
+            w.lane.tree = carry(w.lane.tree, seen, read.value);
+            w.lane.live = Some((g, read.value));
+            w.content.get_mut(&g).expect("read").written = false;
+        }
     }
     capture_retired(w);
-    if p.kind == PendingKind::Archive {
+    // A save ends here: it publishes no generation.
+    let kind = p.kind?;
+    if kind == PendingKind::Archive {
         w.process.as_mut().expect("running").building = w.next_number;
         w.next_number += 1;
     } else if w.lane.live.is_some_and(|(_, seen)| seen == w.lane.tree) {
@@ -278,7 +297,7 @@ fn save(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
         w.asked = Some(w.lane.tree);
         return finished(w);
     }
-    Some(after(Step::Save, p.kind, weak))
+    Some(after(Step::Save, kind, weak))
 }
 
 /// A capture applied to the change: the change's value unless the capture moved it, and both when both moved.
@@ -309,20 +328,21 @@ fn make_build(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
         return Some(Step::LogBuild);
     }
     w.content.insert(p.building, Content { value: w.lane.tree, flushed: false, written: false });
-    Some(after(Step::MakeBuild, p.kind, weak))
+    Some(after(Step::MakeBuild, publishing(p), weak))
 }
 
 fn build_fence(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
     w.content.get_mut(&p.building).expect("built").flushed = true;
     w.names.commit();
-    Some(after(Step::BuildFence, p.kind, weak))
+    Some(after(Step::BuildFence, publishing(p), weak))
 }
 
 /// Records the publish, only while the change still has the tree that was built; otherwise the build is removed and
 /// the publish starts over from the change.
 fn write_pending(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
     let built = (p.building, w.content.get(&p.building).map_or(w.lane.tree, |c| c.value));
-    let moved = p.kind != PendingKind::Archive && built.1 != w.lane.tree;
+    let kind = publishing(p);
+    let moved = kind != PendingKind::Archive && built.1 != w.lane.tree;
     if moved && weak != Weakening::NoTargetCheck {
         abandon(w, p.building);
         let process = w.process.as_mut().expect("running");
@@ -330,21 +350,21 @@ fn write_pending(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
         process.build_attempts = 0;
         return Some(if p.op == Op::Create { Step::Ready } else { Step::Save });
     }
-    if p.kind != PendingKind::Archive {
+    if kind != PendingKind::Archive {
         w.asked = Some(w.lane.tree);
     }
     w.process.as_mut().expect("running").reacted.clear();
     w.undone = false;
-    w.lane.pending = Some(match p.kind {
-        PendingKind::Create => Pending { kind: p.kind, slot: p.building, next: Some(built), prior: None },
-        PendingKind::Update => Pending { kind: p.kind, slot: p.building, next: Some(built), prior: w.lane.live },
-        PendingKind::Archive => Pending { kind: p.kind, slot: p.building, next: None, prior: w.lane.live },
+    w.lane.pending = Some(match kind {
+        PendingKind::Create => Pending { kind, slot: p.building, next: Some(built), prior: None },
+        PendingKind::Update => Pending { kind, slot: p.building, next: Some(built), prior: w.lane.live },
+        PendingKind::Archive => Pending { kind, slot: p.building, next: None, prior: w.lane.live },
     });
-    Some(after(Step::WritePending, p.kind, weak))
+    Some(after(Step::WritePending, kind, weak))
 }
 
 fn act(w: &mut World, p: &Process, weak: Weakening) -> Option<Step> {
-    match p.kind {
+    match publishing(p) {
         PendingKind::Create => w.names.rename(Place::Slot(p.building), Place::Name),
         PendingKind::Update => w.names.exchange(Place::Name, Place::Slot(p.building)),
         PendingKind::Archive => w.names.rename(Place::Name, Place::Slot(p.building)),
@@ -381,15 +401,15 @@ fn finish(w: &mut World, p: &Process) -> Option<Step> {
 }
 
 /// Captures the retired generations once more: writes that landed during the publish window go into the change, and
-/// the operation publishes once more, at most once.
+/// the operation publishes once more, at most once; a save, which builds nothing, never does.
 fn window_capture(w: &mut World) -> Option<Step> {
     let carried = capture_retired(w);
     let process = w.process.as_mut().expect("running");
-    if !carried || process.chained || w.lane.obstruction.is_some() {
+    if !carried || process.chained || w.lane.obstruction.is_some() || process.op == Op::Save {
         return finished(w);
     }
     process.chained = true;
-    process.kind = PendingKind::Update;
+    process.kind = Some(PendingKind::Update);
     Some(Step::Ready)
 }
 
@@ -436,9 +456,13 @@ fn found_at_finish(w: &mut World, p: &Process) {
     }
 }
 
-/// The build left loom's area before the act: the publish is dropped, and the operation runs from the start.
+/// The build left loom's area before the act: the publish is dropped, and the operation runs from the start; a save
+/// defers.
 fn drop_next(w: &mut World, p: &Process) -> Option<Step> {
     w.lane.pending = None;
+    if p.op == Op::Save {
+        return None;
+    }
     let process = w.process.as_mut().expect("running");
     process.reacted.clear();
     process.kind = kind_of(p.op);
@@ -447,12 +471,18 @@ fn drop_next(w: &mut World, p: &Process) -> Option<Step> {
     Some(Step::Cleanup)
 }
 
-pub fn kind_of(op: Op) -> PendingKind {
+pub fn kind_of(op: Op) -> Option<PendingKind> {
     match op {
-        Op::Create => PendingKind::Create,
-        Op::Update => PendingKind::Update,
-        Op::Archive => PendingKind::Archive,
+        Op::Create => Some(PendingKind::Create),
+        Op::Update => Some(PendingKind::Update),
+        Op::Archive => Some(PendingKind::Archive),
+        Op::Save => None,
     }
+}
+
+/// The kind of the publish a step past the save belongs to: a save stops before any.
+fn publishing(p: &Process) -> PendingKind {
+    p.kind.expect("a save publishes no generation")
 }
 
 fn rename_back(w: &mut World) -> Option<Step> {

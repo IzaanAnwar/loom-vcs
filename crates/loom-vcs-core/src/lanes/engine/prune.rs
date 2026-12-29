@@ -13,7 +13,7 @@
 //! by that model, until a backend for real directories brings tests of its own.
 
 use super::area::{self, Found};
-use super::transact::{self, Saved};
+use super::transact::{self, Stored};
 use super::{Backup, Why, lane_at};
 use crate::lanes::backend::{CopyBackend, CopyLock, Holders, Moved, PruneCapture, RootRemoval, Size};
 use crate::lanes::decide::prune::{self, Capture, Left, Next, State as PruneState};
@@ -216,7 +216,7 @@ impl<'a> Pruning<'a> {
         let place = lane_at(history, copy)?.place;
         let prune_lock = backend.lock_prune(&place)?;
         let (found, mut queue) = {
-            let _lock = backend.lock_copy(&place)?;
+            let _lock = backend.lock_copy(&place, None)?;
             let found = area::sweep(history, backend, copy)?;
             (found, history.head()?.lanes.retired(history.nodes(), copy)?)
         };
@@ -263,8 +263,19 @@ impl<'a> Pruning<'a> {
         Ok(self.state.report)
     }
 
-    /// Runs one step; `false` once every generation is done.
+    /// Runs one step; `false` once every generation is done. A step that met a record node a sweep removed runs again
+    /// on the new head, as it would after a crash.
     pub fn step(&mut self) -> Result<bool> {
+        loop {
+            let since = self.history.head()?.op;
+            match self.attempt() {
+                Err(Error::Stale(_)) if transact::moved_on(self.history, &since)? => {}
+                done => return done,
+            }
+        }
+    }
+
+    fn attempt(&mut self) -> Result<bool> {
         let mut flight = match self.state.current.take() {
             Some(flight) => flight,
             None => match self.state.queue.pop() {
@@ -336,7 +347,7 @@ impl<'a> Pruning<'a> {
     }
 
     fn look(&mut self, flight: &mut InFlight) -> Result<Done> {
-        self.state.copy_lock = Some(self.backend.lock_copy(&self.state.place)?);
+        self.state.copy_lock = Some(self.backend.lock_copy(&self.state.place, None)?);
         flight.retired = self.current(&flight.retired)?;
         if let Some(kept) = self.not_ours(&flight.retired)? {
             return Ok(Done::Finished(Disposition::Kept(kept)));
@@ -398,7 +409,7 @@ impl<'a> Pruning<'a> {
     /// only while the record holds the state and the last capture the read started from: a lane operation that
     /// captured the generation meanwhile saved a newer tree, and carrying this read onto it would undo that save.
     fn commit(&mut self, flight: &mut InFlight, capture: PruneCapture) -> Result<Done> {
-        self.state.copy_lock = Some(self.backend.lock_copy(&self.state.place)?);
+        self.state.copy_lock = Some(self.backend.lock_copy(&self.state.place, None)?);
         let PruneCapture { tree, ignored, .. } = &capture;
         let (copy, read_from) = (self.state.copy, &flight.retired);
         let (outcome, _, backups) = transact::save_keeping(self.history, read_from.change.as_ref(), |c| {
@@ -411,7 +422,7 @@ impl<'a> Pruning<'a> {
             }
             let saved = c.keep(&read_from.last_capture, tree)?;
             c.backups.extend(ignored.clone().map(|tree| Backup { tree, why: Why::Ignored }));
-            if saved == Saved::Frozen {
+            if saved == Stored::Frozen {
                 return Ok(Committed::Divergent);
             }
             let removing = Retired { prune: PruneState::Removing, last_capture: tree.clone(), ..now };
@@ -432,7 +443,7 @@ impl<'a> Pruning<'a> {
 
     fn remove_root(&mut self, flight: &mut InFlight) -> Result<Done> {
         if self.state.copy_lock.is_none() {
-            self.state.copy_lock = Some(self.backend.lock_copy(&self.state.place)?);
+            self.state.copy_lock = Some(self.backend.lock_copy(&self.state.place, None)?);
         }
         let now = self.current(&flight.retired)?;
         if now.prune != PruneState::RootRemoving {

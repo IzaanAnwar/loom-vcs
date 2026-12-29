@@ -2,9 +2,11 @@
 //!
 //! The rule: a file gets its name in the store only after its content is flushed, so a name found there means the
 //! content is there too, whoever wrote it. jj and gix flush neither objects nor refs, so they write both into a
-//! private git directory (`incoming`). `Durability::flush` moves them into the store, each under its own name: content
-//! first, then the objects, then the refs that name them. `git` flushes what it writes before naming it once it is
-//! told to (`git_cmd`), and jj does the same for its operations, metadata tables and index.
+//! private git directory (`incoming`). `Durability::place_written` moves them into the store, each under its own name:
+//! content first, then the objects, then the refs that name them. An object already in the store under its name is
+//! read back and its hash checked before it is relied on: a power cut can leave a name with no or part of its content.
+//! One that fails is replaced by the write's own copy, never trusted. `git` flushes what it writes before naming it
+//! once it is told to (`git_cmd`), and jj does the same for its operations, metadata tables and index.
 //!
 //! A name is an entry of its directory, and stays only once that is flushed. A process flushes the directory of every
 //! object it relies on, also of one it found there: whoever named it may have been killed before doing so.
@@ -17,12 +19,11 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use super::REPO_DIR;
 use super::incoming::Incoming;
 use super::keep::KEEP_PREFIX;
-use super::op_heads::Flush;
 use super::provenance::ProvenanceLog;
 use crate::error::{Error, Result};
 use crate::fault::{Flushed, journal_flush, kill_point};
@@ -122,7 +123,8 @@ pub(crate) fn barrier(any_path_on_volume: &Path) -> Result<()> {
 struct Written {
     /// In the order they were written, which puts an object after those it names.
     objects: Vec<PathBuf>,
-    refs: Vec<PathBuf>,
+    /// Each with the number it was listed under, which no placement changes: what a refused write forgets.
+    refs: Vec<(u64, PathBuf)>,
     /// What either list holds. A process that stays open writes the same objects again and again without publishing.
     listed: HashSet<PathBuf>,
 }
@@ -138,6 +140,8 @@ pub(crate) struct Durability {
     git_dir: PathBuf,
     incoming: Incoming,
     written: Mutex<Written>,
+    /// The number the next keep ref is listed under.
+    next_ref: AtomicU64,
     /// Held for a whole flush, so a flush never returns while another is still moving files it took from `written`.
     flushing: Mutex<()>,
 }
@@ -153,6 +157,7 @@ impl Durability {
             git_dir: git_dir.to_path_buf(),
             incoming,
             written: Mutex::default(),
+            next_ref: AtomicU64::new(0),
             flushing: Mutex::default(),
         }
     }
@@ -176,8 +181,30 @@ impl Durability {
         let path = Path::new(KEEP_PREFIX).join(hex);
         let mut written = lock(&self.written);
         if written.listed.insert(path.clone()) {
-            written.refs.push(path);
+            written.refs.push((self.next_ref.fetch_add(1, Ordering::Relaxed), path));
         }
+    }
+
+    /// The number the next keep ref is listed under: `forget_refs_since` drops what a refused write lists from it on.
+    pub(crate) fn refs_mark(&self) -> u64 {
+        let _written = lock(&self.written);
+        self.next_ref.load(Ordering::Relaxed)
+    }
+
+    /// Drops the keep refs listed since `mark` and not placed yet, for a write that was never published: each would
+    /// keep forever a commit nothing names. What is not listed is never placed, and the next process sets `incoming`
+    /// aside. The name goes from `listed` too, so the same commit written again later lists its ref again and git's
+    /// garbage collection never takes it.
+    pub(crate) fn forget_refs_since(&self, mark: u64) {
+        let written = &mut *lock(&self.written);
+        let listed = &mut written.listed;
+        written.refs.retain(|(number, path)| {
+            let before = *number < mark;
+            if !before {
+                listed.remove(path);
+            }
+            before
+        });
     }
 
     /// Makes sure of the names of every object in the store, for history this process relies on and did not write.
@@ -193,15 +220,22 @@ impl Durability {
         order(&objects)
     }
 
-    /// Moves `paths`, whose content is flushed, into the store and flushes the directories they are in.
-    fn place(&self, paths: &[PathBuf]) -> Result<()> {
+    /// Moves `paths`, whose content is flushed, into the store and flushes the directories they are in. `intact` says
+    /// whether a file under a name in a git directory holds what the name says: one already in the store that does not
+    /// (another writer named it before a power cut took its content) is replaced by this write's copy when that one is
+    /// whole, and refuses the write otherwise.
+    fn place(&self, paths: &[PathBuf], intact: impl Fn(&Path, &Path) -> Result<bool>) -> Result<()> {
         let mut dirs = BTreeSet::new();
         for path in paths {
             let (from, to) = (self.incoming.git_dir().join(path), self.git_dir.join(path));
             dirs.extend(to.ancestors().skip(1).take_while(|dir| *dir != self.git_dir).map(Path::to_path_buf));
             loop {
-                // Both are named by what they hold, so one that is there already is the same.
-                let moved = if to.exists() { std::fs::remove_file(&from) } else { std::fs::rename(&from, &to) };
+                let moved = match to.exists() {
+                    true if intact(&self.git_dir, path)? => std::fs::remove_file(&from),
+                    true if from.exists() && intact(self.incoming.git_dir(), path)? => std::fs::rename(&from, &to),
+                    true => return Err(damaged_object(path)),
+                    false => std::fs::rename(&from, &to),
+                };
                 match moved {
                     Err(e) if e.kind() == ErrorKind::NotFound && from.exists() => {
                         // git removes a directory of refs with its last one, at any moment.
@@ -219,17 +253,22 @@ impl Durability {
 
     /// Puts everything written so far into the store, for something outside it that is about to name it.
     pub(crate) fn settle(&self) -> Result<()> {
-        let one = lock(&self.flushing);
-        let written = lock(&self.written);
-        if written.objects.is_empty() && written.refs.is_empty() {
+        if self.nothing_written() {
             return Ok(());
         }
-        drop((one, written));
         self.flush()
     }
 
-    fn flush_written(&self, written: &Written) -> Result<()> {
-        for path in written.objects.iter().chain(&written.refs) {
+    /// Whether no object or ref was written since the last placement.
+    pub(crate) fn nothing_written(&self) -> bool {
+        let _one = lock(&self.flushing);
+        let written = lock(&self.written);
+        written.objects.is_empty() && written.refs.is_empty()
+    }
+
+    fn place_all(&self, written: &Written) -> Result<()> {
+        let refs: Vec<PathBuf> = written.refs.iter().map(|(_, path)| path.clone()).collect();
+        for path in written.objects.iter().chain(&refs) {
             if_present(sync_file(&self.incoming.git_dir().join(path)))?;
         }
         if_present(sync_file(&self.root.join(ProvenanceLog::FILE)))?;
@@ -237,22 +276,18 @@ impl Durability {
         kill_point("flush.contents.after");
         // An object jj found in the store may be in a pack that a killed import left.
         sync_dir(&self.git_dir.join("objects/pack"))?;
-        self.place(&written.objects)?;
+        self.place(&written.objects, intact_object)?;
         kill_point("flush.objects.after");
-        self.place(&written.refs)?;
-        let jj = self.root.join(REPO_DIR);
-        for dir in ["op_store/operations", "op_store/views", "store/extra", "store/extra/heads"] {
-            sync_dir(&jj.join(dir))?;
-        }
-        barrier(&self.root)
+        // A keep ref is named by the commit it holds, so one already there is the same.
+        self.place(&refs, |_, _| Ok(true))
     }
-}
 
-impl Flush for Durability {
-    fn flush(&self) -> Result<()> {
+    /// Puts everything written so far into the store under its names, flushed and ordered before anything written
+    /// after, with no barrier of its own: the publisher's one barrier comes after the head that names it.
+    pub(crate) fn place_written(&self) -> Result<()> {
         let _one = lock(&self.flushing);
         let written = std::mem::take(&mut *lock(&self.written));
-        let done = self.flush_written(&written);
+        let done = self.place_all(&written);
         if done.is_err() {
             let mut now = lock(&self.written);
             now.objects.splice(0..0, written.objects);
@@ -261,6 +296,38 @@ impl Flush for Durability {
         }
         done
     }
+
+    /// As `place_written`, then durable when this returns, for a caller that names what was written outside a head.
+    pub(crate) fn flush(&self) -> Result<()> {
+        self.place_written()?;
+        barrier(&self.root)
+    }
+}
+
+/// Whether the loose object at `path` in `git_dir` reads and holds what its name says.
+fn intact_object(git_dir: &Path, path: &Path) -> Result<bool> {
+    let hex = object_hex(path);
+    let id = gix::ObjectId::from_hex(hex.as_bytes())
+        .map_err(|e| Error::Bug(format!("{} is not an object's path: {e}", path.display())))?;
+    let store = gix::odb::loose::Store::at(git_dir.join("objects"), gix::hash::Kind::Sha1);
+    let mut buf = vec![];
+    let Ok(Some(object)) = store.try_find(&id, &mut buf) else { return Ok(false) };
+    Ok(gix::objs::compute_hash(gix::hash::Kind::Sha1, object.kind, object.data).is_ok_and(|actual| actual == id))
+}
+
+/// A damaged object in the store that this write has no whole copy of: jj and gix skip writing an object the store
+/// already names.
+fn damaged_object(path: &Path) -> Error {
+    Error::Engine {
+        context: format!("placing object {}", object_hex(path)),
+        message: "the store's copy fails its hash check and this write has no whole copy to replace it with; \
+                  `fsck` lists what it damages"
+            .into(),
+    }
+}
+
+fn object_hex(path: &Path) -> String {
+    path.iter().skip(1).map(|part| part.to_string_lossy()).collect()
 }
 
 /// The parent file a file of jj's metadata table names, if any. Reads only the header: a length, the parent's name
@@ -343,6 +410,22 @@ mod tests {
         Durability::new(root, &root.join("bridge"), Incoming::take(root).unwrap())
     }
 
+    /// A refused write forgets exactly the keep refs listed since its mark, even when a placement in between took the
+    /// list: forgetting by position would keep one listed after that placement, and the next write would place it.
+    #[test]
+    fn a_refused_write_forgets_the_refs_it_listed_even_after_a_placement_took_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let durability = durability(dir.path());
+        durability.keep_ref("before");
+        let mark = durability.refs_mark();
+        durability.keep_ref("taken");
+        durability.place_written().unwrap();
+        durability.keep_ref("after");
+        durability.forget_refs_since(mark);
+        let written = lock(&durability.written);
+        assert!(written.refs.is_empty() && written.listed.is_empty(), "{written:?}");
+    }
+
     /// A flush that returned while another one still held files taken from the shared record would let its operation
     /// become visible before those files are durable.
     #[cfg(unix)]
@@ -396,6 +479,49 @@ mod tests {
         for file in [object, &keep] {
             assert!(dir.path().join("bridge").join(file).is_file(), "{}", file.display());
         }
+    }
+
+    /// A loose object holding `bytes` written into `git_dir` as git would, and its path under it.
+    fn loose_blob(git_dir: &Path, bytes: &[u8]) -> PathBuf {
+        use gix::objs::Write as _;
+        let store = gix::odb::loose::Store::at(git_dir.join("objects"), gix::hash::Kind::Sha1);
+        let id = store.write_buf(gix::objs::Kind::Blob, bytes).unwrap();
+        object_path(&id.to_string())
+    }
+
+    /// A name kept by a power cut without its content is replaced by the whole copy this write has, never trusted.
+    #[test]
+    fn an_object_in_the_store_that_fails_its_hash_check_is_replaced_by_the_whole_copy_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let durability = durability(dir.path());
+        let path = loose_blob(durability.incoming.git_dir(), b"x");
+        let stored = dir.path().join("bridge").join(&path);
+        let whole = std::fs::read(durability.incoming.git_dir().join(&path)).unwrap();
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, b"").unwrap();
+        let hex: String = path.iter().skip(1).map(|part| part.to_string_lossy()).collect();
+        durability.object(&hex);
+        durability.place_written().unwrap();
+        assert_eq!(std::fs::read(&stored).unwrap(), whole);
+    }
+
+    /// With no whole copy to put in its place (jj skips writing an object the store names), the write is refused
+    /// with the object named and `fsck` as the way on, and the damaged file is left for the check to report.
+    #[test]
+    fn an_object_in_the_store_that_fails_its_hash_check_with_no_whole_copy_refuses_and_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let durability = durability(dir.path());
+        let blob = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, b"x").unwrap().to_string();
+        let path = object_path(&blob);
+        let (incoming, stored) = (durability.incoming.git_dir().join(&path), dir.path().join("bridge").join(&path));
+        for (file, bytes) in [(&incoming, &b"torn"[..]), (&stored, &b""[..])] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, bytes).unwrap();
+        }
+        durability.object(&blob);
+        let err = durability.place_written().unwrap_err().to_string();
+        assert!(err.contains(&blob) && err.contains("fsck"), "{err}");
+        assert_eq!(std::fs::read(&stored).unwrap(), b"");
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! Paths the publish model found, run again through the engine over the memory backend, so the model cannot drift from
-//! the code it stands for.
+//! Paths the publish model found, run again through the engine over the memory backend, on the memory history and on a
+//! real store, so the model cannot drift from the code it stands for.
 //!
 //! Each of the model's steps is one of the engine's, except that the model makes a build in three (allocate, occupy,
 //! fence) where the engine makes it in one; what the outside world does between those three, the memory backend's
@@ -7,37 +7,53 @@
 //! from a counter it also spends on other records, so the two numberings are matched as they appear. After every step
 //! of the engine and every act of the outside world, both must hold the same lane record and the same entries at the
 //! copy's name and in its slots.
+//!
+//! A save over a pending publish starts where a killed update or create left one: the replay first runs that operation
+//! to the same step through the engine and stops it there.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 
 use loom_vcs_core::lanes::decide::prune::State as PruneState;
 use loom_vcs_core::lanes::engine::{Op as EngineOp, Paused, Step as EngineStep};
-use loom_vcs_core::lanes::history::{FileBytes, History};
+use loom_vcs_core::lanes::history::FileBytes;
 use loom_vcs_core::lanes::ids::{CopyId, GenId};
 use loom_vcs_core::lanes::lane::{self, Binding, Gen, Lane as EngineLane, PendingKind};
 use loom_vcs_core::lanes::memory::{Act, AreaView, During};
 
 use super::world::{CONFLICT, LaneState, Op, Process, Step, World};
-use super::{Action, Scenario};
+use super::{Action, PublishModel, Scenario, path_to_left_pending};
 use crate::divergence::{Divergence, agree};
-use crate::fixture::{Store, text};
+use crate::fixture::{Store, TestHistory, text};
 use crate::ns::{Entry, Num, Place};
 
 /// The tracked file whose value the model follows.
 const FILE: &str = "a.txt";
 const THEIRS: &str = "theirs.txt";
 
-/// Replays `path` from its first state, comparing after every step. A fault of the harness panics with the path's
-/// steps; a difference between the engine and the model is the `Divergence`.
-pub fn replay(scenario: Scenario, path: &[(World, Option<Action>)]) -> Result<(), Divergence<EngineStep>> {
-    let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay_path(scenario, path)));
+/// Replays `path`, found in `model`, from its first state, comparing after every step. A fault of the harness panics
+/// with the path's steps; a difference between the engine and the model is the `Divergence`.
+pub fn replay<H: TestHistory>(
+    model: PublishModel,
+    path: &[(World, Option<Action>)],
+) -> Result<(), Divergence<EngineStep>> {
+    let (scenario, whole) = match model.scenario {
+        Scenario::SaveOverPending => {
+            let (scenario, mut prefix) = path_to_left_pending(model, &path[0].0);
+            prefix.pop();
+            prefix.extend(path.iter().cloned());
+            (scenario, prefix)
+        }
+        scenario => (scenario, path.to_vec()),
+    };
+    let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay_path::<H>(scenario, &whole)));
     replayed.unwrap_or_else(|cause| {
-        let last = path.last().map(|(w, _)| format!("{w:?}"));
+        let last = whole.last().map(|(w, _)| format!("{w:?}"));
         panic!(
-            "{scenario:?}: {:?}\nsteps (at, action):\n{}\nlast: {last:?}",
+            "{:?}: {:?}\nsteps (at, action):\n{}\nlast: {last:?}",
+            model.scenario,
             cause.downcast_ref::<String>(),
-            describe(path)
+            describe(&whole)
         )
     })
 }
@@ -49,8 +65,11 @@ pub fn describe(path: &[(World, Option<Action>)]) -> String {
     lines.join("\n")
 }
 
-fn replay_path(scenario: Scenario, path: &[(World, Option<Action>)]) -> Result<(), Divergence<EngineStep>> {
-    let mut replay = Replay::new(scenario);
+fn replay_path<H: TestHistory>(
+    scenario: Scenario,
+    path: &[(World, Option<Action>)],
+) -> Result<(), Divergence<EngineStep>> {
+    let mut replay = Replay::<H>::new(scenario);
     replay.check(&path[0].0, "the start")?;
     for (n, pair) in path.windows(2).enumerate() {
         let [(before, Some(action)), (after, _)] = pair else { unreachable!("each state but the last has an action") };
@@ -61,8 +80,8 @@ fn replay_path(scenario: Scenario, path: &[(World, Option<Action>)]) -> Result<(
     Ok(())
 }
 
-struct Replay {
-    store: Store,
+struct Replay<H: TestHistory> {
+    store: Store<H>,
     copy: CopyId,
     place: Binding,
     run: Option<Paused>,
@@ -81,13 +100,14 @@ struct Replay {
     last: Option<EngineStep>,
 }
 
-impl Replay {
+impl<H: TestHistory> Replay<H> {
     fn new(scenario: Scenario) -> Self {
-        let mut store = Store::with(&[(FILE, "0")]);
+        let mut store = Store::<H>::with(&[(FILE, "0")]);
         let change = store.change.clone();
         let copy = match scenario {
             Scenario::Create => store.lanes().reserve("copy", &change).unwrap(),
-            Scenario::Update | Scenario::Archive => store.create("copy"),
+            Scenario::Update | Scenario::Archive | Scenario::Save => store.create("copy"),
+            Scenario::SaveOverPending => unreachable!("replayed from the update or create that left it pending"),
             Scenario::ArchiveReserved => unreachable!("no public operation leaves a create half done; engine tests do"),
         };
         // The model's Archive starts after an update that left the tracked file as it was; the others start from a
@@ -131,6 +151,7 @@ impl Replay {
                     Op::Create => EngineOp::Create,
                     Op::Update => EngineOp::Update,
                     Op::Archive => EngineOp::Archive,
+                    Op::Save => EngineOp::Save,
                 };
                 self.run = Some(self.store.lanes().start(self.copy, op).unwrap().pause());
             }
@@ -211,7 +232,7 @@ impl Replay {
         self.last = Some(ran);
         if let (Some(slot), Some(p)) = (paused.archive_slot(), &after.process)
             && at == Step::Save
-            && p.kind == PendingKind::Archive
+            && p.kind == Some(PendingKind::Archive)
         {
             self.learn(p.building, slot, None);
         }
@@ -461,10 +482,10 @@ fn engine_step(step: Step) -> EngineStep {
     }
 }
 
-/// The model's value for a file's text: the model writes every conflict as one value, the memory history both sides
-/// between markers.
+/// The model's value for a file's text: the model writes every conflict as one value, a history both sides between
+/// markers.
 fn value(text: String) -> String {
-    if text.starts_with("<<<<<<< change\n") { CONFLICT.to_string() } else { text }
+    if text.starts_with("<<<<<<< ") { CONFLICT.to_string() } else { text }
 }
 
 fn theirs() -> Vec<(String, FileBytes)> {

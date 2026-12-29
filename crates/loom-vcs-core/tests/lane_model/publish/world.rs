@@ -70,6 +70,8 @@ pub enum Op {
     Create,
     Update,
     Archive,
+    /// Carries what was written, and publishes no generation.
+    Save,
 }
 
 /// The step a process runs next. The forward order of each operation is in `steps::after`.
@@ -96,7 +98,8 @@ pub enum Step {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Process {
     pub op: Op,
-    pub kind: PendingKind,
+    /// The kind of the publish in progress; `None` while saving.
+    pub kind: Option<PendingKind>,
     pub at: Step,
     /// The number being built, or the fresh slot an archive moves the copy into.
     pub building: Num,

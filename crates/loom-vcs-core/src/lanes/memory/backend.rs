@@ -4,7 +4,9 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::time::Instant;
 
+use super::journal::{Entries, MemoryJournal};
 use super::world::{Area, AreaPath, During, Entry, Generation, State, binding, number_of};
 use crate::lanes::backend::{
     AreaItem, Bytes, Capture, CaptureSet, CopyBackend, CopyLock, Epoch, Holders, Measure, Moved, PruneCapture,
@@ -16,6 +18,7 @@ use crate::lanes::decide::prune::{self, Captured, Held, Left, Location, Met, Rea
 use crate::lanes::decide::recovery::Evidence;
 use crate::lanes::history::{File, FileBytes, FileKind, Trees};
 use crate::lanes::ids::{CopyId, GenId, TreeId};
+use crate::lanes::journal::{FileJournal, Journal};
 use crate::lanes::lane::{Binding, Gen, Pending, PendingKind, Retired};
 use crate::{Error, Result};
 
@@ -27,10 +30,40 @@ impl CopyBackend for State {
         Ok(binding(copy.0))
     }
 
-    fn lock_copy(&mut self, place: &Binding) -> Result<Box<dyn CopyLock>> {
+    /// One process holds memory, so a held lock is never let go during a wait: a bounded one is busy at once. The
+    /// holder makes the copy's area if it is gone, but never a journal or its directory: a save's read makes those.
+    fn lock_copy(&mut self, place: &Binding, until: Option<Instant>) -> Result<Box<dyn CopyLock>> {
         let number = number_of(place)?;
+        let lock = match (take_lock(&self.locked, number, "copy"), until) {
+            (Err(Error::Unavailable(why)), Some(_)) => return Err(Error::Busy(why)),
+            (lock, _) => lock?,
+        };
         self.areas.entry(number).or_default();
-        take_lock(&self.locked, number, "copy")
+        Ok(lock)
+    }
+
+    fn make_journal(&mut self, place: &Binding) -> Result<()> {
+        let number = number_of(place)?;
+        match self.journal_dir(number) {
+            Some(dir) => FileJournal::make(&dir).map(drop),
+            None => {
+                self.journals.entry(number).or_default();
+                Ok(())
+            }
+        }
+    }
+
+    /// Only opens: a journal that was never made, or was lost, reads as `Unknown`.
+    fn journal(&mut self, place: &Binding, until: Option<Instant>) -> Result<Box<dyn Journal>> {
+        let number = number_of(place)?;
+        if let Some(dir) = self.journal_dir(number) {
+            return Ok(Box::new(FileJournal::at(&dir).until(until)));
+        }
+        let entries = match self.journals.get(&number) {
+            Some(entries) => entries.clone(),
+            None => Rc::new(RefCell::new(Entries::lost())),
+        };
+        Ok(Box::new(MemoryJournal(entries)))
     }
 
     fn build(
@@ -109,6 +142,34 @@ impl CopyBackend for State {
 
     fn capture(&mut self, trees: &mut dyn Trees, generation: &Gen, since: &TreeId, mode: Capture) -> Result<TreeId> {
         self.read_into(trees, &generation.binding, since, mode)
+    }
+
+    /// Reads only the hinted paths of what was written since the build: every other path holds what `since` holds.
+    fn capture_paths(
+        &mut self,
+        trees: &mut dyn Trees,
+        generation: &Gen,
+        since: &TreeId,
+        paths: &BTreeSet<String>,
+    ) -> Result<TreeId> {
+        let read = self.generation(&generation.binding)?;
+        let hinted = |path: &str| {
+            paths
+                .iter()
+                .any(|hint| path == hint || path.strip_prefix(hint.as_str()).is_some_and(|r| r.starts_with('/')))
+        };
+        let mut edits: Vec<(String, Option<File>)> = vec![];
+        for (path, bytes) in read.files.iter().filter(|(path, _)| hinted(path)) {
+            self.reads.set(self.reads.get() + 1);
+            if self.is_ignored(path) && trees.file(&read.base, path)?.is_none() {
+                continue;
+            }
+            match read.unreadable.contains(path) {
+                true => edits.push((path.clone(), trees.file(since, path)?)),
+                false => edits.push((path.clone(), as_written(trees, &read.base, path, bytes)?)),
+            }
+        }
+        trees.edit(since, &edits)
     }
 
     /// Only this copy's generations written since their last saved capture are looked at; the build log, not the
@@ -444,6 +505,7 @@ impl State {
         let read = self.generation(entry)?;
         let mut edits: Vec<(String, Option<File>)> = vec![];
         for (path, bytes) in &read.files {
+            self.reads.set(self.reads.get() + 1);
             if self.is_ignored(path) && trees.file(&read.base, path)?.is_none() {
                 continue;
             }

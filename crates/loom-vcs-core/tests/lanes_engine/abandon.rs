@@ -7,7 +7,7 @@ use loom_vcs_core::lanes::engine::{Op, Step, Why};
 use loom_vcs_core::lanes::history::History;
 use loom_vcs_core::lanes::lane::LaneState;
 
-use super::fixture::{Store, run_to, text};
+use super::fixture::{MemoryStore as Store, run_to, text};
 
 /// An update killed before its act, after which another process took the name and the build left its slot: recovery
 /// finds nothing of loom's in either place and refuses. Abandoning archives the copy and frees its name; the entry at

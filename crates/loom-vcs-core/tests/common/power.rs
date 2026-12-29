@@ -28,8 +28,8 @@ pub enum Unflushed {
     /// Its name, with the first half of its content.
     Half,
     /// As `Gone`, and in an order the disks chose. On a copy's disk, new directories stay and new files do not;
-    /// removed files stay removed and removed directories come back empty. In a working copy's state in the store, a
-    /// removal its directory was not flushed and fenced after is undone.
+    /// removed files stay removed and removed directories come back empty, while renamed ones stay renamed. In a
+    /// working copy's state in the store, a removal its directory was not flushed and fenced after is undone.
     Reordered,
 }
 
@@ -76,7 +76,7 @@ pub fn tree_under(root: &Path) -> Tree {
 }
 
 /// What the journal shows as durable: content by key, and each directory's entries, by the directory's own key, when
-/// it was last flushed.
+/// it was last flushed and fenced.
 #[derive(Default)]
 struct Durable {
     contents: HashSet<String>,
@@ -97,8 +97,12 @@ fn durable(journal: &Path, root: &Path) -> Durable {
                 let entry = |e: String| e.rsplit_once('=').map(|(name, key)| (name.to_string(), key.to_string()));
                 entries.entry(disk).or_default().push((dir, fields.filter_map(entry).collect()));
             }
-            // Content that reaches the disk before anything later is there wherever a later name is.
-            "order" => out.contents.extend(contents.entry(disk).or_default().drain(..)),
+            // What reaches the disk before anything later, content and directory entries alike, is there wherever
+            // anything later is.
+            "order" => {
+                out.contents.extend(contents.entry(disk).or_default().drain(..));
+                out.entries.extend(entries.entry(disk).or_default().drain(..));
+            }
             "barrier" => {
                 out.contents.extend(contents.entry(disk).or_default().drain(..));
                 out.entries.extend(entries.entry(disk).or_default().drain(..));
@@ -181,7 +185,10 @@ pub fn power_cut(root: &Path, before: &Tree, journal: &Path, unflushed: Unflushe
         }
     }
     if unflushed == Unflushed::Reordered {
-        for dir in before.dirs.keys().filter(|dir| !after.dirs.contains_key(*dir) && on_copy(dir)) {
+        // A directory renamed away is still there under its new name; only one that is gone comes back.
+        let still_there: HashSet<&String> = after.dirs.values().collect();
+        let gone = |(dir, key): &(&PathBuf, &String)| !after.dirs.contains_key(*dir) && !still_there.contains(key);
+        for (dir, _) in before.dirs.iter().filter(gone).filter(|(dir, _)| on_copy(dir)) {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         let in_state = |path: &Path| {

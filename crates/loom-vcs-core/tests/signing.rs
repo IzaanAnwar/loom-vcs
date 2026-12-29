@@ -163,21 +163,30 @@ fn saving_under_a_signed_change_never_needs_the_signing_key() {
 #[test]
 fn signing_a_parent_keeps_a_signed_child_signed_whoever_wrote_it() {
     let env = signing_env(Arc::new(Mutex::new(0)), false);
-    let p = prov("a");
-    // Commits from git, by an author other than the store's identity.
-    let source = loom_vcs_fixtures::git::Repo::init(&env.dir.path().join("clone"));
-    let parent = source.commit(&[("p.txt", "p\n")], "parent");
-    let child = source.commit(&[("c.txt", "c\n")], "child");
-    env.store.import_git_ref(&source.path, "refs/heads/main", "main", &p).unwrap();
-    let child_change = env.store.show(&Rev::Commit(&child)).unwrap().change_id;
-    let signed_child = env.store.sign(&Rev::Commit(&child), &p).unwrap();
+    let root = env.store.root_commit_id();
+    let parent = env.store.write_change(&Rev::Commit(&root), &[("p.txt", Some(b"p\n"))], "parent", &prov("a")).unwrap();
+    let child =
+        env.store.write_change(&Rev::Commit(&parent.commit_id), &[("c.txt", Some(b"c\n"))], "child", &prov("b"));
+    let child = child.unwrap();
+    let signed_child = env.store.sign(&Rev::Commit(&child.commit_id), &prov("b")).unwrap();
     assert!(signed(&env, &signed_child.commit_id));
 
-    let now = env.store.sign(&Rev::Commit(&parent), &p).unwrap();
-    let child_now = env.store.show(&Rev::Change(&child_change)).unwrap();
+    let now = env.store.sign(&Rev::Change(&parent.change_id), &prov("a")).unwrap();
+    let child_now = env.store.show(&Rev::Change(&child.change_id)).unwrap();
     assert_eq!(child_now.parent_commit_ids, vec![now.commit_id.clone()]);
-    assert!(signed(&env, &child_now.commit_id), "the foreign-authored child keeps its signature");
-    assert!(raw_commit(&env, &child_now.commit_id).contains("author Fixture Author <author@example.com>"));
+    assert!(signed(&env, &child_now.commit_id), "the child another agent wrote keeps its signature");
+}
+
+/// Signing rewrites a commit, so one another repository made is not this store's to sign.
+#[test]
+fn a_commit_from_git_is_not_signed_here() {
+    let env = signing_env(Arc::new(Mutex::new(0)), false);
+    let source = loom_vcs_fixtures::git::Repo::init(&env.dir.path().join("clone"));
+    let theirs = source.commit(&[("t.txt", "t\n")], "theirs");
+    env.store.import_git_ref(&source.path, "refs/heads/main", "main", &prov("a")).unwrap();
+    let err = env.store.sign(&Rev::Commit(&theirs), &prov("a")).unwrap_err();
+    assert!(matches!(err, loom_vcs_core::Error::Immutable(_)), "{err}");
+    assert!(!signed(&env, &theirs));
 }
 
 #[test]

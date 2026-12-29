@@ -13,6 +13,27 @@ pub enum Error {
     NotFound(String),
     #[error("unavailable: {0}")]
     Unavailable(String),
+    /// A path that must never run did: the store is untouched, and the cause is in loom-vcs, not the request.
+    #[error("bug: {0}")]
+    Bug(String),
+    /// What needs the store alone found it open elsewhere; the message names who has it.
+    #[error("busy: {0}")]
+    Busy(String),
+    /// What a read needed is gone: a later write and a sweep passed the head it read from, or, when the head did not
+    /// move, the store is damaged. A reader reads the head again and starts over.
+    #[error("stale: {0}")]
+    Stale(String),
+    /// The store's file system cannot keep its locks, so two writers could both believe they are the only one.
+    #[error("store-fs: {0}")]
+    StoreFs(String),
+    /// The write would make visible again a version of a change of ours that a later one replaced. Nothing was
+    /// published; the old version's content is restored into the change instead.
+    #[error("superseded: {0}")]
+    Superseded(String),
+    /// The write would rewrite a commit that is not ours to rewrite: on trunk, a tag, someone else's branch, or written
+    /// by another store. Nothing was published.
+    #[error("immutable: {0}")]
+    Immutable(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

@@ -2,6 +2,8 @@
 
 mod remote;
 
+pub(in crate::engine) use self::remote::others_heads;
+
 pub use self::remote::{ALWAYS_PROTECTED, FetchReport, PushReport};
 
 use std::path::Path;
@@ -14,8 +16,9 @@ use jj_lib::op_store::RefTarget;
 use jj_lib::ref_name::RefName;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::revset::{RevsetExpression, RevsetFilterPredicate};
+use jj_lib::str_util::{StringExpression, StringPattern};
 
-use super::model::{ChangeInfo, Provenance, Repo, Rev, block_on};
+use super::model::{ChangeInfo, DESCRIPTION_CONFLICT, Provenance, Repo, Rev, block_on};
 use super::store_git::import_check;
 use crate::error::{EngineContext as _, Error, Result};
 use crate::git_cmd;
@@ -39,6 +42,7 @@ impl Repo {
         let kept = format!("refs/loom-vcs/import/{bookmark}");
         let commit_id = self.git_store().import_git(git_path, git_ref, &kept)?;
         let writer = self.write(provenance)?;
+        self.git_store().keep_imported(std::slice::from_ref(&commit_id))?;
         let commit = writer.head.store().get_commit(&commit_id).ctx("reading the imported commit")?;
         let mut tx = writer.head.start_transaction();
         block_on(tx.repo_mut().add_head(&commit)).ctx("adding the imported commit")?;
@@ -60,17 +64,22 @@ impl Repo {
         Ok(commit.id().hex())
     }
 
-    /// The first conflicted commit that sending `commit` to git would carry along: the commit itself or any ancestor.
-    /// A clean commit on a conflicted parent would otherwise hand the engine's conflict encoding to plain git through
-    /// that parent. No ref excuses an ancestor: one that names a commit does not say that git has it.
+    /// The first conflicted commit that sending `commit` to git would carry along: the commit itself or any ancestor,
+    /// with a conflict in its tree or in its description. A clean commit on a conflicted parent would otherwise hand
+    /// the engine's conflict encoding to plain git through that parent. No ref excuses an ancestor: one that names a
+    /// commit does not say that git has it.
     pub(in crate::engine) fn conflicted_in_history(
         &self,
         repo: &ReadonlyRepo,
         commit: &Commit,
     ) -> Result<Option<String>> {
+        let markers = StringPattern::regex(DESCRIPTION_CONFLICT)
+            .map_err(|err| Error::Bug(format!("the description conflict pattern: {err}")))?;
+        let either = RevsetExpression::filter(RevsetFilterPredicate::HasConflict)
+            .union(&RevsetExpression::filter(RevsetFilterPredicate::Description(StringExpression::pattern(markers))));
         let conflicted = RevsetExpression::commits(vec![commit.id().clone()])
             .ancestors()
-            .filtered(RevsetFilterPredicate::HasConflict)
+            .intersection(&either)
             .evaluate(repo)
             .ctx("finding the commit's conflicted ancestors")?;
         let first = block_on(conflicted.stream().next());
@@ -92,8 +101,8 @@ impl Repo {
         git_cmd::run(git_dir, &args).map(drop)
     }
 
-    /// Imports a bundle from another store. Every commit in it becomes visible; a change edited on both sides shows
-    /// as one change with two commits (divergent), never as an overwrite.
+    /// Imports a bundle from another store. Every commit in it becomes visible. A bundle that brings another version of
+    /// a live change of ours is refused as a bug and publishes nothing, until the fetch rules land such a version.
     pub fn bundle_import(&self, bundle_path: &Path, provenance: &Provenance) -> Result<Vec<ChangeInfo>> {
         let store = self.git_store();
         // Only the objects: refs to them are made once all of them are known to be there.
@@ -116,8 +125,8 @@ impl Repo {
                 )));
             }
         }
-        store.keep_imported(&ids)?;
         let writer = self.write(provenance)?;
+        store.keep_imported(&ids)?;
         let mut tx = writer.head.start_transaction();
         let mut commits = vec![];
         for id in &ids {

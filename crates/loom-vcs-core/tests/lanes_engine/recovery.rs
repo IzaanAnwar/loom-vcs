@@ -1,26 +1,29 @@
 //! Runs stopped between steps, and other processes acting between them.
 
+use std::time::Duration;
+
 use loom_vcs_core::lanes::backend::CopyBackend;
 use loom_vcs_core::lanes::decide::area::{AreaEntry, Logged};
 use loom_vcs_core::lanes::decide::{Found, Obstruction};
-use loom_vcs_core::lanes::engine::{Op, Step};
-use loom_vcs_core::lanes::history::History;
+use loom_vcs_core::lanes::dirty::Dirty;
+use loom_vcs_core::lanes::engine::{Op, Saved, Step};
 use loom_vcs_core::lanes::ids::{CopyId, GenId};
 use loom_vcs_core::lanes::lane::{BackendKind, Binding, LaneState};
 
-use super::fixture::{Store, run_to, text};
+use super::fixture::{Store, TestHistory, run_to, text};
+
+const BUDGET: Duration = Duration::from_secs(2);
 
 /// Runs `op` for `steps` steps, then stops it as a kill would. Returns whether it ended first.
-fn stop_after(store: &mut Store, copy: CopyId, op: Op, steps: usize) -> bool {
+fn stop_after<H: TestHistory>(store: &mut Store<H>, copy: CopyId, op: Op, steps: usize) -> bool {
     let mut lanes = store.lanes();
     let mut run = lanes.start(copy, op).unwrap();
     (0..steps).any(|_| run.step().unwrap().is_some())
 }
 
-#[test]
-fn an_update_stopped_after_any_step_is_finished_by_the_next_one() {
+fn an_update_stopped_after_any_step_is_finished_by_the_next_one<H: TestHistory>() {
     for steps in 0.. {
-        let mut store = Store::with(&[("a.txt", "1")]);
+        let mut store = Store::<H>::with(&[("a.txt", "1")]);
         let copy = store.create("main");
         store.write(copy, "mine.txt", "edit");
         store.move_change(&[("a.txt", "2")]);
@@ -40,10 +43,9 @@ fn an_update_stopped_after_any_step_is_finished_by_the_next_one() {
     }
 }
 
-#[test]
-fn a_create_or_an_archive_stopped_after_any_step_is_finished_by_the_next_one() {
+fn a_create_or_an_archive_stopped_after_any_step_is_finished_by_the_next_one<H: TestHistory>() {
     for steps in 0.. {
-        let mut store = Store::with(&[("a.txt", "1")]);
+        let mut store = Store::<H>::with(&[("a.txt", "1")]);
         let change = store.change.clone();
         let copy = store.lanes().create("main", &change).map(|(copy, _)| copy).unwrap();
         let ended = stop_after(&mut store, copy, Op::Archive, steps);
@@ -57,7 +59,7 @@ fn a_create_or_an_archive_stopped_after_any_step_is_finished_by_the_next_one() {
         }
     }
     for steps in 0.. {
-        let mut store = Store::with(&[("a.txt", "1")]);
+        let mut store = Store::<H>::with(&[("a.txt", "1")]);
         let change = store.change.clone();
         let copy = store.lanes().reserve("main", &change).unwrap();
         let ended = stop_after(&mut store, copy, Op::Create, steps);
@@ -70,9 +72,8 @@ fn a_create_or_an_archive_stopped_after_any_step_is_finished_by_the_next_one() {
     }
 }
 
-#[test]
-fn the_operation_itself_runs_after_the_publish_it_recovers() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn the_operation_itself_runs_after_the_publish_it_recovers<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     store.move_change(&[("a.txt", "2")]);
     let mut lanes = store.lanes();
@@ -90,9 +91,8 @@ fn the_operation_itself_runs_after_the_publish_it_recovers() {
 /// An update killed after its act, then the same late write lands in the generation it retired and through the name.
 /// The archive that recovers the update carries the write and chains an update that finds nothing new to publish;
 /// the archive itself still runs after that.
-#[test]
-fn the_operation_runs_after_a_recovered_publish_whose_chained_update_finds_nothing_new() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn the_operation_runs_after_a_recovered_publish_whose_chained_update_finds_nothing_new<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let old = store.lane(copy).live.unwrap().binding;
     store.move_change(&[("a.txt", "2")]);
@@ -107,9 +107,8 @@ fn the_operation_runs_after_a_recovered_publish_whose_chained_update_finds_nothi
     store.assert_no_leak(copy);
 }
 
-#[test]
-fn a_name_taken_before_the_update_is_never_moved_and_stops_the_copy() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_name_taken_before_the_update_is_never_moved_and_stops_the_copy<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let place = store.lane(copy).place;
     store.outside.take_name(&place, &[("theirs.txt", b"theirs")]).unwrap();
@@ -120,9 +119,8 @@ fn a_name_taken_before_the_update_is_never_moved_and_stops_the_copy() {
     assert_eq!(store.at_name(copy), Found::Foreign);
 }
 
-#[test]
-fn a_name_taken_during_the_publish_is_swapped_back_and_the_built_generation_retires() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_name_taken_during_the_publish_is_swapped_back_and_the_built_generation_retires<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let place = store.lane(copy).place;
     store.move_change(&[("a.txt", "2")]);
@@ -142,7 +140,7 @@ fn a_name_taken_during_the_publish_is_swapped_back_and_the_built_generation_reti
 }
 
 /// A create whose name another process takes just before its rename: the build retires, and the copy stays reserved.
-fn create_with_its_name_taken(store: &mut Store) -> CopyId {
+fn create_with_its_name_taken<H: TestHistory>(store: &mut Store<H>) -> CopyId {
     let change = store.change.clone();
     let copy = store.lanes().reserve("main", &change).unwrap();
     let place = store.lane(copy).place;
@@ -163,9 +161,8 @@ fn create_with_its_name_taken(store: &mut Store) -> CopyId {
 /// An update killed after its exchange, whose replaced generation another process then removes from the slot: no
 /// operation records the publish without the generation it retires, and a person's abandon keeps the published
 /// generation live.
-#[test]
-fn a_prior_generation_removed_after_the_exchange_stops_the_copy_until_a_person_abandons() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_prior_generation_removed_after_the_exchange_stops_the_copy_until_a_person_abandons<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let place = store.lane(copy).place;
     let old = store.lane(copy).live.unwrap().binding;
@@ -187,9 +184,8 @@ fn a_prior_generation_removed_after_the_exchange_stops_the_copy_until_a_person_a
 
 /// A name taken during a create's rename: the build retires, and the copy reports the name. Each retry while the name
 /// stays taken looks at the name before it builds, so it builds nothing.
-#[test]
-fn a_create_retried_while_its_name_is_taken_builds_nothing() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_create_retried_while_its_name_is_taken_builds_nothing<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = create_with_its_name_taken(&mut store);
     let place = store.lane(copy).place;
     let built = store.outside.area_view(&place).unwrap().built.len();
@@ -204,9 +200,8 @@ fn a_create_retried_while_its_name_is_taken_builds_nothing() {
 
 /// An archive closes a copy whose create never published: the build stays retired in its slot for a prune, the entry
 /// at the name is left where it is, and the name is free for another copy.
-#[test]
-fn a_copy_whose_create_never_published_is_archived_and_its_name_freed() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_copy_whose_create_never_published_is_archived_and_its_name_freed<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = create_with_its_name_taken(&mut store);
 
     let report = store.lanes().archive(copy).unwrap();
@@ -223,9 +218,8 @@ fn a_copy_whose_create_never_published_is_archived_and_its_name_freed() {
 /// Another process exchanges the name and the build's slot back after each act of an update. Loom acts again once;
 /// when that act is undone too, it stops and leaves the publish pending, and the next update, with nobody in the way,
 /// recovers it and publishes.
-#[test]
-fn a_publish_another_process_keeps_undoing_is_left_pending_after_one_more_act() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_publish_another_process_keeps_undoing_is_left_pending_after_one_more_act<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let place = store.lane(copy).place;
     store.move_change(&[("a.txt", "2")]);
@@ -254,9 +248,8 @@ fn a_publish_another_process_keeps_undoing_is_left_pending_after_one_more_act() 
     store.assert_no_leak(copy);
 }
 
-#[test]
-fn entries_planted_in_the_area_are_kept_backed_up_and_never_reused_as_a_slot() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn entries_planted_in_the_area_are_kept_backed_up_and_never_reused_as_a_slot<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let place = store.lane(copy).place;
     store.move_change(&[("a.txt", "2")]);
@@ -275,15 +268,15 @@ fn entries_planted_in_the_area_are_kept_backed_up_and_never_reused_as_a_slot() {
     let report = store.lanes().update(copy).unwrap();
     assert!(report.found.len() >= 3, "planted entries are reported: {report:?}");
     let trees = store.history.trees();
-    let held =
-        store.history.backups().iter().filter_map(|tree| trees.file(tree, "held.txt").unwrap().map(|f| text(f.bytes)));
+    let backups = store.history.backups();
+    let held = backups.iter().filter_map(|tree| trees.file(tree, "held.txt").unwrap().map(|f| text(f.bytes)));
     assert_eq!(held.count(), report.found.len(), "each planted entry is backed up");
 }
 
 /// A create killed after its rename, with an entry another process then planted in the slot the rename left. Returns
 /// the copy, its area and that slot.
-fn create_killed_after_its_rename_then_slot_planted() -> (Store, CopyId, Binding, GenId) {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn create_killed_after_its_rename_then_slot_planted<H: TestHistory>() -> (Store<H>, CopyId, Binding, GenId) {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let change = store.change.clone();
     let copy = store.lanes().reserve("main", &change).unwrap();
     let place = store.lane(copy).place;
@@ -296,9 +289,8 @@ fn create_killed_after_its_rename_then_slot_planted() -> (Store, CopyId, Binding
 /// A create killed after its rename, then another process plants an entry in the slot the rename left. Finishing the
 /// create finds the plant, which is a finding and not a stop: the update that recovers the create publishes in the
 /// same call, and the entry stays in its slot.
-#[test]
-fn an_update_after_a_create_that_met_a_planted_slot_publishes_in_one_call() {
-    let (mut store, copy, place, slot) = create_killed_after_its_rename_then_slot_planted();
+fn an_update_after_a_create_that_met_a_planted_slot_publishes_in_one_call<H: TestHistory>() {
+    let (mut store, copy, place, slot) = create_killed_after_its_rename_then_slot_planted::<H>();
     store.move_change(&[("a.txt", "2")]);
     let report = store.lanes().update(copy).unwrap();
     assert_eq!((report.recovered, report.obstruction), (Some(Obstruction::ForeignInSlot), None), "{report:?}");
@@ -311,9 +303,8 @@ fn an_update_after_a_create_that_met_a_planted_slot_publishes_in_one_call() {
 
 /// The same plant met by an archive: the archive recovers the create, reports the plant as a finding, and archives
 /// the copy in the same call.
-#[test]
-fn an_archive_after_a_create_that_met_a_planted_slot_archives_in_one_call() {
-    let (mut store, copy, place, slot) = create_killed_after_its_rename_then_slot_planted();
+fn an_archive_after_a_create_that_met_a_planted_slot_archives_in_one_call<H: TestHistory>() {
+    let (mut store, copy, place, slot) = create_killed_after_its_rename_then_slot_planted::<H>();
     let report = store.lanes().archive(copy).unwrap();
     assert_eq!((report.recovered, report.obstruction), (Some(Obstruction::ForeignInSlot), None), "{report:?}");
     assert_eq!(store.lane(copy).state, LaneState::Archived);
@@ -322,11 +313,27 @@ fn an_archive_after_a_create_that_met_a_planted_slot_archives_in_one_call() {
     store.assert_no_leak(copy);
 }
 
+/// The same plant met by a save: the save only records the create, and defers with the plant as its finding, since
+/// once recorded the publish is no longer pending and no later operation reports it. The next save saves.
+fn a_save_after_a_create_that_met_a_planted_slot_defers_with_the_plant_as_its_finding<H: TestHistory>() {
+    let (mut store, copy, _, _) = create_killed_after_its_rename_then_slot_planted::<H>();
+    store.write(copy, "a.txt", "2");
+    let saved = store.lanes().save(copy, &Dirty::Unknown, BUDGET).unwrap();
+    assert!(
+        matches!(&saved, Saved::Deferred { recovered: Some(Obstruction::ForeignInSlot), .. }),
+        "the plant is reported: {saved:?}"
+    );
+    assert_eq!(store.lane(copy).pending, None, "recorded");
+
+    let saved = store.lanes().save(copy, &Dirty::nothing(), BUDGET).unwrap();
+    assert!(matches!(&saved, Saved::Done(report) if report.in_history && report.recovered.is_none()), "{saved:?}");
+    assert_eq!(store.change_file("a.txt").as_deref(), Some("2"));
+}
+
 /// A backup stands for an entry's bytes: an entry that cannot be read is an error, never an empty backup. Only one gone
 /// since it was listed backs up empty.
-#[test]
-fn an_entry_that_cannot_be_read_is_an_error_and_never_an_empty_backup() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn an_entry_that_cannot_be_read_is_an_error_and_never_an_empty_backup<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let malformed = Binding { backend: BackendKind::Directory, version: 1, bytes: Box::new([1]) };
     assert!(store.backend.capture_entry(store.history.trees_mut(), &malformed).is_err());
@@ -339,9 +346,8 @@ fn an_entry_that_cannot_be_read_is_an_error_and_never_an_empty_backup() {
 
 /// Another process takes the fresh slot an archive recorded, before the archive's rename: the copy stays at its
 /// name, and the entry is kept, backed up once and reported by every run until a person clears the slot.
-#[test]
-fn an_entry_planted_in_the_slot_an_archive_names_is_kept_backed_up_and_reported() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn an_entry_planted_in_the_slot_an_archive_names_is_kept_backed_up_and_reported<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let place = store.lane(copy).place;
 
@@ -367,9 +373,8 @@ fn an_entry_planted_in_the_slot_an_archive_names_is_kept_backed_up_and_reported(
 
 /// An update leaves the replaced generation in the slot of the one now at the name, so an archive that moved the copy
 /// into its own generation's slot would meet it. Each archive takes a number never used before.
-#[test]
-fn an_archive_after_an_update_moves_the_copy_into_a_fresh_slot() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn an_archive_after_an_update_moves_the_copy_into_a_fresh_slot<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     store.move_change(&[("a.txt", "2")]);
     store.lanes().update(copy).unwrap();
@@ -388,10 +393,9 @@ fn an_archive_after_an_update_moves_the_copy_into_a_fresh_slot() {
 
 /// Kills an update or a create just before its act, then replaces the build in its slot with an entry of another
 /// process's. The next run finds the build in neither place: it drops the publish and builds again in a fresh slot.
-#[test]
-fn a_build_replaced_in_its_slot_before_the_act_is_dropped_and_built_again() {
+fn a_build_replaced_in_its_slot_before_the_act_is_dropped_and_built_again<H: TestHistory>() {
     for op in [Op::Update, Op::Create] {
-        let mut store = Store::with(&[("a.txt", "1")]);
+        let mut store = Store::<H>::with(&[("a.txt", "1")]);
         let change = store.change.clone();
         let copy = match op {
             Op::Create => store.lanes().reserve("main", &change).unwrap(),
@@ -421,9 +425,8 @@ fn a_build_replaced_in_its_slot_before_the_act_is_dropped_and_built_again() {
 
 /// A create killed before its act, whose build then left its slot, as an area on a volume a reboot clears loses it:
 /// nothing of loom's is at either place, so the next run drops the publish and builds again in a fresh slot.
-#[test]
-fn a_create_whose_build_vanished_before_the_act_builds_again() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_create_whose_build_vanished_before_the_act_builds_again<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let change = store.change.clone();
     let copy = store.lanes().reserve("main", &change).unwrap();
     let place = store.lane(copy).place;
@@ -443,9 +446,8 @@ fn a_create_whose_build_vanished_before_the_act_builds_again() {
 /// The gap between loom's last check of the slot and its exchange: an entry put in the build's slot there is carried
 /// to the name. Loom cannot tell that from a name taken after the exchange, so it reports the entry at the name and
 /// moves nothing more; the build stays the live generation, wherever the other process put it.
-#[test]
-fn a_build_replaced_between_its_check_and_the_exchange_is_reported_at_the_name() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_build_replaced_between_its_check_and_the_exchange_is_reported_at_the_name<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let place = store.lane(copy).place;
     store.move_change(&[("a.txt", "2")]);
@@ -465,3 +467,29 @@ fn a_build_replaced_between_its_check_and_the_exchange_is_reported_at_the_name()
     assert_eq!((lane.pending, lane.live.map(|live| live.id)), (None, Some(slot)));
     assert_eq!(store.read(copy, "theirs.txt").as_deref(), Some("theirs"), "nothing removed");
 }
+
+crate::on_both_histories!(
+    an_update_stopped_after_any_step_is_finished_by_the_next_one,
+    a_create_or_an_archive_stopped_after_any_step_is_finished_by_the_next_one,
+    the_operation_itself_runs_after_the_publish_it_recovers,
+    a_name_taken_before_the_update_is_never_moved_and_stops_the_copy,
+    a_name_taken_during_the_publish_is_swapped_back_and_the_built_generation_retires,
+    entries_planted_in_the_area_are_kept_backed_up_and_never_reused_as_a_slot,
+    an_entry_planted_in_the_slot_an_archive_names_is_kept_backed_up_and_reported,
+    an_archive_after_an_update_moves_the_copy_into_a_fresh_slot,
+    a_build_replaced_in_its_slot_before_the_act_is_dropped_and_built_again,
+    a_build_replaced_between_its_check_and_the_exchange_is_reported_at_the_name,
+);
+
+crate::on_memory_history!(
+    the_operation_runs_after_a_recovered_publish_whose_chained_update_finds_nothing_new,
+    a_prior_generation_removed_after_the_exchange_stops_the_copy_until_a_person_abandons,
+    a_create_retried_while_its_name_is_taken_builds_nothing,
+    a_copy_whose_create_never_published_is_archived_and_its_name_freed,
+    a_publish_another_process_keeps_undoing_is_left_pending_after_one_more_act,
+    an_update_after_a_create_that_met_a_planted_slot_publishes_in_one_call,
+    an_archive_after_a_create_that_met_a_planted_slot_archives_in_one_call,
+    a_save_after_a_create_that_met_a_planted_slot_defers_with_the_plant_as_its_finding,
+    an_entry_that_cannot_be_read_is_an_error_and_never_an_empty_backup,
+    a_create_whose_build_vanished_before_the_act_builds_again,
+);

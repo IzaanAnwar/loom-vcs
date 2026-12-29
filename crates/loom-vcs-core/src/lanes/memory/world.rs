@@ -4,9 +4,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 
-use super::trees::tree_of;
+use super::journal::Entries;
 use crate::lanes::backend::{Epoch, HeldBy, Holder};
 use crate::lanes::history::{FileBytes, Trees};
 use crate::lanes::ids::{GenId, TreeId};
@@ -267,10 +268,18 @@ pub(super) struct State {
     /// Entries and generations the backend looked at to list an area, what changed in it, or what was written: the
     /// work a sweep costs, counted.
     pub(super) visits: Cell<u64>,
+    /// Files a capture read: what a save costs, counted.
+    pub(super) reads: Cell<u64>,
+    /// Each copy's save journal, by the copy's number.
+    pub(super) journals: BTreeMap<u64, Rc<RefCell<Entries>>>,
+    /// Where each copy's journal is a file of its own instead, in a directory named for the copy's number.
+    pub(super) journal_files: Option<PathBuf>,
+    /// The tree an entry another process makes starts from: the empty tree of the history loom runs with.
+    pub(super) empty: TreeId,
 }
 
 impl State {
-    pub fn new() -> Self {
+    pub fn new(empty: TreeId) -> Self {
         Self {
             areas: BTreeMap::new(),
             generations: BTreeMap::new(),
@@ -283,6 +292,10 @@ impl State {
             scheduled: vec![],
             dirty: BTreeMap::new(),
             visits: Cell::new(0),
+            reads: Cell::new(0),
+            journals: BTreeMap::new(),
+            journal_files: None,
+            empty,
         }
     }
 
@@ -489,7 +502,7 @@ impl State {
     fn foreign_entry_owned(&mut self, files: Vec<(String, FileBytes)>) -> u64 {
         let identity = self.new_identity();
         let files = files.into_iter().map(|(path, bytes)| (path, Some(bytes))).collect();
-        self.generations.insert(identity, Generation::new(tree_of(None), files));
+        self.generations.insert(identity, Generation::new(self.empty.clone(), files));
         identity
     }
 
@@ -522,6 +535,11 @@ impl State {
 
     pub(super) fn area_of_mut(&mut self, place: &Binding) -> Result<&mut Area> {
         self.areas.get_mut(&number_of(place)?).ok_or_else(|| Error::NotFound(format!("area of {place:?}")))
+    }
+
+    /// Where the copy numbered `number` keeps its save journal, when journals are files.
+    pub(super) fn journal_dir(&self, number: u64) -> Option<PathBuf> {
+        self.journal_files.as_ref().map(|files| files.join(number.to_string()))
     }
 
     pub(super) fn generation(&self, generation: &Binding) -> Result<&Generation> {

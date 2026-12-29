@@ -20,10 +20,11 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::settings::SignBehavior;
-use jj_lib::transaction::UnpublishedOperation;
 use jj_lib::working_copy::SnapshotOptions;
 
+use super::carry::apply_capture;
 use super::place::{self, Difference, differences, files_only, on_disk};
+use super::publisher::Checked;
 use super::{Provenance, Repo, Rev, SnapshotOutcome, Writer, block_on, nested, restack, write_unique};
 use crate::engine::store_git::durable;
 use crate::error::{EngineContext as _, Error, Result};
@@ -158,7 +159,7 @@ impl Repo {
 
         let writer = self.write(provenance)?;
         let current = self.resolve(&writer.head, &Rev::WorkingCopy(name))?;
-        let tree = carry_edits(&current.tree(), base, &disk)?;
+        let tree = apply_capture(&current.tree(), base, &disk)?;
         let mut tx = writer.head.start_transaction();
         let mut change = current.clone();
         if tree.tree_ids() != current.tree().tree_ids() {
@@ -203,7 +204,7 @@ impl Repo {
     fn save_and_publish(
         &self,
         writer: Writer<'_>,
-        operation: Option<UnpublishedOperation>,
+        operation: Option<Checked>,
         files: Option<&mut TreeState>,
         state: &Path,
     ) -> Result<()> {
@@ -257,22 +258,6 @@ impl Repo {
         durable::sync_dir(state)?;
         durable::order(state)
     }
-}
-
-/// The change `current` with the edits that make `disk` differ from `base`, the files as last saved.
-fn carry_edits(current: &MergedTree, base: MergedTree, disk: &MergedTree) -> Result<MergedTree> {
-    if disk.tree_ids() == base.tree_ids() {
-        return Ok(current.clone());
-    }
-    if current.tree_ids() == base.tree_ids() {
-        return Ok(disk.clone());
-    }
-    let sides = vec![
-        (current.clone(), "current".to_string()),
-        (base, "last snapshot".to_string()),
-        (disk.clone(), "unsaved edits".to_string()),
-    ];
-    block_on(MergedTree::merge(Merge::from_vec(sides))).ctx("carrying edits onto the moved change")
 }
 
 /// Reads what is on disk into `files`. Returns whether anything is to be saved.
