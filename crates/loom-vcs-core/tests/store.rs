@@ -90,6 +90,19 @@ fn fsck_reports_a_commit_that_git_gc_could_remove() {
     assert!(report.problems.iter().any(|p| p.contains(&c.commit_id) && p.contains("git gc")), "{report:?}");
 }
 
+/// A provenance log made again after a loss is a problem fsck names: who wrote each earlier commit is unknown.
+#[test]
+fn fsck_reports_a_provenance_log_made_again_after_a_loss() {
+    let env = Env::new(BackendKind::Git);
+    let root = env.store.root_commit_id();
+    env.store.write_change(&Rev::Commit(&root), &[("f", Some(b"x"))], "c", &prov("a")).unwrap();
+    assert!(env.store.fsck(FsckDepth::Full).unwrap().problems.is_empty());
+    std::fs::remove_file(env.store.root().join("provenance.log")).unwrap();
+    env.store.write_change(&Rev::Commit(&root), &[("g", Some(b"y"))], "d", &prov("a")).unwrap();
+    let report = env.store.fsck(FsckDepth::Full).unwrap();
+    assert!(report.problems.iter().any(|p| p.contains("provenance.log was lost")), "{report:?}");
+}
+
 #[test]
 fn keep_refs_stay_bounded_and_every_commit_stays_reachable() {
     let env = env_with(KeepPolicy { max_keep_refs: 4, check_every: 1 });
@@ -141,7 +154,7 @@ fn folding_keeps_old_archive_commits_and_needs_no_keep_refs() {
 }
 
 #[test]
-fn a_closed_working_copy_is_archived_in_a_hidden_commit_that_undo_and_restore_keep() {
+fn a_closed_working_copy_is_archived_in_a_hidden_commit_that_going_back_keeps() {
     let env = Env::new(BackendKind::Git);
     let p = prov("closer");
     let wc = env.wc_path("w");
@@ -176,8 +189,10 @@ fn a_closed_working_copy_is_archived_in_a_hidden_commit_that_undo_and_restore_ke
     let info = env.store.show(&Rev::Commit(&second)).unwrap();
     assert!(info.parent_commit_ids.contains(&first), "the earlier archive stays reachable: {info:?}");
 
-    env.store.restore(&after_first, &p).unwrap();
-    assert_eq!(env.store.archive("w").unwrap().as_deref(), Some(first.as_str()));
+    // Going back changes changes, never records: the archive stays the later one, and both still read.
+    env.store.undo_to(&after_first, false, &common::NoLandings, &p).unwrap();
+    assert_eq!(env.store.archive("w").unwrap().as_deref(), Some(second.as_str()));
+    assert_eq!(env.store.read_file(&Rev::Commit(&first), ".env").unwrap().unwrap(), b"SECRET=1\n");
     let reopened = env.reopen();
     assert_eq!(reopened.read_file(&Rev::Commit(&second), "late.txt").unwrap().unwrap(), b"l\n");
     assert_consistent(&reopened);

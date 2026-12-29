@@ -10,7 +10,7 @@ use loom_vcs_core::lanes::history::{ChangeTree, File, History};
 use loom_vcs_core::lanes::ids::{ChangeId, GenId};
 use loom_vcs_core::lanes::memory::{Costs, tree_from};
 
-use super::fixture::Store;
+use super::fixture::{MemoryStore, Store, TestHistory};
 
 /// What one update of one copy may write: a few paths through the lane tries and a few tree edits.
 const UPDATE_BYTES: u64 = 96 * 1024;
@@ -34,7 +34,7 @@ const PLANTED_FROM: u64 = 1 << 40;
 
 /// What one update of one copy costs in a store of `population`, and the backend's visits.
 fn cost_of_one_update(population: &Population) -> (Costs, u64) {
-    let mut store = Store::with(&[]);
+    let mut store = MemoryStore::with(&[]);
     let file = |n: usize| (format!("src/{:03}/{n}.rs", n % 997), File::normal(&b"fn main() {}"[..]));
     let base = tree_from(store.history.nodes_mut(), (0..population.files).map(file).collect()).unwrap();
     let change = store.change.clone();
@@ -77,7 +77,7 @@ fn cost_of_one_update(population: &Population) -> (Costs, u64) {
 
 /// Retires `count` generations of a copy of their own, writes into each after it retired, and prunes them all: what a
 /// prune freed is never looked at again, however much was written into it.
-fn prune_written_generations(store: &mut Store, count: usize) {
+fn prune_written_generations(store: &mut MemoryStore, count: usize) {
     let pruned = store.create("pruned");
     for n in 0..count {
         store.write(pruned, "src/002/2.rs", &format!("pruned {n}"));
@@ -98,7 +98,8 @@ fn prune_written_generations(store: &mut Store, count: usize) {
 /// room for that and for nothing that grows with the store. An update captures only the retired generations written
 /// since the last one, and its sweep looks only at what changed in the area: the same entries with 3 or 300 retired
 /// generations, with 3 or 300 pruned after being written, with 0 or 1,000 foreign ones, and beside 0 or 100 other
-/// copies written into.
+/// copies written into. Counted on the memory history, the reference cost model; a real store's costs are measured
+/// by its benchmark.
 #[test]
 fn an_update_costs_the_same_in_a_store_a_thousand_times_larger() {
     let small_population = Population { files: 1_000, copies: 10, retired: 3, foreign: 0, written: 0 };
@@ -114,9 +115,8 @@ fn an_update_costs_the_same_in_a_store_a_thousand_times_larger() {
     assert!(large.new_bytes <= UPDATE_BYTES, "{} new bytes", large.new_bytes);
 }
 
-#[test]
-fn a_file_larger_than_a_lane_field_is_captured_published_and_read_back() {
-    let mut store = Store::with(&[("a.txt", "1")]);
+fn a_file_larger_than_a_lane_field_is_captured_published_and_read_back<H: TestHistory>() {
+    let mut store = Store::<H>::with(&[("a.txt", "1")]);
     let copy = store.create("main");
     let large = "x".repeat(LARGE_FILE);
     store.write(copy, "large.bin", &large);
@@ -128,3 +128,5 @@ fn a_file_larger_than_a_lane_field_is_captured_published_and_read_back() {
     assert_eq!(store.read(copy, "large.bin").as_deref(), Some(large.as_str()));
     assert_eq!(store.read(copy, "a.txt").as_deref(), Some("2"));
 }
+
+crate::on_both_histories!(a_file_larger_than_a_lane_field_is_captured_published_and_read_back);

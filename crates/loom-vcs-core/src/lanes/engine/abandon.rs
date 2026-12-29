@@ -17,7 +17,7 @@ use crate::{Error, Result};
 /// the live one, for an archive to close; with none there, the copy is archived and its name is free again.
 pub(super) fn abandon(history: &mut dyn History, backend: &mut dyn CopyBackend, copy: CopyId) -> Result<Report> {
     let place = lane_at(history, copy)?.place;
-    let _lock = backend.lock_copy(&place)?;
+    let _lock = backend.lock_copy(&place, None)?;
     let mut report = Report::default();
     for found in area::sweep(history, backend, copy)? {
         if let Some(tree) = &found.backup {

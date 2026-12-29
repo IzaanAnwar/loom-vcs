@@ -22,6 +22,7 @@
 //! A remote on another machine, on any git host, is reached over HTTPS or SSH with the person's own login and keys,
 //! as `crate::network` describes. These rules hold the same for every host.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use jj_lib::backend::CommitId;
@@ -29,10 +30,11 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::RefTarget;
 use jj_lib::ref_name::{GitRefName, GitRefNameBuf};
 use jj_lib::repo::Repo as _;
+use jj_lib::view::View;
 
 use crate::engine::model::{Provenance, Repo, Rev, block_on};
-use crate::engine::store_git::durable;
 use crate::engine::store_git::import_check::check_new_trees;
+use crate::engine::store_git::{GitStore, durable};
 use crate::error::{EngineContext as _, Error, Result};
 use crate::fault::kill_point;
 use crate::git_cmd;
@@ -40,6 +42,9 @@ use crate::network::{Access, Endpoint};
 
 /// Branches loom-vcs never pushes to, whatever the caller asks.
 pub const ALWAYS_PROTECTED: &[&str] = &["main", "master", "trunk", "release"];
+
+/// Where the push records live, as `<address>/<branch>/{sent,sending,theirs}`.
+const PUSHES: &str = "refs/loom-vcs/pushes/";
 
 /// Bare repositories on this disk the store may fetch from and push to, one canonical path per line.
 const LOCAL_REMOTES_FILE: &str = "local-remotes";
@@ -82,7 +87,7 @@ impl Remote<'_> {
 
     /// What this store recorded of its pushes to `branch` is under this.
     fn pushes(&self, branch: &str) -> String {
-        format!("refs/loom-vcs/pushes/{}/{}/", key(self.address.as_bytes()), key(branch.as_bytes()))
+        format!("{PUSHES}{}/{}/", key(self.address.as_bytes()), key(branch.as_bytes()))
     }
 
     /// git repeats the address in its messages, which end up in logs and in front of people. A failure of the login
@@ -95,6 +100,32 @@ impl Remote<'_> {
             None => Error::Engine { context: what, message },
         }
     }
+}
+
+/// The heads of the remote branches in `view` that this store did not push last: someone else's work, which no write
+/// may rewrite. A branch whose head is the one this store last sent there is a branch it published, and stays its to
+/// rewrite. The push records are kept per address and the view's tracking refs per remote name, so a branch is matched
+/// by its name.
+pub(in crate::engine) fn others_heads(store: &GitStore, view: &View) -> Result<Vec<CommitId>> {
+    let tracking: Vec<(&str, &CommitId)> = view
+        .git_refs()
+        .iter()
+        .filter_map(|(name, target)| {
+            let (_, branch) = name.as_str().strip_prefix("refs/remotes/")?.split_once('/')?;
+            Some(target.adds().flatten().map(move |id| (branch, id)))
+        })
+        .flatten()
+        .collect();
+    if tracking.is_empty() {
+        return Ok(vec![]);
+    }
+    let sent: HashSet<(String, CommitId)> = store
+        .refs(PUSHES)?
+        .into_iter()
+        .filter_map(|(name, id)| Some((name.split_once('/')?.1.strip_suffix("/sent")?.to_string(), id)))
+        .collect();
+    let others = tracking.into_iter().filter(|(branch, id)| !sent.contains(&(key(branch.as_bytes()), (*id).clone())));
+    Ok(others.map(|(_, id)| id.clone()).collect())
 }
 
 /// A name as one component of a ref. Distinct names stay distinct files where case does not count, `topic` and
@@ -311,8 +342,8 @@ impl Repo {
                 theirs.push(id.clone());
             }
         }
-        store.keep_imported(&theirs)?;
         let writer = self.write(provenance)?;
+        store.keep_imported(&theirs)?;
         let mut tx = writer.head.start_transaction();
         for id in &theirs {
             let commit = writer.head.store().get_commit(id).ctx("reading a fetched commit")?;

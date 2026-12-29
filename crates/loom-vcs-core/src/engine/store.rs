@@ -14,9 +14,10 @@ pub enum BackendKind {
 /// How much a consistency check reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsckDepth {
-    /// Operation heads, the newest operations and the commits their views name.
+    /// The head, the root of its records, the newest operations and the commits their views name.
     Sample,
-    /// Every operation, every view, and every object reachable from them.
+    /// Every operation, every view, and every object reachable from them; every record node and every tree the records
+    /// name; and the operations nothing names.
     Full,
     /// As `Full`, and the commit index is rebuilt from the operation log.
     Reindex,
@@ -28,6 +29,9 @@ pub struct FsckReport {
     pub operations: u64,
     pub commits: u64,
     pub problems: Vec<String>,
+    /// Operations in the store that the head's history does not name: what a write cut short between writing its
+    /// operation and naming it left. Never read; listed by a full check.
+    pub unnamed_operations: Vec<String>,
 }
 
 /// Hands jj a backend the store keeps a handle to: jj's repository loader takes ownership of a boxed backend, while

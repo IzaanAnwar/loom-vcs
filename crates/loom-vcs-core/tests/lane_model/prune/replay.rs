@@ -1,5 +1,5 @@
 //! Paths the prune model found in its replay mode, run again through the engine's stepped prune over the memory
-//! backend, so the model cannot drift from the code it stands for.
+//! backend, on the memory history and on a real store, so the model cannot drift from the code it stands for.
 //!
 //! The model takes one system call per step, the engine one backend call per step, so the two meet where an engine
 //! step begins, and at the backend's read and root hooks. The engine runs its step when the model leaves the system
@@ -15,7 +15,6 @@ use loom_vcs_core::lanes::decide::area::AreaEntry;
 use loom_vcs_core::lanes::engine::{
     Disposition, Kept as EngineKept, PausedPrune, PruneOptions, PruneStep, Pruning, prune,
 };
-use loom_vcs_core::lanes::history::History;
 use loom_vcs_core::lanes::ids::{CopyId, GenId, TreeId};
 use loom_vcs_core::lanes::lane::Binding;
 use loom_vcs_core::lanes::memory::{Act, During};
@@ -26,7 +25,7 @@ use super::{
     Scenario, Spot, State,
 };
 use crate::divergence::{Divergence, agree};
-use crate::fixture::Store;
+use crate::fixture::{Store, TestHistory};
 
 /// The model's files by the memory backend's paths: the two it saved, the plant, the ignored file and the cache entry.
 const FILES: [(Name, &str); 5] = [(NAME_A, "a"), (NAME_C, "d/c"), (NAME_P, "p"), (NAME_I, "i"), (NAME_K, "k")];
@@ -34,8 +33,11 @@ const THEIRS: &[u8] = b"theirs";
 
 /// Replays `path` from its first state. A harness fault, a path the replay cannot follow, panics with the path's
 /// steps; a difference between the engine and the model is the `Divergence`.
-pub fn replay(scenario: Scenario, path: &[(State, Option<Action>)]) -> Result<(), Divergence<PruneStep>> {
-    let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay_path(scenario, path)));
+pub fn replay<H: TestHistory>(
+    scenario: Scenario,
+    path: &[(State, Option<Action>)],
+) -> Result<(), Divergence<PruneStep>> {
+    let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay_path::<H>(scenario, path)));
     replayed.unwrap_or_else(|cause| {
         let cause =
             cause.downcast_ref::<String>().cloned().or_else(|| cause.downcast_ref::<&str>().map(|s| s.to_string()));
@@ -43,8 +45,11 @@ pub fn replay(scenario: Scenario, path: &[(State, Option<Action>)]) -> Result<()
     })
 }
 
-fn replay_path(scenario: Scenario, path: &[(State, Option<Action>)]) -> Result<(), Divergence<PruneStep>> {
-    let mut replay = Replay::new(scenario);
+fn replay_path<H: TestHistory>(
+    scenario: Scenario,
+    path: &[(State, Option<Action>)],
+) -> Result<(), Divergence<PruneStep>> {
+    let mut replay = Replay::<H>::new(scenario);
     replay.check(&path[0].0)?;
     for (n, pair) in path.windows(2).enumerate() {
         let [(before, Some(action)), (after, _)] = pair else { unreachable!("each state but the last has an action") };
@@ -67,8 +72,8 @@ pub fn describe(path: &[(State, Option<Action>)]) -> String {
     lines.join("\n")
 }
 
-struct Replay {
-    store: Store,
+struct Replay<H: TestHistory> {
+    store: Store<H>,
     copy: CopyId,
     place: Binding,
     generation: GenId,
@@ -81,14 +86,14 @@ struct Replay {
     /// The engine's last capture for each of the model's.
     captures: BTreeMap<u8, TreeId>,
     /// Backups the setup made, before the model's first state.
-    setup_backups: usize,
+    setup_backups: Vec<TreeId>,
 }
 
-impl Replay {
+impl<H: TestHistory> Replay<H> {
     /// A retired generation whose files were written since its last capture: the model's first state.
     fn new(scenario: Scenario) -> Self {
         let (saved, unsaved) = (bytes((0, 0)), bytes((1, 1)));
-        let mut store = Store::with(&[("a", &saved), ("d/c", &saved)]);
+        let mut store = Store::<H>::with(&[("a", &saved), ("d/c", &saved)]);
         store.backend.ignore("i");
         store.backend.cache("k");
         let copy = store.create("copy");
@@ -101,7 +106,7 @@ impl Replay {
             let report = prune(&mut store.history, &mut store.backend, copy, PruneOptions::default()).unwrap();
             assert!(report.generations.iter().all(|g| g.disposition == Disposition::Freed), "{report:?}");
         }
-        let setup_backups = store.history.backups().len();
+        let setup_backups = store.history.backups();
         let old = store.lane(copy).live.expect("a live generation").binding;
         store.move_change(&[("a", &saved), ("d/c", &saved), ("x", "moved")]);
         assert!(store.lanes().update(copy).unwrap().published);
@@ -239,7 +244,8 @@ impl Replay {
         let engine_change: BTreeMap<&str, String> =
             FILES.iter().filter_map(|(_, path)| change(path).map(|b| (*path, b))).collect();
         self.agree("change", model_change, engine_change)?;
-        let model_backups: Vec<String> = model.backups.iter().map(|b| bytes(*b)).collect();
+        let mut model_backups: Vec<String> = model.backups.iter().map(|b| bytes(*b)).collect();
+        model_backups.sort();
         self.agree("backups", model_backups, self.engine_backups())?;
         let Some(record) = record else { return Ok(()) };
         let engine = record.last_capture;
@@ -297,12 +303,19 @@ impl Replay {
         (slot, theirs.iter().filter(|entry| **entry == AreaEntry::Prune).count())
     }
 
-    /// The ignored file in each backup, oldest first.
+    /// The ignored file in each backup made since the setup, sorted: a real store lists its backups by what they back
+    /// up, not by when.
     fn engine_backups(&self) -> Vec<String> {
         let trees = self.store.history.trees();
-        let backups = self.store.history.backups().iter().skip(self.setup_backups);
-        let ignored = backups.filter_map(|tree| trees.file(tree, "i").unwrap());
-        ignored.map(|file| text(&file.bytes)).collect()
+        let mut backups = self.store.history.backups();
+        for made in &self.setup_backups {
+            let at = backups.iter().position(|tree| tree == made).expect("a store keeps the setup's backups");
+            backups.remove(at);
+        }
+        let ignored = backups.iter().filter_map(|tree| trees.file(tree, "i").unwrap());
+        let mut ignored: Vec<String> = ignored.map(|file| text(&file.bytes)).collect();
+        ignored.sort();
+        ignored
     }
 
     fn engine_files(&self) -> BTreeMap<&'static str, String> {

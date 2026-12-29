@@ -2,8 +2,11 @@
 //! processes that take a copy's name, plant entries in its area or move a generation away, and holders.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::time::Instant;
 
+use super::trees::tree_of;
 use super::world::{Act, AreaView, During, State};
 use crate::Result;
 use crate::lanes::backend::{
@@ -14,6 +17,7 @@ use crate::lanes::decide::prune::{Left, Location};
 use crate::lanes::decide::recovery::Evidence;
 use crate::lanes::history::{FileBytes, Trees};
 use crate::lanes::ids::{CopyId, GenId, TreeId};
+use crate::lanes::journal::Journal;
 use crate::lanes::lane::{Binding, Gen, Pending, Retired};
 
 /// Generations in memory over base trees that are never enumerated, published by swapping entries between places.
@@ -22,13 +26,25 @@ pub struct MemoryBackend {
 }
 
 impl MemoryBackend {
+    /// A backend over the memory history's trees.
     pub fn new() -> Self {
-        Self { state: Rc::new(RefCell::new(State::new())) }
+        Self { state: Rc::new(RefCell::new(State::new(tree_of(None)))) }
+    }
+
+    /// A backend over the trees of another history: what other processes make in it starts from that history's
+    /// empty tree.
+    pub fn over(trees: &mut dyn Trees) -> Result<Self> {
+        Ok(Self { state: Rc::new(RefCell::new(State::new(trees.empty_tree()?))) })
     }
 
     /// Paths under `prefix` are ignored: carried to new generations, never put in the change's tree.
     pub fn ignore(&mut self, prefix: &str) {
         self.state.borrow_mut().ignore(prefix);
+    }
+
+    /// Keeps each copy's save journal in a file under `dir`, as a backend on disk does, instead of in memory.
+    pub fn journals_in(&mut self, dir: &std::path::Path) {
+        self.state.borrow_mut().journal_files = Some(dir.to_path_buf());
     }
 
     /// Paths under `prefix` are a declared cache: ignored, and listed but never read by a prune.
@@ -44,6 +60,11 @@ impl MemoryBackend {
     /// Entries and generations looked at so far to list areas, what changed in them, and what was written.
     pub fn visits(&self) -> u64 {
         self.state.borrow().visits.get()
+    }
+
+    /// Files captures read so far.
+    pub fn reads(&self) -> u64 {
+        self.state.borrow().reads.get()
     }
 }
 
@@ -170,8 +191,16 @@ impl CopyBackend for MemoryBackend {
         self.state.borrow_mut().place_for(copy, name)
     }
 
-    fn lock_copy(&mut self, place: &Binding) -> Result<Box<dyn CopyLock>> {
-        self.state.borrow_mut().lock_copy(place)
+    fn lock_copy(&mut self, place: &Binding, until: Option<Instant>) -> Result<Box<dyn CopyLock>> {
+        self.state.borrow_mut().lock_copy(place, until)
+    }
+
+    fn make_journal(&mut self, place: &Binding) -> Result<()> {
+        self.state.borrow_mut().make_journal(place)
+    }
+
+    fn journal(&mut self, place: &Binding, until: Option<Instant>) -> Result<Box<dyn Journal>> {
+        self.state.borrow_mut().journal(place, until)
     }
 
     fn build(
@@ -203,6 +232,16 @@ impl CopyBackend for MemoryBackend {
 
     fn observe_name(&mut self, place: &Binding, live: Option<&Gen>) -> Result<Found> {
         self.state.borrow_mut().observe_name(place, live)
+    }
+
+    fn capture_paths(
+        &mut self,
+        trees: &mut dyn Trees,
+        generation: &Gen,
+        since: &TreeId,
+        paths: &BTreeSet<String>,
+    ) -> Result<TreeId> {
+        self.state.borrow_mut().capture_paths(trees, generation, since, paths)
     }
 
     fn entry_at_name(&self, place: &Binding) -> Result<Option<Binding>> {

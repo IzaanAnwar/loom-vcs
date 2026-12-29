@@ -34,20 +34,27 @@ counted_id!(
     GenId
 );
 
+/// The longest operation identifier: never stored, it may name both a write and the history's operation.
+pub const MAX_OP_ID_LEN: usize = 128;
+
 macro_rules! content_id {
     ($(#[$doc:meta])* $name:ident) => {
+        content_id!($(#[$doc])* $name, MAX_CONTENT_ID_LEN);
+    };
+    ($(#[$doc:meta])* $name:ident, $max:ident) => {
         $(#[$doc])*
         #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(Box<[u8]>);
 
         impl $name {
-            /// Wraps a history's identifier, refusing an empty one or one longer than [`MAX_CONTENT_ID_LEN`].
+            #[doc = concat!("Wraps a history's identifier, refusing an empty one or one longer than [`", stringify!($max), "`].")]
             pub fn new(bytes: &[u8]) -> Result<Self> {
-                if bytes.is_empty() || bytes.len() > MAX_CONTENT_ID_LEN {
+                if bytes.is_empty() || bytes.len() > $max {
                     return Err(Error::Refused(format!(
-                        "{} of {} bytes (1 to {MAX_CONTENT_ID_LEN} allowed)",
+                        "{} of {} bytes (1 to {} allowed)",
                         stringify!($name),
-                        bytes.len()
+                        bytes.len(),
+                        $max
                     )));
                 }
                 Ok(Self(bytes.into()))
@@ -79,8 +86,9 @@ content_id!(
     TreeId
 );
 content_id!(
-    /// An operation in the history's log.
-    OpId
+    /// A head of the history: what it needs to read at that head again and to tell whether it is still current.
+    OpId,
+    MAX_OP_ID_LEN
 );
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
