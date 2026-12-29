@@ -951,3 +951,22 @@ fn an_undo_of_one_actors_changes_refuses_while_who_wrote_them_is_unknown() {
         assert_eq!(repo.head().unwrap().op_id().hex(), head, "{damage}: nothing was written");
     }
 }
+
+/// A commit after the log was lost writes a log again, and that log does not vouch for what came before it: an undo of
+/// one actor's changes still refuses, rather than taking the older changes as someone else's.
+#[test]
+fn an_undo_of_one_actors_changes_refuses_after_a_commit_wrote_its_lost_log_again() {
+    let f = Fixture::new();
+    let t0 = f.trunk();
+    let before = f.head_op();
+    f.change_on(&t0, "a.txt");
+    let root = f._dir.path().join("store");
+    std::fs::remove_file(root.join("provenance.log")).unwrap();
+    f.change_on(&t0, "b.txt");
+
+    let repo = Repo::open(&root, &options()).unwrap();
+    let head = repo.head().unwrap().op_id().hex();
+    let undone = repo.undo_to(&before, false, &Landings::default(), &actor("a"));
+    assert!(matches!(&undone, Err(crate::Error::Refused(why)) if why.contains("--any-actor")), "{undone:?}");
+    assert_eq!(repo.head().unwrap().op_id().hex(), head, "nothing was written");
+}

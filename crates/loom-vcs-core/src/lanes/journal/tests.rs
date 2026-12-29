@@ -335,12 +335,19 @@ fn a_read_that_cannot_reset_the_journal_walks_and_clears_nothing() {
 }
 
 /// A link in place of the journal's directory is refused: an append through it fails, and a read through it walks.
-#[cfg(unix)]
+/// On Windows the link is a junction, which anyone may make.
 #[test]
 fn a_link_in_place_of_the_journal_directory_is_refused() {
     let (root, dir) = journal_dir();
     let link = root.path().join("link");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&dir, &link).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&dir).output();
+        let made = made.unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
     let mut journal = FileJournal::at(&link);
     assert!(journal.append(&paths(1, &["a.txt"])).is_err());
     assert_eq!(journal.open().unwrap().through.journal, None);
@@ -497,27 +504,35 @@ fn a_held_lock_pins_the_journal_directory_and_its_parent() {
     assert!(removed.is_err(), "the directory was removed while held");
 }
 
-/// Every system loom-vcs ships on names its boot, the same each time it is asked. On Windows the count in the name is
-/// the one another process reads from the registry, and the boot loader's identifier follows it.
+/// Every system loom-vcs ships on names its boot, the same each time it is asked.
 #[test]
 fn every_shipped_system_names_its_boot_the_same_each_time() {
     let boot = boot_id();
     assert!(!boot.is_empty(), "the boot is not named");
     assert_eq!(boot, boot_id());
-    #[cfg(windows)]
-    {
-        let key = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters";
-        let out = std::process::Command::new("reg").args(["query", key, "/v", "BootId"]).output().unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let line =
-            text.lines().find(|line| line.trim_start().starts_with("BootId")).unwrap_or_else(|| panic!("{text}"));
-        let hex = line.split_whitespace().last().unwrap().trim_start_matches("0x");
-        let count = u32::from_str_radix(hex, 16).unwrap();
-        let name = String::from_utf8(boot).unwrap();
-        let (counted, identifier) = name.split_once('-').unwrap();
-        assert_eq!(counted, count.to_string(), "{name}");
-        assert_eq!(identifier.len(), 32, "the boot loader's identifier is missing: {name}");
+}
+
+/// Windows names its boot by 128 random bits in a volatile registry key. Windows keeps such a key in memory only, so
+/// the name cannot outlive the boot. Another process reads the same name.
+#[cfg(windows)]
+#[test]
+fn windows_names_its_boot_by_a_volatile_key_that_every_process_reads_alike() {
+    let boot = String::from_utf8(boot_id()).unwrap();
+    assert_eq!(boot.len(), 32, "{boot:?}");
+    let reg = |args: &[&str]| std::process::Command::new("reg").args(args).output().unwrap();
+    let key = r"HKCU\Software\loom-vcs-boot";
+    let read = reg(&["query", key, "/v", "id"]);
+    let text = String::from_utf8_lossy(&read.stdout).into_owned();
+    let named =
+        text.lines().find(|line| line.trim_start().starts_with("id ")).and_then(|line| line.split_whitespace().last());
+    assert_eq!(named, Some(boot.as_str()), "another process reads: {text}");
+    // A volatile key may have no child kept on disk, which is what `reg add` makes.
+    let child = format!(r"{key}\probe");
+    let added = reg(&["add", &child, "/f"]);
+    if added.status.success() {
+        reg(&["delete", &child, "/f"]);
     }
+    assert!(!added.status.success(), "the key is kept on disk, so the name could outlive the boot");
 }
 
 /// A directory flush reaches the disk on every platform, and one whose directory is gone flushes the nearest above.
@@ -528,11 +543,11 @@ fn a_directory_flush_works_on_every_platform_even_once_the_directory_is_gone() {
     sync_path(&dir.join("gone").join("deeper"), Flush::Sync).unwrap();
 }
 
-/// An append that cannot reach the journal, here for want of permission on its directory or on the file, fails or
-/// leaves the journal reading as `Unknown`; it never reports success with nothing written.
+/// An append that cannot reach the journal, here for want of permission on its directory or on the file, fails. Where
+/// the directory still lets it, it also takes the journal's trust away, so the journal reads as `Unknown`.
 #[cfg(unix)]
 #[test]
-fn an_append_that_cannot_reach_its_journal_fails_or_leaves_unknown() {
+fn an_append_that_cannot_reach_its_journal_fails_and_takes_its_trust_where_it_can() {
     use std::os::unix::fs::PermissionsExt as _;
     let set = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     for target in ["", JOURNAL] {
@@ -542,7 +557,10 @@ fn an_append_that_cannot_reach_its_journal_fails_or_leaves_unknown() {
         set(&path, 0o000);
         let appended = FileJournal::at(&dir).until(soon()).append(&paths(1, &["f.txt"]));
         set(&path, was);
-        assert!(appended.is_err() || covers(&dir, "f.txt"), "{target:?} unreadable: {appended:?}");
+        assert!(appended.is_err(), "{target:?} unreadable: the append reported success");
+        if target == JOURNAL {
+            assert!(covers(&dir, "f.txt"), "the journal unreadable: its token stayed");
+        }
     }
 }
 
