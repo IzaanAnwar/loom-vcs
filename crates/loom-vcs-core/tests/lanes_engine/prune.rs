@@ -620,6 +620,18 @@ fn a_cache_only_directory_is_set_aside_whole_and_its_tree_removed_by_the_next_ru
     assert_eq!(set_aside(&place), vec![], "the next run removes its tree");
 }
 
+/// A descriptor a process keeps only as a Mach fileport is a holder, so the scan lists fileports too.
+#[cfg(all(target_os = "macos", feature = "test-fault"))]
+#[test]
+fn a_file_held_only_through_a_fileport_keeps_its_generation() {
+    let (mut store, copy, old) = retired_one::<crate::on_disk::Directory>();
+    let file = store.outside.generation(&old).join("late.txt");
+    let holder = crate::on_disk::Holder::start("fileport", &file, &[]);
+    let kept = one(&mut store, copy);
+    drop(holder);
+    assert_eq!(kept.disposition, Disposition::Kept(Kept::HeldBy), "{kept:?}");
+}
+
 /// A set-aside area lost between runs takes what it held with it: the next run says how many recorded entries went,
 /// once.
 #[cfg(unix)]

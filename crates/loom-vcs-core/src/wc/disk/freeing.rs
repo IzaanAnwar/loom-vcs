@@ -520,6 +520,25 @@ mod tests {
         drop(lingering);
     }
 
+    /// The proof freeing rests on in the temporary folder's volume, in the words a job's expectation uses: `lease`,
+    /// `scan`, or `unproven:` and why.
+    fn judged(dir: &Path) -> String {
+        match grants_leases(dir).unwrap() {
+            true => "lease".into(),
+            false => "scan".into(),
+        }
+    }
+
+    /// A job that puts the temporary folder on a volume names what freeing may rest on there; a local volume rests on
+    /// a lease on Linux and on the scan on macOS.
+    #[test]
+    fn the_temporary_folder_s_volume_is_judged_as_the_job_expects() {
+        let local = if cfg!(target_os = "linux") { "lease" } else { "scan" };
+        let expected = std::env::var("LOOM_VCS_TEST_VOLUME").unwrap_or_else(|_| local.into());
+        let scratch = tempfile::tempdir().unwrap();
+        assert_eq!(judged(scratch.path()), expected, "{}", scratch.path().display());
+    }
+
     /// Linux grants a lease on the test volumes and refuses it to a writer and a writable mapping; macOS refuses
     /// every lease to an ordinary process, which the probe reads as a volume without leases.
     #[test]

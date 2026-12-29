@@ -5,7 +5,7 @@
 //! process would, for tests of what loom does while something else uses a generation.
 //!
 //! Usage: loom-vcs-lane-child <scratch> <create|update|archive|prune> <copy>
-//!        loom-vcs-lane-child hold <cwd|descriptor|map|write|hidden> <path> [bytes]
+//!        loom-vcs-lane-child hold <cwd|descriptor|map|write|hidden|fileport> <path> [bytes]
 //!
 //! `<scratch>` holds the journal `history`, the copies' folder `copies` and their areas' folder `areas`.
 
@@ -26,7 +26,7 @@ fn main() {
         }
         _ => {
             eprintln!("usage: loom-vcs-lane-child <scratch> <create|update|archive|prune> <copy>");
-            eprintln!("       loom-vcs-lane-child hold <cwd|descriptor|map|write|hidden> <path> [bytes]");
+            eprintln!("       loom-vcs-lane-child hold <cwd|descriptor|map|write|hidden|fileport> <path> [bytes]");
             std::process::exit(2);
         }
     };
@@ -45,8 +45,9 @@ mod holding {
 
     /// `cwd` works in `path`, `descriptor` keeps it open, `map` maps it shared and read only, `write` maps it shared
     /// and writable and writes `bytes` at its start through the mapping, and `hidden` does as `write` from a process
-    /// that made itself non-dumpable, whose descriptors and mappings the kernel lists to no other process. Says `held`
-    /// once it holds; then writes each line it reads at the start of a writable mapping, and says `wrote`.
+    /// that made itself non-dumpable, whose descriptors and mappings the kernel lists to no other process. `fileport`
+    /// opens it for writing and keeps it only as a macOS fileport, with no descriptor. Says `held` once it holds; then
+    /// writes each line it reads at the start of a writable mapping, and says `wrote`.
     pub fn hold(how: &str, path: &Path, bytes: Option<&String>) -> io::Result<()> {
         if how == "hidden" {
             hide()?;
@@ -58,6 +59,10 @@ mod holding {
                 None
             }
             "descriptor" => Some(std::fs::File::open(path)?),
+            "fileport" => {
+                keep_as_fileport(path)?;
+                None
+            }
             "map" | "write" | "hidden" => {
                 writable = map(path, how != "map", bytes.map(String::as_bytes))?;
                 None
@@ -110,6 +115,26 @@ mod holding {
             writable.write(bytes);
         }
         Ok(Some(writable))
+    }
+
+    /// Opens `path` for writing, makes a fileport of the descriptor and closes it. The port stays until the process
+    /// exits.
+    #[cfg(target_os = "macos")]
+    fn keep_as_fileport(path: &Path) -> io::Result<()> {
+        unsafe extern "C" {
+            fn fileport_makeport(fd: libc::c_int, port: *mut u32) -> libc::c_int;
+        }
+        let file = std::fs::OpenOptions::new().write(true).open(path)?;
+        let mut port = 0u32;
+        if unsafe { fileport_makeport(file.as_raw_fd(), &raw mut port) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn keep_as_fileport(_: &Path) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "only macOS has fileports"))
     }
 
     #[cfg(target_os = "linux")]
