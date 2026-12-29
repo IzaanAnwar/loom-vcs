@@ -136,6 +136,14 @@ impl Dir {
         owned(unsafe { libc::openat(self.fd(), name.as_ptr(), flags) }).map(std::fs::File::from)
     }
 
+    /// Creates the empty file `name`, which must not exist, open only for reading.
+    pub fn create_empty_at(&self, name: &CStr, mode: libc::mode_t) -> io::Result<std::fs::File> {
+        let flags =
+            libc::O_RDONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        owned(unsafe { libc::openat(self.fd(), name.as_ptr(), flags, libc::c_uint::from(mode)) })
+            .map(std::fs::File::from)
+    }
+
     /// Creates the file `name`, which must not exist, holding `bytes`.
     pub fn create_file_at(&self, name: &CStr, bytes: &[u8], mode: libc::mode_t) -> io::Result<std::fs::File> {
         use std::io::Write;

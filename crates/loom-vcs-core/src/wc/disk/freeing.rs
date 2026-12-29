@@ -373,51 +373,57 @@ pub fn grants_leases(area: &Path) -> Result<bool> {
     let dir = Dir::open(area)?;
     let name = sys::cstring(format!(".new-lease-{}", area::random_hex()?).as_bytes())?;
     let io = |e| Error::io("try a write lease")(e);
-    drop(dir.create_file_at(&name, b"lease", 0o600).map_err(io)?);
+    let created = dir.create_empty_at(&name, 0o600).map_err(io)?;
     let path = area.join(name.to_string_lossy().as_ref());
-    let tried = try_leases(&dir, &name, &path);
+    let tried = try_leases(created, &path);
     let removed = dir.unlink_at(&name);
     let grants = tried.map_err(io)?;
     removed.map_err(io)?;
     Ok(grants)
 }
 
-fn try_leases(dir: &Dir, name: &CStr, path: &Path) -> io::Result<bool> {
-    // `None` where the volume or the kernel gives no leases at all.
-    let lease = || -> io::Result<Option<(bool, std::fs::File)>> {
-        let file = dir.open_file_at(name)?;
-        match sys::take_write_lease(&file) {
-            Ok(granted) => Ok(Some((granted, file))),
-            Err(e) if unsupported(&e) => Ok(None),
-            Err(e) => Err(e),
-        }
-    };
-    let granted = |taken: Option<(bool, std::fs::File)>| taken.is_some_and(|(granted, _)| granted);
-    if !granted(lease()?) {
+/// Every lease that must be granted is asked for on `created`, the file's only open description, before anything
+/// opens it again: a child another thread spawns meanwhile holds a copy of each descriptor until its exec, and a copy
+/// of another description would read as a holder.
+fn try_leases(created: std::fs::File, path: &Path) -> io::Result<bool> {
+    match sys::take_write_lease(&created) {
+        Ok(true) => {}
+        Ok(false) => return Ok(false),
+        Err(e) if unsupported(&e) => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    if !breaks_are_seen(&created, path)? {
         return Ok(false);
     }
-    let writer = std::fs::OpenOptions::new().write(true).open(path)?;
-    let refused_to_a_writer = !granted(lease()?);
+    drop(created);
+    // From here each lease must be refused, which a lingering copy cannot turn into a grant.
+    let granted = || -> io::Result<bool> {
+        let file = std::fs::File::open(path)?;
+        sys::take_write_lease(&file)
+    };
+    let mut writer = std::fs::OpenOptions::new().write(true).open(path)?;
+    writer.write_all(b"lease")?;
+    let refused_to_a_writer = !granted()?;
     drop(writer);
     let mapping = Mapping::shared_writable(path)?;
-    let refused_to_a_mapping = !granted(lease()?);
+    let refused_to_a_mapping = !granted()?;
     drop(mapping);
-    Ok(refused_to_a_writer && refused_to_a_mapping && breaks_are_seen(&lease, path)?)
+    Ok(refused_to_a_writer && refused_to_a_mapping)
 }
 
-/// Linux: an open for writing that will not wait meets the lease, and the holder sees the break it started.
+/// Linux: an open for writing that will not wait meets the lease `held` holds, and fails without leaving the file
+/// open, and the holder sees the break it started.
 #[cfg(target_os = "linux")]
-fn breaks_are_seen(lease: &dyn Fn() -> io::Result<Option<(bool, std::fs::File)>>, path: &Path) -> io::Result<bool> {
+fn breaks_are_seen(held: &std::fs::File, path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::OpenOptionsExt;
-    let Some((true, held)) = lease()? else { return Ok(false) };
     let opened = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(path);
     let met = matches!(&opened, Err(e) if e.raw_os_error() == Some(libc::EWOULDBLOCK));
-    Ok(met && !sys::holds_write_lease(&held)?)
+    Ok(met && !sys::holds_write_lease(held)?)
 }
 
 /// macOS sends a break as a kqueue event, which a run that frees and lets go at once never waits on.
 #[cfg(not(target_os = "linux"))]
-fn breaks_are_seen(_: &dyn Fn() -> io::Result<Option<(bool, std::fs::File)>>, _: &Path) -> io::Result<bool> {
+fn breaks_are_seen(_: &std::fs::File, _: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
@@ -483,6 +489,27 @@ mod tests {
         assert_eq!(opened.err().and_then(|e| e.raw_os_error()), Some(libc::EWOULDBLOCK), "the open met the lease");
         assert!(!sys::holds_write_lease(&held).unwrap(), "the holder sees the break");
         assert_eq!(unsafe { libc::fcntl(held.as_raw_fd(), F_GETSIG) }, libc::SIGURG);
+    }
+
+    /// A writer's description another process still holds, as a child spawned before the writer closed holds it
+    /// until its exec, refuses a lease; a copy of the lease holder's own descriptor does not. So the probe makes its
+    /// file with no writer and asks for every lease that must be granted before opening it again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lingering_writer_refuses_a_lease_and_the_probe_makes_its_file_with_none() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = Dir::open(scratch.path()).unwrap();
+        let created = dir.create_empty_at(c"f", 0o600).unwrap();
+        let flags = unsafe { libc::fcntl(created.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY, "made with no writer");
+        let copy = created.try_clone().unwrap();
+        assert!(sys::take_write_lease(&created).unwrap(), "a copy of the holder's own descriptor is no holder");
+        drop((created, copy));
+
+        let lingering = std::fs::OpenOptions::new().write(true).open(scratch.path().join("f")).unwrap();
+        let file = dir.open_file_at(c"f").unwrap();
+        assert!(!sys::take_write_lease(&file).unwrap(), "a writer still open elsewhere");
+        drop(lingering);
     }
 
     /// Linux grants a lease on the test volumes and refuses it to a writer and a writable mapping; macOS refuses
