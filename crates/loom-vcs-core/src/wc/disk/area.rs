@@ -64,6 +64,8 @@ pub struct Area {
     pub stats: Dir,
     /// Outside every generation, so no process working in one reaches a file set aside by a relative path.
     pub freeing: Dir,
+    /// This open made the set-aside directory again, so what the record names in it was lost with the old one.
+    pub freeing_made: bool,
 }
 
 /// A lock on an area: an exclusive `flock` on one of its lock files, released when its descriptor closes, including
@@ -118,15 +120,22 @@ impl Area {
         let id = read_id(&dir).map_err(|e| Error::Refused(format!("{} is not a loom area: {e}", path.display())))?;
         let at = |name: &CStr| Error::io(format!("{}/{name:?}", path.display()));
         let sub = |name: &CStr| dir.open_at(name).map_err(at(name));
-        // A lost stats directory is made again without the mark that says its watches are whole, and a lost freeing
-        // directory is made again empty: what was in it is gone with it.
-        let made = |name: &CStr| match dir.open_at(name) {
-            Err(e) if sys::is_missing(&e) => dir.mkdir_at(name, 0o700).and_then(|_| dir.open_at(name)),
-            opened => opened,
+        // A lost stats directory is made again empty, which watches every generation, and a lost freeing directory
+        // is made again empty: what was in it is gone with it. `mkdir_at` reads a directory another open made first
+        // as made by that open.
+        let made = |name: &CStr| -> std::io::Result<(Dir, bool)> {
+            match dir.open_at(name) {
+                Err(e) if sys::is_missing(&e) => {
+                    let made = dir.mkdir_at(name, 0o700)?;
+                    Ok((dir.open_at(name)?, made))
+                }
+                opened => opened.map(|opened| (opened, false)),
+            }
         };
-        let (stats, freeing) = (made(STATS).map_err(at(STATS))?, made(FREEING).map_err(at(FREEING))?);
+        let (stats, _) = made(STATS).map_err(at(STATS))?;
+        let (freeing, freeing_made) = made(FREEING).map_err(at(FREEING))?;
         let (slots, prune) = (sub(SLOTS)?, sub(PRUNE)?);
-        Ok(Some(Area { id, path: path.to_path_buf(), dir, slots, prune, stats, freeing }))
+        Ok(Some(Area { id, path: path.to_path_buf(), dir, slots, prune, stats, freeing, freeing_made }))
     }
 
     /// Whether the prune area is the one this area was opened with, still owned by this user, open to no one else, and

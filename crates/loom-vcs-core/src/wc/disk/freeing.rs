@@ -179,6 +179,11 @@ impl DiskBackend {
         let names = area.freeing.names().map_err(Error::io("list the set-aside area"))?;
         let mut records = records(area)?;
         let mut freed = FreedAside::default();
+        if area.freeing_made {
+            freed.lost =
+                records.keys().filter(|name| !names.iter().any(|n| n.to_string_lossy() == name.as_str())).count()
+                    as u64;
+        }
         if names.is_empty() {
             if !records.is_empty() {
                 rewrite(area, &BTreeMap::new())?;
