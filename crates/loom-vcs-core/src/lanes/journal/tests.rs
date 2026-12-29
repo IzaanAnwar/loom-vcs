@@ -538,6 +538,22 @@ fn windows_names_its_boot_by_a_volatile_key_that_every_process_reads_alike() {
     assert!(!added.status.success(), "the key is kept on disk, so the name could outlive the boot");
 }
 
+/// A process that reads the boot's name between the first process making the key and writing it tries again, and one
+/// that finds no name reads again the next time it is asked. Only a name is kept, so every process ends up with the
+/// same one and their journals agree.
+#[cfg(windows)]
+#[test]
+fn windows_reads_the_boot_name_again_until_it_finds_one_and_then_keeps_it() {
+    use super::windows_boot::Remembered;
+    let name = |c: char| c.to_string().repeat(32);
+    let mut answers = [None, None, Some(name('a'))].into_iter();
+    assert_eq!(Remembered::new().get_or_read(|| answers.next().flatten()), Some(name('a')), "written while read");
+    let unnamed = Remembered::new();
+    assert_eq!(unnamed.get_or_read(|| None), None);
+    assert_eq!(unnamed.get_or_read(|| Some(name('b'))), Some(name('b')), "no name is never kept");
+    assert_eq!(unnamed.get_or_read(|| Some(name('c'))), Some(name('b')), "a name is kept");
+}
+
 /// A directory flush reaches the disk on every platform, and one whose directory is gone flushes the nearest above.
 #[test]
 fn a_directory_flush_works_on_every_platform_even_once_the_directory_is_gone() {

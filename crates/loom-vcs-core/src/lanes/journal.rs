@@ -597,20 +597,35 @@ mod windows_boot {
         (name.len() == 32 && name.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(name)
     }
 
+    /// The boot's name as this process read it.
+    pub(super) struct Remembered(OnceLock<Option<String>>);
+
+    impl Remembered {
+        pub(super) const fn new() -> Self {
+            Self(OnceLock::new())
+        }
+
+        /// The name remembered, or the one `read` finds.
+        pub(super) fn get_or_read(&self, read: impl FnMut() -> Option<String>) -> Option<String> {
+            self.0.get_or_init(read).clone()
+        }
+    }
+
     /// The boot's name: 128 random bits, written by the first process to make the key in this boot and read by every
     /// other. `None` while that first process has yet to write it, or when the key cannot be made or read, or is kept
-    /// on disk; the journal then names no boot and is not trusted across the change. Asked once per process.
+    /// on disk; the journal then names no boot and is not trusted across the change.
     pub(super) fn name() -> Option<String> {
-        static NAME: OnceLock<Option<String>> = OnceLock::new();
-        NAME.get_or_init(|| {
-            let (key, made) = create(HKEY_CURRENT_USER, KEY, REG_OPTION_VOLATILE).ok()?;
-            if made {
-                let name = format!("{:016x}{:016x}", super::random_id(), super::random_id());
-                return set(&key, &name).then_some(name);
-            }
-            if volatile(&key) { get(&key) } else { None }
-        })
-        .clone()
+        static NAME: Remembered = Remembered::new();
+        NAME.get_or_read(read)
+    }
+
+    fn read() -> Option<String> {
+        let (key, made) = create(HKEY_CURRENT_USER, KEY, REG_OPTION_VOLATILE).ok()?;
+        if made {
+            let name = format!("{:016x}{:016x}", super::random_id(), super::random_id());
+            return set(&key, &name).then_some(name);
+        }
+        if volatile(&key) { get(&key) } else { None }
     }
 }
 

@@ -301,6 +301,27 @@ mod tests {
         assert!(!again.vouched());
     }
 
+    /// A log lost after a lookup and made again by an append through the same object is read afresh: a commit it does
+    /// not name is unknown, what was appended since is found, and what the lost log named stays known. The new log is
+    /// either shorter than what was read of the lost one, or longer.
+    #[test]
+    fn a_log_made_again_after_a_lookup_is_read_afresh_by_the_same_object() {
+        for appended in [1, 8] {
+            let dir = tempfile::tempdir().unwrap();
+            ProvenanceLog::make(dir.path()).unwrap();
+            let log = ProvenanceLog::new(dir.path());
+            log.append(b"c1", &attrs("a")).unwrap();
+            assert_eq!(log.get(b"c0").unwrap(), None);
+            std::fs::remove_file(log.path()).unwrap();
+            for n in 0..appended {
+                log.append(format!("n{n}").as_bytes(), &attrs("b")).unwrap();
+            }
+            assert!(log.get(b"c0").is_err(), "{appended} appended: a commit the new log does not name is unknown");
+            assert_eq!(log.get(b"n0").unwrap(), Some(attrs("b")), "{appended} appended");
+            assert_eq!(log.get(b"c1").unwrap(), Some(attrs("a")), "{appended} appended");
+        }
+    }
+
     #[test]
     fn a_torn_append_is_set_aside_and_records_after_it_stay_readable() {
         let dir = tempfile::tempdir().unwrap();

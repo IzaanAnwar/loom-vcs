@@ -92,3 +92,24 @@ fn where_no_boot_is_named_every_append_survives_a_power_cut() {
         after_a_power_cut(Some(""), steps);
     }
 }
+
+/// Where no boot is named, one append flushes the journal file once and its directory once: the names it went through
+/// may be a reset's that was never flushed. Where the boot is named, it flushes nothing.
+#[test]
+fn where_no_boot_is_named_one_append_flushes_its_journal_and_its_directory_once() {
+    for (boot, flushes) in [("", 1), ("a boot", 0)] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("copy");
+        std::fs::create_dir(&dir).unwrap();
+        FileJournal::in_boot(&dir, boot.as_bytes()).made().map(drop).unwrap();
+        let log = root.path().join("flush-log");
+        child(&dir, &log, &["journal-append", "a.txt", boot]);
+        let lines = std::fs::read_to_string(&log).unwrap_or_default();
+        let count = |kind: &str, path: &Path| {
+            let path = path.display().to_string();
+            lines.lines().filter(|line| line.split('\t').take(2).eq([kind, path.as_str()])).count()
+        };
+        assert_eq!(count("file", &dir.join("journal")), flushes, "boot {boot:?}, the journal file: {lines}");
+        assert_eq!(count("dir", &dir), flushes, "boot {boot:?}, its directory: {lines}");
+    }
+}
